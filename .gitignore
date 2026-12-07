@@ -1,0 +1,18 @@
+# Build artifacts
+/target/
+/bin/
+*.o
+*.so
+*.dylib
+
+# OS & Editor files
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*~
+
+# Local test & runtime state
+/.arc_test/
+*.slot
+*.sock
