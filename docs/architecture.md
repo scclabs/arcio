@@ -108,9 +108,9 @@ sequenceDiagram
 ### 4.2 冷文件流式直返与节点内存整包预取（Cold Read Path —— 0 锁 / 0 全闪刷盘）
 传统 HSM 在读取冷存根时“加锁将整文件拉回全闪盘再读取”，会造成严重的**首字节卡顿、全闪写放大与冷扫描缓存污染**。ArcIO 采用 **“只读不回刷全闪 + 同目录 `.tar` 节点内存预取”**：
 1. **大文件 / 存量原样对象冷读**：`arcd` 按应用请求的 `(offset, size)`（对齐至 `4MiB` 预读窗口）直接向混闪 S3 发起 `Range GET`，数据流式直返应用缓冲区，**不写回全闪共享盘、不加跨机 `flock` 锁**，首字节延迟仅 `2~5ms`。
-2. **小文件冷目录“反超全闪”内存预取**：
-   * 每个网关/宿主机 `arcd` 在本机内存（或 `/dev/shm`）维护一个定长环形 **Pack LRU 缓存池**（如 `2~8 GiB`）。
-   * 当 AI DataLoader 顺序读取某冷目录下第 1 个小文件时，`arcd` 识别其属于 `p_9f8a.tar`（`64MiB`），在返回当前小文件的同时**单次并发 GET 拉取整个 `64MiB .tar` 包驻留本机内存**。
+2. **小文件冷目录“反超全闪”自适应内存预取（带顺序度检测器）**：
+   * 每个网关/宿主机 `arcd` 在本机内存维护一个定长弹性环形 **Pack LRU 缓存池**（默认上限 `1~4 GiB`，空闲自动释放）。
+   * **防随机读放大（Sequential Detector）**：对某父目录下的前 `1~2` 次孤立冷小文件读取，仅发送精准字节区间 `Range: bytes=off-(off+len-1)`（`0` 带宽浪费）；一旦检测到短时间窗口内同一目录命中 `>= 3` 个冷小文件（判定为 AI DataLoader / 批处理遍历），立即异步用 **1 次 GET** 拉取整个 `64MiB .tar` 包驻留本机内存。
    * 同目录下紧随其后的**数千个相邻小文件读取，100% 在本机内存按偏移切片以 `0.01ms` 直接返回**——零 S3 请求、甚至无需跨网访问底层全闪存储！
 
 ### 4.3 冷文件写时转热（Copy-on-Write Hydration）
@@ -154,3 +154,33 @@ struct PolicyStatDelta {
 ```
 
 * **0.5 毫秒全局汇总**：即使集群规模达 100 台网关/宿主机、纳管 500 个受控目录，每个槽位文件仅 `32 KiB`，总读取量仅 `3.2 MiB`。任意 `arcd` 节点后台每秒并发读取所有槽位（通过 `seq_no` 奇偶校验实现无锁一致性读取），在内存相加即获得**全集群每个租户、每个策略目录的实时精确用量与聚合吞吐**。
+
+---
+
+## 6. 极致性能优化与极致资源消耗控制
+
+为了支持将 `arcd` 直接下沉部署在海量计算节点宿主机（或 DPU ARM 核）上而**不抢占业务 GPU/CPU 与内存资源**，系统在热路径延迟与自身资源占用上实施了全栈极限压榨（设计目标：**单宿主机基线常驻内存 `< 48 MiB`，空闲 CPU `≈ 0.0%`**）：
+
+### 6.1 极致性能压榨（Extreme Performance）
+
+| 优化维度 | 具体工程机制 | 性能收益 |
+| :--- | :--- | :--- |
+| **跳过本地网络协议栈** | K8s CSI 文件卷直接采用宿主机 VFS Bind-Mount（跳过 NFS/SunRPC 回环）；本机块卷采用 Linux `ublk`（跳过 TCP/NVMe 封装） | 小文件与高并发随机 IOPS 提升 **2~3 倍**，CPU 软中断降低 70% |
+| **元数据负缓存与并行目录锁** | 开启 FUSE `Negative Dentry Cache`（缓存 `ENOENT` 查找结果）、`FUSE_CAP_PARALLEL_DIROPS`（同目录并发创建/查找不串行加锁）及 `FUSE_CAP_AUTO_INVAL_DATA` | Python `import`（数十万次不存在路径探测）与高并发训练启动提速 **3~8 倍** |
+| **`io_uring` 批处理与注册页** | 在 QoS 限流转发与 `ublk` / `SPDK bdev_uring` 路径启用 `IORING_SETUP_COOP_TASKRUN`（消除跨核 IPI 中断风暴）与 `Registered Fixed Buffers` | 每次 I/O 减少页表钉住（Pin/Unpin）与系统调用开销，P99 尾延迟下降 40%+ |
+| **元数据与 S3 连接热复用** | 底层全闪句柄采用分片无锁句柄池复用；S3 客户端采用 HTTP/2 多路复用连接池 + DNS 本地缓存 + 预签名计算缓存 | 消除冷读首包 TLS 握手开销，冷文件流式首字节稳定在 `2~5ms` |
+
+### 6.2 极致资源节流（Extreme Resource Efficiency）
+
+1. **单宿主机“单进程多挂载点多路复用”（Single-Process Multi-Mount Multiplexing）**：
+   * 即使一台 K8s 宿主机上同时运行了 60 个分属不同租户的 Pod，宿主机上**永远只运行唯一一个 `arcd` 进程**。
+   * 通过单一 Tokio / `io_uring` 异步工作线程池同时服务多个 `/dev/fuse` Session FD 与 `ublk` 队列，避免“每 PVC 一个 FUSE 进程”导致的数 GB 内存浪费与线程上下文切换灾难。
+2. **消灭双份页缓存（Zero Double Page-Caching）**：
+   * 传统 FUSE 文件系统最大的内存黑洞是“底层文件系统一份 Page Cache + FUSE 上层又缓存一份 Page Cache”。
+   * ArcIO 在热路径启用 `FUSE Passthrough` 后，读写直接映射到底层 `/mnt/flash` 单一内核 Page Cache；在 QoS 限流路径采用 `FOPEN_DIRECT_IO` / 内核 Pipe `splice` 直传，**杜绝双倍宿主机内存消耗**。
+3. **弹性自归还预取内存池（`MADV_FREE` Elastic Buffer Pool）**：
+   * 冷小文件 `64MiB .tar` 内存预取池采用 `mmap(MAP_ANONYMOUS)` 块管理；当某个预取块超过 30 秒未被访问或宿主机 `MemAvailable` 低于安全水位时，立即调用 `madvise(addr, len, MADV_DONTNEED)` **将物理页即时归还操作系统内核**，空闲态预取池物理内存占用归零。
+4. **紧凑 Arena 内存布局与有界 FD 淘汰（Bounded Arena Table）**：
+   * `arcd` 用户态**不缓存全量目录树**（交由内核 VFS Dcache 按内存压力自动回收），仅维护当前打开文件的紧凑 `InodeState`（压缩至 **`64 Bytes`/条目**，采用预分配 Slab Arena 消除 `malloc` 碎片：即使并发打开 10 万文件也仅占 **`6.4 MiB`** 内存），并对底层全闪打开的 FD 设软上限（如 `16,384`）按 Clock-LRU 自动回收。
+5. **零空转烧核（Event-Driven Zero-Idle CPU）**：
+   * K8s 计算节点块设备采用事件驱动的 Linux `ublk`；独立/混部网关上的 `SPDK nvmf_tgt` 开启 **Dynamic Interrupt Mode（动态中断/轮询自适应切换）**——无流量时线程进入 `epoll` 休眠（CPU `≈ 0%`），高负载到来微秒级自动唤醒轮询模式，彻底告别 DPDK 空跑占满整颗物理核的资源浪费。

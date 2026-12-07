@@ -71,6 +71,7 @@ NVMe Initiator (Linux nvme-tcp / nvme-rdma + Native NVMe Multipath)
 
 * **多路径故障秒级切换**：每创建一个块卷，`arcctl` 为其分配主网关（ANA 状态设为 `Optimized`）与备网关（ANA 状态设为 `Inaccessible/Standby`，未持有文件写锁）。主网关心跳超时（通过 `.arc_ctrl/stats/node_*.slot` 检测）后，备网关在 `< 1s` 内抢占底层全闪卷文件的 POSIX 排他租约锁，加载 `lvstore` 并将 ANA 状态切换为 `Optimized`，客户端内核 NVMe Multipath 自动无感切流。
 * **多租户安全隔离**：每个租户分配独立 NVMe-oF Subsystem NQN（`nqn.2026-12.io.arcio:<tenant>:<vol>`），支持 **Host NQN 白名单 + NVMe 2.0 标准 `DH-HMAC-CHAP` 双向鉴权**，严防租户间误挂载或嗅探。
+* **本机免网络直通与零烧核节能**：在 K8s 宿主机挂载本机块 PVC 时，自动切换为 Linux 内核 **`ublk`（`io_uring` 事件驱动块设备）** 直挂进容器，跳过 TCP/NVMe 网络封装且空闲 CPU `0.0%`；在网关模式下启用 **SPDK Dynamic Interrupt Mode（自适应中断/轮询切换）**，无流量时自动休眠释放物理核。
 
 ### 2.2 块存储 QoS、快照与回收站
 1. **块存储动态 QoS**：

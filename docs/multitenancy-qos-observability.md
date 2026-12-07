@@ -8,12 +8,12 @@
 
 当要求 **“每个租户均可以 `root (uid=0)` 用户挂载并自由执行 `chown/chmod/mknod`”** 时，客户端操作系统若由租户掌控（如租户独立物理机或独立内核 VM），则**客户端内核不再可信**。ArcIO 将安全隔离、配额与 QoS 100% 收敛在**受信任边界（宿主机 Host OS 或网关集群）**内强制执行。
 
-### 1.1 双拓扑统一信任边界
-1. **拓扑 A：受控 Kubernetes 宿主机 / 云底座（CSI Bind-Mount & VirtioFS 直通）**
-   * `arcd` 作为受控宿主机 DaemonSet 运行，持有底层 `/mnt/flash` 与后端 S3 访问凭证（租户 Pod / KVM 虚机完全不可见）。
-   * CSI Node Plugin 将宿主机上的 `/var/lib/arcio/mnt/<tenant_id>/<subpath>` 通过 Bind-Mount 注入容器（或通过 `virtiofsd` 注入 Kata/KVM 虚机）。租户在容器/虚机内以 `root` 身份获得完整 POSIX 权限，直享本机内核 `FUSE Passthrough` 零网络跳数性能。
-2. **拓扑 B：非受信任裸金属 / 远程租户 VM（横向扩展网关导出）**
-   * 租户通过 **NFSv3 / NFSv4.2 (TCP/NFSoRDMA)**、**NVMe/TCP & RDMA** 或 **S3** 仅能连接 `ArcIO` 网关集群前端网络平面（通过 VLAN/VRF/VIP、Host NQN `DH-HMAC-CHAP`、S3 AKSK 严格鉴权），物理网络上隔离底层全闪存储网。
+### 1.1 “零新增网关硬件”与多租户统一信任边界（四类算力全覆盖）
+完整的部署决策矩阵与 CSI 规范参见 [kubernetes-csi-and-deployment.md](kubernetes-csi-and-deployment.md)，核心原则是将 `arcd` 下沉到**距离计算最近、但租户 `root` 无法触及的可信层**：
+1. **K8s 容器集群（0 新增硬件 · 0 网络跳数）**：`arcd` 作为受控宿主机 DaemonSet 运行（底层 `/mnt/flash` 仅挂载于 `arcd` 私有 Mount Namespace 内，宿主机常规路径亦不可见）；CSI 通过本机 VFS Bind-Mount（文件）与内核 `ublk`（块）注入租户 Pod，容器内 `root` 享受完整权限且无法绕过宿主机 Quota/QoS。
+2. **多租户 KVM 虚拟机（0 新增硬件 · 0 网络跳数）**：`arcd` 运行在宿主机 Hypervisor OS，通过 `virtio-fs` DAX 共享内存页与 `vhost-user-blk/nvme` 向 Guest VM 暴露存储，硬件虚拟化边界天然隔离 Guest 内核 `root`。
+3. **配智能网卡（DPU/SmartNIC）的裸金属（0 新增服务器）**：将超轻量 `arcd`（`< 48MiB` 内存）卸载至本机 DPU 独立 ARM OS，通过 PCIe 硬件虚拟化向租户裸金属主机暴露本地 NVMe / 文件挂载，主机 X86 `root` 无法入侵 DPU。
+4. **普通网卡裸金属 / 外部异构客户端（超融合混部微网关 · 0 专机采购）**：在现有 K8s 管理/存储富余节点上混部少量无状态 `arcd-gw` Pod，仅针对该部分外部主机导出 **NFSoRDMA / NVMe-RDMA / S3-RDMA**，物理隔离底层存储网。
 
 ### 1.2 防路径逃逸与零开销 UID 段位偏移（UID Shifting）
 * **系统调用级防逃逸**：`arcd` 打开任何租户底层路径时，统一使用 Linux 内核 **`openat2(tenant_root_fd, rel_path, RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS)`**，从内核 VFS 层根除任何 `../` 穿越或恶意软链跨租户读取可能。

@@ -15,7 +15,10 @@
 | **块存储服务** | **NVMe/TCP & NVMe/RDMA (ANA 多路径)** | 复用 Intel `SPDK nvmf_tgt` + `io_uring` 全闪稀疏文件，原生支持卷级 IOPS/带宽 QoS、CoW 快照（冻结快照块自动下沉 S3）与 10ms 软删回收站 |
 | **对象服务** | **S3 over TCP & S3 over RDMA** | 双模 RDMA（Linux `SMC-R` 零改代码加速 + HTTP 控制面 / `libibverbs` 单边 RDMA 零拷贝数据面），支持与 NFS 共享目录视图及 `.arc_s3_trash` 防删库回收站 |
 | **混闪双态下沉** | **小文件聚合 + 存量 S3 原样直通** | 冷小文件按**同父目录**打包为标准未压缩 `64MB .tar`（免后台碎片 GC，支持单次 Range 直读与节点 `/dev/shm` 整包预取）；存量 S3 桶支持 1:1 原名空壳映射；冷读流式直返不回刷全闪 |
-| **多租户治理** | **租户 `root` 安全隔离 + 目录级 Quota/QoS** | `openat2(RESOLVE_IN_ROOT)` 防逃逸 + 内核 `MOUNT_ATTR_IDMAP` UID 段位偏移；目录级三元原子配额（逻辑/全闪/Inode）；自适应双档位 Meta/Data QoS |
+| **Kubernetes CSI** | **原生单二进制 `csi.arcio.io`** | 文件卷本机 VFS Bind-Mount（跳过 NFS 回环），块卷本机 `ublk` 零烧核直挂；支持 PVC 注解声明式下发 Quota / 动态热更 QoS / `VolumeSnapshot` / 软删回收站 |
+| **零新增网关部署** | **下沉可信底座（0 专机采购）** | K8s 宿主机 DaemonSet / KVM Hypervisor `virtio-fs` / 裸金属本机 DPU 卸载均 **0 额外硬件、0 网络转发跳数**；仅无 DPU 裸金属走混部轻量微网关 Pod |
+| **极致低资源开销** | **常驻内存 `< 48 MiB` · 空闲 CPU `≈ 0%`** | 单进程多租户挂载多路复用、消灭 FUSE 双份页缓存、`MADV_DONTNEED` 弹性归还预取内存池、`ublk`/SPDK 动态中断休眠告别空转烧核 |
+| **多租户治理** | **租户 `root` 安全隔离 + 目录级 Quota/QoS** | 私有 Mount NS + `openat2(RESOLVE_IN_ROOT)` + `MOUNT_ATTR_IDMAP` UID 段位偏移；目录级三元原子配额；自适应双档位 Meta/Data QoS |
 | **可观测与协同** | **零 DB / 零 etcd / 零扫盘实时监控** | 依靠 `/mnt/flash/.arc_ctrl/stats/node_{i}.slot` 无锁 32KB 共享槽位文件实现毫秒级跨节点配额汇聚与租户/目录/卷/桶 Prometheus 指标导出 |
 
 ---
@@ -97,9 +100,10 @@ arcctl tier attach-s3 --endpoint https://s3-hybrid.internal --bucket arc-cold-po
 
 | 文档 | 内容摘要 |
 | :--- | :--- |
-| [docs/architecture.md](docs/architecture.md) | 总体设计哲学、必选全闪+可选 S3 物理布局、无 DB/无 etcd 薄存根（Thin-HSM）架构、同目录 `64MB .tar` 聚合与存量 S3 原样映射、冷读流式内存预取及 32KB 无锁槽位协同协议 |
+| [docs/architecture.md](docs/architecture.md) | 总体设计哲学、必选全闪+可选 S3 物理布局、薄存根（Thin-HSM）架构、同目录 `64MB .tar` 聚合与存量 S3 原样映射、**极致性能优化与 `< 48MiB` / 零空转 CPU 资源控制**及 32KB 无锁槽位协议 |
+| [docs/kubernetes-csi-and-deployment.md](docs/kubernetes-csi-and-deployment.md) | **破局“零新增网关硬件 vs 多租户 `root` 硬隔离”四类算力部署拓扑**，以及原生 **Kubernetes CSI (`csi.arcio.io`)** 本机直通加速（VFS Bind-Mount + `ublk`）、StorageClass/PVC/Snapshot 规范 |
 | [docs/protocols-and-protection.md](docs/protocols-and-protection.md) | NFS v3/v4.2（`knfsd` + NFSoRDMA）、块存储（`SPDK` NVMe/TCP & RDMA + ANA 高可用）、对象存储（S3/TCP + `SMC-R` / `Verbs` 双模 RDMA）协议栈设计，以及三协议快照与回收站完整状态机 |
-| [docs/multitenancy-qos-observability.md](docs/multitenancy-qos-observability.md) | 租户 `root` 挂载双拓扑隔离模型、目录级三元 Quota 跨节点预支算法、自适应双档位 Meta/Data QoS、Prometheus 零扫盘监控指标字典与分阶段研发路线图 |
+| [docs/multitenancy-qos-observability.md](docs/multitenancy-qos-observability.md) | 租户 `root` 挂载安全边界、目录级三元 Quota 跨节点预支算法、自适应双档位 Meta/Data QoS、Prometheus 零扫盘监控指标字典与分阶段研发路线图 |
 
 ---
 
