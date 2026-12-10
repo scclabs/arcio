@@ -22,6 +22,12 @@
   * 例如：租户 1 的 `root (0)` 在底层全闪上落盘为 `1000000`；租户 2 的 `root (0)` 落盘为 `2000000`。两者在自身挂载视角内看到的均是原生 `uid=0 (root)`，且可执行任意 `chown` 而绝不与其他租户冲突。
   * **内核硬件级加速**：在 Linux Kernel 5.12+ 节点上，`arcd` 直接对租户底层目录挂载调用 **`mount_setattr(..., MOUNT_ATTR_IDMAP)`** 创建内核 Idmapped Mount，UID/GID 加减偏移由内核 VFS 零耗时自动完成。
 
+### 1.3 跨协议身份对齐、租户级下沉加密与无锁合规审计
+为进一步满足金融、政企与多团队共享租户的安全合规要求（详见 [extended-features-plan.md](extended-features-plan.md)）：
+* **S3 ↔ POSIX 细粒度身份与 ACL 对齐**：租户内 S3 子账号与无状态 STS 令牌直接绑定租户内 POSIX `uid/gid`；同时全链路保留 POSIX ACL 与 NFSv4 ACL，消除多协议混用时的属主错乱。
+* **每租户 KMS 信封加密**：冷数据与快照下沉 S3 前采用外部 KMS（Vault/KMIP）托管的每租户密钥执行 `64KiB` 独立 AEAD 分帧加密，既防止底层对象存储侧越权窥探，又不损失 HTTP `Range` 随机直读能力。
+* **无锁异步防篡改审计日志**：每台 `arcd` 通过 `4 MiB` 无锁环形缓冲区采集全量控制面变更与敏感目录删改/WORM 拦截事件，附带 SHA-256 哈希链秒级压缩落盘至 `.arc_ctrl/audit/` 并自动归档 S3。
+
 ---
 
 ## 2. 目录级三元 Quota 设计（解决冷数据下沉后的配额失真）
@@ -41,6 +47,7 @@ ArcIO 不为数千万普通子目录维护冗余状态，仅对管理员设置�
 结合 `.arc_ctrl/stats/node_<id>.slot` 每秒无锁汇聚机制：
 * **常规宽松期（全局已用 `< 95%` 配额）**：各网关/宿主机节点在本地内存通过 `AtomicI64` 无锁扣减增量，每秒写入本机 32KB 槽位文件并汇总其他节点槽位更新全局基线——**写入热路径 0 跨网同步、0 锁等待**。
 * **临近满额收紧期（全局已用 `>= 95%` 配额）**：节点自动切换为**小步长预支票据模式（Quota Token Lease）**——对 `/mnt/flash/.arc_ctrl/leases/<policy_id>.lease` 加微秒级 `flock` 每次仅预支剩余额度的 `1/2N`（如 `64MiB` 容量块与 `1,000` 个 Inode），预支耗尽再续领，确保多节点并发逼近 `100%` 红线时的全局误差严格收敛在 MB 级以内。
+* **热钉住水位监控与在线无阻塞对账校准**：针对打了 `user.arc.pin` 的热钉住文件独立统计 `pinned_bytes`（防止钉住容量撑爆 `max_flash_bytes`）；当宿主机遭遇极端断电需校准统计偏差时，执行 `arcctl quota reconcile` 即可在不冻结任何前台读写的前提下后台扫描并原子更新 `.arc_ctrl/stats/baseline.slot`。
 
 ---
 
@@ -85,6 +92,7 @@ flowchart LR
 | :--- | :--- | :--- | :--- |
 | `arc_capacity_logical_bytes` | `tenant`, `scope` (`dir\|vol\|bucket`), `target` | Gauge | 目标总逻辑已用容量（全闪热数据 + S3 冷数据总和） |
 | `arc_capacity_flash_bytes` | `tenant`, `scope`, `target` | Gauge | 当前实际占用的**全闪物理容量** |
+| `arc_capacity_pinned_bytes` | `tenant`, `target` | Gauge | 被 `user.arc.pin` 或 ILM 规则钉住在全闪层的不可淘汰容量 |
 | `arc_capacity_s3_bytes` | `tenant`, `scope`, `target` | Gauge | 已卸载至**可选混闪 S3 的冷容量**（可直观计算闪存节省率） |
 | `arc_capacity_trash_bytes` | `tenant`, `proto` (`fs\|block\|s3`) | Gauge | 三大协议回收站当前占用的待清理总逻辑容量 |
 | `arc_capacity_inodes` | `tenant`, `target` | Gauge | 目录树当前总文件与子目录 Inode 数量 |
@@ -94,6 +102,11 @@ flowchart LR
 | `arc_data_bytes_total` | `tenant`, `scope`, `target`, `rw` (`read\|write`), `tier` (`flash\|ram_pack\|s3`) | Counter | 按**命中层级**拆分的实时读写吞吐（直观评估内存整包预取与全闪命中率） |
 | `arc_data_iops_total` | `tenant`, `scope`, `target`, `rw` | Counter | 目录 / 块卷 / S3 桶实时数据面 IOPS |
 | `arc_qos_throttled_seconds_total` | `tenant`, `target`, `qos_type` (`meta\|data`) | Counter | **核心排障指标**：因触达目录/租户 QoS 上限而被平滑限流等待的累计时长 |
+| `arc_security_ransomware_alerts_total` | `tenant`, `target` | Counter | 因高频异常删改/勒索后缀命中而触发自动防删快照熔断的告警次数 |
+
+### 4.3 免特权虚拟 `xattr` 租户自助查询与可选轻量控制台
+* **容器/NFS 内零端口暴露自助交互**：租户无需连接存储管理网，直接在挂载目录内执行 `getfattr -n user.arc.vstat <file>` 或 `getfattr -n user.arc.vquota .` 即可查看文件冷热分层位置、三元配额余量及限流状态，并通过 `setfattr -n user.arc.vcmd -v "warmup"` 触发受控目录预热。
+* **可选内嵌轻量控制台**：网关节点支持以 `--enable-console :9109` 启用零外部依赖的单二进制内嵌 Web 门户（静态资源 `< 2 MiB`），提供容量热力图、快照/回收站自助恢复与 S3 STS 临时凭证签发。
 
 ---
 
@@ -110,3 +123,7 @@ flowchart LR
 3. **阶段三（M3：SPDK 块存储与双模 S3-RDMA 融合）**
    * 集成 `SPDK nvmf_tgt` 控制平面（NVMe/TCP & RDMA 导出、多网关 ANA 故障切换、卷 QoS、块软删回收站及只读 `esnap` 稀疏块下沉 S3）；
    * 上线内置无状态 Rust S3 网关（支持与 NFS 共享目录视图、`.arc_s3_trash` 软删除、`SMC-R` 透明加速及 `libibverbs` 单边 RDMA 大对象直传）。
+4. **阶段四~六（M3.5 ~ M5：生产稳态加固、企业安全保护与异地灾备生态 —— 详见 [extended-features-plan.md](extended-features-plan.md)）**
+   * **M3.5（生产稳态与主动编排）**：上线 FUSE `FDSTORE` 无感热升级、`ublk` 崩溃自愈、WAL-lite 孤儿包回收与在线配额对账，以及跨节点分片并发预热（`warmup`）、热钉住（`pin`）与声明式 ILM 规则；
+   * **M4（企业合规与高级保护）**：交付零数据库 S3 IAM/STS 与跨协议 UID/ACL 对齐、无锁防篡改审计日志、`64KiB` 分帧 KMS 信封加密与完整性巡检、定时快照、目录零拷贝可写克隆及 WORM 防勒索熔断；
+   * **M5（异地灾备与 AI 生态体验）**：上线基于 `Epoch Journal` 的零扫盘跨集群异步灾备、S3/文件事件 Webhook、虚拟 `xattr` 租户自助工具、内嵌轻量控制台及 Python `fsspec` / PyTorch 协同加速库。

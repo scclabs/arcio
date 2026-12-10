@@ -95,6 +95,9 @@ metadata:
     arcio.io/meta-iops: "10000"           # 目录级元数据 OPS 上限（支持在线 kubectl annotate 热修改秒级生效）
     arcio.io/data-bw: "2048Mi"            # 目录级数据读写带宽上限（不填则自动启用 FUSE Passthrough 极速直通）
     arcio.io/data-iops: "30000"
+    arcio.io/warmup-paths: "/train_v2"    # 可选：调度前跨节点并发预热回全闪的冷数据集子路径
+    arcio.io/pin-paths: "/base_weights"   # 可选：永久钉住在全闪层免疫水位淘汰的核心路径
+    arcio.io/worm-retention: "720h"       # 可选：开启目录级 WORM 防篡改锁定保护期
 spec:
   accessModes:
     - ReadWriteMany
@@ -104,7 +107,12 @@ spec:
       storage: 20Ti                       # 自动映射为目录 max_logical_bytes = 20TiB (全闪 + S3 总和)
 ```
 
-#### （3）Kubernetes 标准 `VolumeSnapshot`（`0.1ms` 完成十亿文件快照）
-对接 K8s `snapshot.storage.k8s.io/v1` 标准接口：
+#### （3）Kubernetes 标准 `VolumeSnapshot` 与零拷贝可写克隆（`< 1ms` 完成十亿文件快照与分支）
+对接 K8s `snapshot.storage.k8s.io/v1` 标准接口及 `PVC dataSource` 克隆规范：
 * 创建 `VolumeSnapshot` 时：CSI Controller 直接递增对应 PVC 目录的 `user.arc.epoch` 世代号（或创建块存储 CoW 快照），**耗时 `< 1ms`**。
-* 从 `VolumeSnapshot` 恢复/克隆新 PVC 时：支持秒级创建指向该历史世代只读基线的 CoW 可写克隆卷，供多组实验并行复现而不翻倍消耗全闪空间。
+* 从 `VolumeSnapshot` 或源 PVC 克隆新可写 PVC 时：新目录打上 `user.arc.clone_src = "<src_policy>:<epoch>"`，未修改文件零拷贝共享直读源热块或冷 S3 `.tar` 区间，写入/删除时按需在本地执行 CoW 分裂与 Whiteout 墓碑，供多组 AI 实验毫秒级拉出独立可写分支而不翻倍消耗全闪空间。
+
+### 2.3 DaemonSet 零中断滚动热升级与容器内免特权自助体验
+为确保千节点 GPU 集群长稳运行（详细工程实现见 [extended-features-plan.md](extended-features-plan.md)）：
+1. **DaemonSet 滚动升级不断流**：宿主机 `arcd` 升级时通过宿主机 `/run/arcio/handoff.sock`（`SCM_RIGHTS` / `systemd FDSTORE`）将所有存量 `/dev/fuse` 句柄与 `memfd` 状态移交新容器接管（内核 `FUSE Passthrough` 读写全程零中断，元数据停顿 `< 30ms`），块卷默认开启 `UBLK_F_USER_RECOVERY` 自动重发挂起 I/O，**无需驱逐或重启任何业务训练 Pod**。
+2. **Pod 内免特权虚拟 `xattr` 自助交互**：业务容器无需访问存储管理网，直接对挂载目录读取 `user.arc.vstat` / `user.arc.vquota` 即可获知文件冷热层级与三元配额余量，或配合 Python `arcio` 数据集插件提前下发批次内存预取提示。

@@ -15,6 +15,7 @@ ArcIO 不在用户态重新编写易出兼容性问题的 NFS 协议状态机，
    * 监听端口同时开启 TCP `2049` 与 RDMA `20049`（`echo "rdma 20049" > /proc/fs/nfsd/portlist`）。
 2. **数据面零拷贝优势**：
    * 热文件读写时，`knfsd` 的内核 RDMA/Socket 页缓冲区通过 `FUSE Passthrough` 在内核空间直接读写底层全闪客户端 Page Cache，支持 NFSv4.2 **Server-Side Copy（`copy_file_range`）** 与稀疏打洞（`ALLOCATE / DEALLOCATE`）。
+   * 完整透传标准 **POSIX ACL（`system.posix_acl_*`）与 NFSv4 ACL（`system.nfs4_acl`）**，并在冷数据打包为 `64MiB .tar` 时无损编码进 POSIX.1-2001 PAX 扩展头。
    * 多台网关对同一 `/mnt/flash` 组成 **Active-Active L3/ECMP 或 VIP 漂移高可用集群**，单网关下线客户端无感重连。
 
 ### 1.2 文件系统回收站（`.arc_trash` —— `O(1)` 原子重命名）
@@ -49,6 +50,13 @@ stateDiagram-v2
   * 当用户读取 `<policy_dir>/.snap/snap_5/sub/foo.bin`（对应世代 `E = 5`）时：
   * `arcd` 按世代号从小到大检索 `.arc_snap_store/{5..current_epoch}/sub/foo.bin` 中**最早被保存的历史副本**；若未找到历史副本且当前实时目录中的 `foo.bin` 创建世代 `created_epoch <= 5`，则直接映射读取当前实时文件。
 * **可选 S3 降本增益**：所有进入 `.arc_snap_store/<epoch>/` 的历史副本均为 **100% 只读不可变文件**，接入后端 S3 后立即由后台 Packer 自动聚合下沉至 S3 并释放全闪块。
+
+### 1.4 定时快照、目录级零拷贝可写克隆、WORM 防勒索与异地异步灾备
+基于上述 `Epoch` 世代状态机，进一步交付四项企业级高级数据保护能力（完整工程细则参见 [extended-features-plan.md](extended-features-plan.md)）：
+1. **去中心化定时快照调度**：集群存活节点每分钟非阻塞抢占 `.arc_ctrl/scheduler.lease` 执行周期性（Hourly/Daily/Weekly）`O(1)` 快照递增与过期世代清理，零外部 Cron/etcd 依赖。
+2. **十亿文件毫秒级零拷贝可写克隆（Writable Directory Clone）**：通过 `user.arc.clone_src = "<src_policy>:<epoch>"` 将新分支目录指向源快照世代；未修改文件零拷贝共享直读源热块或冷 S3 `.tar` 区间，改写或删除时按需在分支本地执行 CoW 分裂或写入 Whiteout 墓碑。
+3. **目录级 WORM 合规锁与防勒索快照熔断**：通过 `user.arc.worm = "mode=<gov|comp>,until=<ts>"`（结合集群槽位中位数时钟防单机改时）硬拦截保留期内的任何删改操作；当槽位计数器检测到目录 `unlink/rename` 速率突增 `> 10x` 基线且伴随勒索后缀特征时，1 毫秒内自动触发带 `immutable` 锁的紧急 `O(1)` 快照。
+4. **Epoch-Journal 零扫盘跨集群异步灾备**：对受灾备保护的目录按节点追加轻量变更路径日志（`epoch_{E}_node_{id}.jnl`），到达 RPO 周期时封存世代并在内存折叠去重，仅增量同步存活变更文件与 `.tar` 包，彻底告别十亿文件全盘 `rsync` 扫描。
 
 ---
 
@@ -108,3 +116,8 @@ NVMe Initiator (Linux nvme-tcp / nvme-rdma + Native NVMe Multipath)
 1. **DELETE 原子软删**：当客户端发起 `DeleteObject` 或批量 `DeleteObjects` 时，S3 网关将底层文件 `O(1)` 原子 `rename` 至该桶隐藏的 `.arc_s3_trash/<YYYY-MM-DD>/<encoded_key>.<del_ts>`，向客户端正常返回 `204 No Content`。
 2. **零全闪驻留开销**：若已接入后端混闪 S3，`.arc_s3_trash` 中的对象自动异步归档至后端廉价 S3 并清空全闪数据块。
 3. **灵活恢复与过期清理**：提供 S3 兼容扩展接口（`GET /<bucket>?trash` 列出回收站对象、`POST /<bucket>/<key>?restore` 原位恢复）以及 `arcctl s3-trash restore --bucket b1 --prefix train/` 批量反悔恢复，到期自动物理清除。
+
+### 3.3 细粒度 S3 IAM / 无状态 STS、跨协议身份对齐与事件通知
+1. **零数据库子账号与无状态 STS**：在 `.arc_ctrl/iam/<tenant>.json` 中支持租户内多子账号、Bucket/Prefix 级读写与禁删策略，以及基于 `HMAC-SHA256` 自包含载荷签名的标准 `AssumeRole` 临时凭证（任意网关纯内存验签，`< 200ns`）。
+2. **S3 ↔ NFS/CSI 属主无缝对齐**：每个 S3 子账号关联租户内 POSIX `uid / gid` 与默认 `umask`；通过 S3 向统一视图桶写入对象时自动落盘为 `BaseUID + uid`，消除 NFS/K8s Pod 侧跨协议访问的权限属主错乱。
+3. **S3 Object Lock 与事件总线**：原生兼容 `x-amz-object-lock-mode`（底层统一映射为 `user.arc.worm`），并支持将对象/文件增删事件微批推送至 HTTP Webhook / Kafka / NATS 驱动下游 MLOps 流水线。
