@@ -1,33 +1,99 @@
 apiVersion: v1
 kind: ServiceAccount
 metadata:
-  name: arcio-csi-sa
+  name: arcio-controller-sa
   namespace: {{ .Release.Namespace }}
+automountServiceAccountToken: true
 ---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: arcio-node-sa
+  namespace: {{ .Release.Namespace }}
+automountServiceAccountToken: true
+---
+# Least-privilege cluster role for CSI controller & sidecars (NO pods write, NO nodes write)
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: arcio-csi-role
+  name: arcio-controller-role
 rules:
   - apiGroups: [""]
-    resources: ["persistentvolumes", "persistentvolumeclaims", "persistentvolumeclaims/status", "nodes", "events", "pods"]
+    resources: ["persistentvolumes"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    verbs: ["get", "list", "watch", "update", "patch"]
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims/status"]
+    verbs: ["update", "patch"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["list", "watch", "create", "update", "patch"]
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "list", "watch"]
   - apiGroups: ["storage.k8s.io"]
     resources: ["storageclasses", "csinodes", "volumeattachments"]
     verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: arcio-controller-binding
+subjects:
+  - kind: ServiceAccount
+    name: arcio-controller-sa
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  kind: ClusterRole
+  name: arcio-controller-role
+  apiGroup: rbac.authorization.k8s.io
+---
+# Namespace-scoped Lease leader election role for controller only
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: arcio-controller-lease-role
+  namespace: {{ .Release.Namespace }}
+rules:
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRoleBinding
+kind: RoleBinding
 metadata:
-  name: arcio-csi-binding
+  name: arcio-controller-lease-binding
+  namespace: {{ .Release.Namespace }}
 subjects:
   - kind: ServiceAccount
-    name: arcio-csi-sa
+    name: arcio-controller-sa
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  kind: Role
+  name: arcio-controller-lease-role
+  apiGroup: rbac.authorization.k8s.io
+---
+# Strictly read-only PVC metadata access for DaemonSet node agents (zero cluster write permissions)
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: arcio-node-role
+rules:
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: arcio-node-binding
+subjects:
+  - kind: ServiceAccount
+    name: arcio-node-sa
     namespace: {{ .Release.Namespace }}
 roleRef:
   kind: ClusterRole
-  name: arcio-csi-role
+  name: arcio-node-role
   apiGroup: rbac.authorization.k8s.io

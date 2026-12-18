@@ -1,3 +1,4 @@
+use crate::paths::set_path_mode;
 #[cfg(target_os = "linux")]
 use anyhow::anyhow;
 use anyhow::{bail, Result};
@@ -8,10 +9,12 @@ use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
+use uuid::Uuid;
 use xxhash_rust::xxh3::xxh3_64;
 
 pub const SLOT_MAGIC: u32 = 0x41524353; // "ARCS"
-pub const SLOT_VERSION: u32 = 1;
+pub const SLOT_VERSION: u32 = 2;
+const MAX_SLOT_VOLUMES: usize = 1_000_000;
 const ALIGN: usize = 4096;
 
 #[repr(C)]
@@ -29,6 +32,8 @@ pub struct NodeSlotFrameHeader {
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct PvcStatDelta {
     pub vol_uuid: [u8; 16],
+    /// Reconcile epoch this delta applies to (controller ignores deltas from stale epochs)
+    pub baseline_epoch: u64,
     pub logical_delta: i64,
     pub flash_delta: i64,
     pub s3_delta: i64,
@@ -58,14 +63,25 @@ pub struct NodeSlotWriter {
 
 impl NodeSlotWriter {
     pub fn new(path: impl AsRef<Path>) -> Self {
+        let p = path.as_ref().to_path_buf();
+        let initial_seq = read_node_slot_frame(&p)
+            .map(|(h, _)| h.seq_no)
+            .unwrap_or(0);
         Self {
-            path: path.as_ref().to_path_buf(),
-            seq_no: 0,
+            path: p,
+            seq_no: initial_seq,
         }
     }
 
+    pub fn current_seq(&self) -> u64 {
+        self.seq_no
+    }
+
     pub fn write_frame(&mut self, deltas: &[PvcStatDelta]) -> Result<u64> {
-        self.seq_no = self.seq_no.wrapping_add(1);
+        if deltas.len() > MAX_SLOT_VOLUMES {
+            bail!("slot volume count exceeds maximum");
+        }
+        self.seq_no = self.seq_no.wrapping_add(1).max(1);
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -82,9 +98,13 @@ impl NodeSlotWriter {
 
         let hdr_sz = std::mem::size_of::<NodeSlotFrameHeader>();
         let entry_sz = std::mem::size_of::<PvcStatDelta>();
+        let entries_bytes = std::mem::size_of_val(deltas);
         let ftr_sz = std::mem::size_of::<NodeSlotFrameFooter>();
-        let raw_len = hdr_sz + deltas.len() * entry_sz + ftr_sz;
-        let aligned_len = ((raw_len + ALIGN - 1) / ALIGN) * ALIGN;
+        let raw_len = hdr_sz
+            .checked_add(entries_bytes)
+            .and_then(|v| v.checked_add(ftr_sz))
+            .ok_or_else(|| anyhow::anyhow!("slot frame size overflow"))?;
+        let aligned_len = raw_len.div_ceil(ALIGN) * ALIGN;
 
         // Allocate 4KB-aligned buffer for O_DIRECT
         let mut aligned = AlignedBuf::new(aligned_len);
@@ -105,7 +125,7 @@ impl NodeSlotWriter {
                 );
             }
         }
-        let payload_end = hdr_sz + deltas.len() * entry_sz;
+        let payload_end = hdr_sz + entries_bytes;
         let csum = xxh3_64(&buf[..payload_end]);
         let ftr = NodeSlotFrameFooter {
             seq_no_mirror: self.seq_no,
@@ -137,8 +157,19 @@ pub fn read_node_slot_frame(path: &Path) -> Result<(NodeSlotFrameHeader, Vec<Pvc
         bail!("invalid slot magic/version");
     }
     let count = hdr.volume_count as usize;
-    let payload_end = hdr_sz + count * entry_sz;
-    if data.len() < payload_end + ftr_sz {
+    if count > MAX_SLOT_VOLUMES {
+        bail!("slot volume count exceeds maximum");
+    }
+    let entries_bytes = count
+        .checked_mul(entry_sz)
+        .ok_or_else(|| anyhow::anyhow!("slot entries size overflow"))?;
+    let payload_end = hdr_sz
+        .checked_add(entries_bytes)
+        .ok_or_else(|| anyhow::anyhow!("slot payload_end overflow"))?;
+    let total_needed = payload_end
+        .checked_add(ftr_sz)
+        .ok_or_else(|| anyhow::anyhow!("slot total size overflow"))?;
+    if data.len() < total_needed {
         bail!("truncated slot payload");
     }
     let ftr: NodeSlotFrameFooter =
@@ -164,6 +195,8 @@ pub fn read_node_slot_frame(path: &Path) -> Result<(NodeSlotFrameHeader, Vec<Pvc
 pub struct PvcSummaryEntry {
     pub vol_uuid: [u8; 16],
     pub vol_id: String,
+    #[serde(default)]
+    pub baseline_epoch: u64,
     pub logical_used: i64,
     pub flash_used: i64,
     pub s3_used: i64,
@@ -193,15 +226,30 @@ pub struct ClusterSummary {
 impl ClusterSummary {
     pub fn write_atomic(&self, path: &Path) -> Result<()> {
         let payload = serde_json::to_vec(self)?;
+        let payload_len = u32::try_from(payload.len())
+            .map_err(|_| anyhow::anyhow!("cluster summary exceeds 4GiB"))?;
         let csum = xxh3_64(&payload);
-        let tmp = path.with_extension("bin.tmp");
-        let mut f = File::create(&tmp)?;
-        f.write_all(&SLOT_MAGIC.to_le_bytes())?;
-        f.write_all(&csum.to_le_bytes())?;
-        f.write_all(&(payload.len() as u32).to_le_bytes())?;
-        f.write_all(&payload)?;
-        f.sync_all()?;
+        let parent = path
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("missing parent dir for cluster summary"))?;
+        let fname = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("cluster_summary.bin");
+        let tmp = parent.join(format!("{}.tmp.{}", fname, Uuid::new_v4().simple()));
+        {
+            let mut f = File::create(&tmp)?;
+            let _ = set_path_mode(&tmp, 0o600);
+            f.write_all(&SLOT_MAGIC.to_le_bytes())?;
+            f.write_all(&csum.to_le_bytes())?;
+            f.write_all(&payload_len.to_le_bytes())?;
+            f.write_all(&payload)?;
+            f.sync_all()?;
+        }
         std::fs::rename(&tmp, path)?;
+        if let Ok(dir_f) = File::open(parent) {
+            let _ = dir_f.sync_all();
+        }
         Ok(())
     }
 
@@ -216,10 +264,13 @@ impl ClusterSummary {
         }
         let expected_csum = u64::from_le_bytes(data[4..12].try_into()?);
         let len = u32::from_le_bytes(data[12..16].try_into()?) as usize;
-        if data.len() < 16 + len {
+        let end = 16usize
+            .checked_add(len)
+            .ok_or_else(|| anyhow::anyhow!("cluster summary length overflow"))?;
+        if data.len() < end {
             bail!("truncated cluster summary");
         }
-        let payload = &data[16..16 + len];
+        let payload = &data[16..end];
         if xxh3_64(payload) != expected_csum {
             bail!("cluster summary checksum mismatch");
         }
@@ -265,16 +316,24 @@ fn write_aligned_direct_or_fallback(path: &Path, buf: &AlignedBuf) -> Result<()>
     let res = OpenOptions::new()
         .create(true)
         .write(true)
+        .truncate(false)
+        .mode(0o600)
         .custom_flags(libc::O_DIRECT)
         .open(path);
     match res {
         Ok(mut f) => {
             f.seek(SeekFrom::Start(0))?;
             f.write_all(buf.as_slice())?;
+            f.sync_data()?;
             Ok(())
         }
         Err(_) => {
-            let mut f = OpenOptions::new().create(true).write(true).open(path)?;
+            let mut f = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(path)?;
             f.seek(SeekFrom::Start(0))?;
             f.write_all(buf.as_slice())?;
             f.sync_data()?;
@@ -285,9 +344,16 @@ fn write_aligned_direct_or_fallback(path: &Path, buf: &AlignedBuf) -> Result<()>
 
 #[cfg(not(target_os = "linux"))]
 fn write_aligned_direct_or_fallback(path: &Path, buf: &AlignedBuf) -> Result<()> {
-    let mut f = OpenOptions::new().create(true).write(true).open(path)?;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)?;
     f.seek(SeekFrom::Start(0))?;
     f.write_all(buf.as_slice())?;
+    f.sync_data()?;
     Ok(())
 }
 
@@ -299,15 +365,28 @@ fn read_direct_or_fallback(path: &Path) -> Result<Vec<u8>> {
     if size == 0 {
         return Err(anyhow!("empty slot file"));
     }
-    let aligned_sz = ((size + ALIGN - 1) / ALIGN) * ALIGN;
+    let aligned_sz = size.div_ceil(ALIGN) * ALIGN;
     if let Ok(mut f) = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECT)
         .open(path)
     {
         let mut abuf = AlignedBuf::new(aligned_sz);
-        if let Ok(n) = f.read(abuf.as_mut_slice()) {
-            return Ok(abuf.as_slice()[..n].to_vec());
+        let mut total = 0usize;
+        let slice = abuf.as_mut_slice();
+        while total < slice.len() {
+            match f.read(&mut slice[total..]) {
+                Ok(0) => break,
+                Ok(n) => total += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    total = 0;
+                    break;
+                }
+            }
+        }
+        if total > 0 {
+            return Ok(abuf.as_slice()[..total].to_vec());
         }
     }
     Ok(std::fs::read(path)?)
@@ -323,13 +402,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_slot_roundtrip() {
+    fn test_slot_roundtrip_and_restart_seq_continuity() {
         let dir = std::env::temp_dir().join(format!("arcio_slot_test_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let slot_path = dir.join("node_a.slot");
         let mut w = NodeSlotWriter::new(&slot_path);
         let d = PvcStatDelta {
             vol_uuid: [7u8; 16],
+            baseline_epoch: 3,
             logical_delta: 4096,
             flash_delta: 4096,
             inode_delta: 2,
@@ -340,6 +420,13 @@ mod tests {
         assert_eq!(hdr.seq_no, 1);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].logical_delta, 4096);
+        assert_eq!(entries[0].baseline_epoch, 3);
+
+        // Simulate daemon restart: seq_no continues monotonically instead of resetting to 1
+        let mut w2 = NodeSlotWriter::new(&slot_path);
+        let seq2 = w2.write_frame(&[d]).unwrap();
+        assert_eq!(seq2, 2);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,4 +1,58 @@
-use std::path::{Path, PathBuf};
+use anyhow::{bail, Result};
+use std::path::{Component, Path, PathBuf};
+
+/// Strict zero-trust validation for volume identifiers used as filesystem/S3 path components.
+pub fn validate_vol_id(vol_id: &str) -> Result<()> {
+    if vol_id.is_empty() || vol_id.len() > 128 {
+        bail!("invalid vol_id length: {}", vol_id.len());
+    }
+    if vol_id == "." || vol_id == ".." || vol_id.contains("..") {
+        bail!("invalid vol_id traversal component: '{}'", vol_id);
+    }
+    if !vol_id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+    {
+        bail!("invalid characters in vol_id: '{}'", vol_id);
+    }
+    if vol_id.starts_with('.') {
+        bail!("vol_id must not start with '.': '{}'", vol_id);
+    }
+    Ok(())
+}
+
+/// Validate a relative subpath within a volume (rejects `..`, root/prefix, NUL, and control chars).
+pub fn validate_relative_subpath(subpath: &str) -> Result<PathBuf> {
+    let trimmed = subpath.trim().trim_start_matches('/');
+    if trimmed.is_empty() {
+        return Ok(PathBuf::new());
+    }
+    if trimmed.len() > 4096 || trimmed.bytes().any(|b| b == 0 || b < 0x20 || b == b'\\') {
+        bail!("invalid characters or length in subpath");
+    }
+    let mut clean = PathBuf::new();
+    for comp in Path::new(trimmed).components() {
+        match comp {
+            Component::Normal(seg) => {
+                if seg.is_empty() || seg == "." || seg == ".." {
+                    bail!("invalid path component in subpath");
+                }
+                clean.push(seg);
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                bail!("subpath must not traverse parent or root directories");
+            }
+        }
+    }
+    Ok(clean)
+}
+
+/// Explicitly set POSIX mode bits on a directory or file (guards against permissive umask).
+pub fn set_path_mode(path: &Path, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+}
 
 #[derive(Debug, Clone)]
 pub struct PoolPaths {
@@ -21,7 +75,8 @@ impl PoolPaths {
     }
 
     pub fn node_slot_path(&self, node_name: &str) -> PathBuf {
-        self.stats_dir().join(format!("node_{}.slot", sanitize_name(node_name)))
+        self.stats_dir()
+            .join(format!("node_{}.slot", sanitize_name(node_name)))
     }
 
     pub fn cluster_summary_path(&self) -> PathBuf {
@@ -36,41 +91,61 @@ impl PoolPaths {
         self.ctrl_dir().join("blobs")
     }
 
-    pub fn volume_blobs_dir(&self, vol_id: &str) -> PathBuf {
-        self.blobs_dir().join(vol_id)
+    pub fn volume_blobs_dir(&self, vol_id: &str) -> Result<PathBuf> {
+        validate_vol_id(vol_id)?;
+        Ok(self.blobs_dir().join(vol_id))
     }
 
-    pub fn volume_inflight_log(&self, vol_id: &str) -> PathBuf {
-        self.volume_blobs_dir(vol_id).join("inflight.log")
+    pub fn volume_inflight_dir(&self, vol_id: &str) -> Result<PathBuf> {
+        Ok(self.volume_blobs_dir(vol_id)?.join("inflight"))
     }
 
-    pub fn volume_blob_meta_dir(&self, vol_id: &str) -> PathBuf {
-        self.volume_blobs_dir(vol_id).join("meta")
+    pub fn volume_inflight_log(&self, vol_id: &str) -> Result<PathBuf> {
+        Ok(self.volume_blobs_dir(vol_id)?.join("inflight.log"))
     }
 
-    pub fn volume_ref_deltas_log(&self, vol_id: &str, node_name: &str) -> PathBuf {
-        self.volume_blobs_dir(vol_id)
-            .join(format!("ref_deltas_{}.log", sanitize_name(node_name)))
+    pub fn volume_blob_meta_dir(&self, vol_id: &str) -> Result<PathBuf> {
+        Ok(self.volume_blobs_dir(vol_id)?.join("meta"))
+    }
+
+    pub fn volume_ref_deltas_log(&self, vol_id: &str, node_name: &str) -> Result<PathBuf> {
+        Ok(self
+            .volume_blobs_dir(vol_id)?
+            .join(format!("ref_deltas_{}.log", sanitize_name(node_name))))
+    }
+
+    pub fn volume_ref_deltas_dated_log(
+        &self,
+        vol_id: &str,
+        node_name: &str,
+        day_tag: &str,
+    ) -> Result<PathBuf> {
+        Ok(self.volume_blobs_dir(vol_id)?.join(format!(
+            "ref_deltas_{}_{}.log",
+            sanitize_name(node_name),
+            sanitize_name(day_tag)
+        )))
     }
 
     pub fn volumes_dir(&self) -> PathBuf {
         self.root.join("volumes")
     }
 
-    pub fn volume_root(&self, vol_id: &str) -> PathBuf {
-        self.volumes_dir().join(vol_id)
+    pub fn volume_root(&self, vol_id: &str) -> Result<PathBuf> {
+        validate_vol_id(vol_id)?;
+        Ok(self.volumes_dir().join(vol_id))
     }
 
-    pub fn volume_meta_path(&self, vol_id: &str) -> PathBuf {
-        self.volume_root(vol_id).join(".meta.json")
+    pub fn volume_meta_path(&self, vol_id: &str) -> Result<PathBuf> {
+        Ok(self.volume_root(vol_id)?.join(".meta.json"))
     }
 
-    pub fn volume_data_dir(&self, vol_id: &str) -> PathBuf {
-        self.volume_root(vol_id).join("data")
+    pub fn volume_data_dir(&self, vol_id: &str) -> Result<PathBuf> {
+        Ok(self.volume_root(vol_id)?.join("data"))
     }
 
-    pub fn volume_trash_dir(&self, vol_id: &str) -> PathBuf {
-        self.volume_root(vol_id).join(".trash")
+    pub fn volume_trash_dir(&self, vol_id: &str) -> Result<PathBuf> {
+        Ok(self.volume_root(vol_id)?.join(".trash"))
     }
 
     pub fn vol_trash_dir(&self) -> PathBuf {
@@ -78,16 +153,29 @@ impl PoolPaths {
     }
 
     pub fn ensure_base_dirs(&self) -> std::io::Result<()> {
-        std::fs::create_dir_all(self.stats_dir())?;
-        std::fs::create_dir_all(self.blobs_dir())?;
-        std::fs::create_dir_all(self.volumes_dir())?;
-        std::fs::create_dir_all(self.vol_trash_dir())?;
+        let ctrl = self.ctrl_dir();
+        let stats = self.stats_dir();
+        let blobs = self.blobs_dir();
+        let vols = self.volumes_dir();
+        let vtrash = self.vol_trash_dir();
+
+        std::fs::create_dir_all(&stats)?;
+        std::fs::create_dir_all(&blobs)?;
+        std::fs::create_dir_all(&vols)?;
+        std::fs::create_dir_all(&vtrash)?;
+
+        // Enforce least-privilege directory modes on control plane paths
+        let _ = set_path_mode(&ctrl, 0o700);
+        let _ = set_path_mode(&stats, 0o700);
+        let _ = set_path_mode(&blobs, 0o700);
+        let _ = set_path_mode(&vtrash, 0o700);
+        let _ = set_path_mode(&vols, 0o755);
         Ok(())
     }
 }
 
 pub fn sanitize_name(input: &str) -> String {
-    input
+    let mut s: String = input
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
@@ -96,5 +184,55 @@ pub fn sanitize_name(input: &str) -> String {
                 '_'
             }
         })
-        .collect()
+        .collect();
+    while s.contains("..") {
+        s = s.replace("..", "_");
+    }
+    let trimmed = s.trim_matches('.');
+    if trimmed.is_empty() {
+        "_".to_string()
+    } else if trimmed.len() > 128 {
+        trimmed[..128].to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_validate_vol_id_rejects_traversal() {
+        assert!(validate_vol_id("default-data-pvc-123").is_ok());
+        assert!(validate_vol_id("").is_err());
+        assert!(validate_vol_id(".").is_err());
+        assert!(validate_vol_id("..").is_err());
+        assert!(validate_vol_id("../.arc_ctrl").is_err());
+        assert!(validate_vol_id("a/b").is_err());
+        assert!(validate_vol_id(".hidden").is_err());
+        assert!(validate_vol_id("a..b").is_err());
+        assert!(validate_vol_id(&"a".repeat(129)).is_err());
+    }
+
+    #[test]
+    fn test_validate_relative_subpath_rejects_escape() {
+        assert_eq!(
+            validate_relative_subpath("/models/llama/weights").unwrap(),
+            PathBuf::from("models/llama/weights")
+        );
+        assert_eq!(validate_relative_subpath("").unwrap(), PathBuf::new());
+        assert!(validate_relative_subpath("../../victim/data").is_err());
+        assert!(validate_relative_subpath("a/../b").is_err());
+        assert!(validate_relative_subpath("a\0b").is_err());
+        assert!(validate_relative_subpath("a\\b").is_err());
+    }
+
+    #[test]
+    fn test_sanitize_name_blocks_dots() {
+        assert_eq!(sanitize_name(".."), "_");
+        assert_eq!(sanitize_name("."), "_");
+        assert_eq!(sanitize_name(""), "_");
+        assert_eq!(sanitize_name("node-01.cluster"), "node-01.cluster");
+    }
 }

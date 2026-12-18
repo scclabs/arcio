@@ -39,18 +39,21 @@ impl TarPackBuilder {
         if clean.len() > 100 {
             let mut long_bytes = clean.as_bytes().to_vec();
             long_bytes.push(0);
-            let long_hdr = make_tar_header("././@LongLink", long_bytes.len() as u64, 0o644, mtime, b'L');
+            let long_hdr = make_tar_header(
+                "././@LongLink",
+                long_bytes.len() as u64,
+                0o644,
+                mtime,
+                b'L',
+            );
             self.buf.extend_from_slice(&long_hdr);
             self.buf.extend_from_slice(&long_bytes);
             let pad = (512 - (long_bytes.len() % 512)) % 512;
             self.buf.resize(self.buf.len() + pad, 0);
         }
 
-        let short_name = if clean.len() > 100 {
-            &clean[..100]
-        } else {
-            clean
-        };
+        // UTF-8 safe truncation to <= 100 bytes (never panics on multibyte filenames)
+        let short_name = truncate_utf8_bytes(clean, 100);
         let hdr = make_tar_header(short_name, data.len() as u64, mode & 0o7777, mtime, b'0');
         self.buf.extend_from_slice(&hdr);
 
@@ -78,17 +81,28 @@ impl TarPackBuilder {
     }
 }
 
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 fn make_tar_header(name: &str, size: u64, mode: u32, mtime: u64, typeflag: u8) -> [u8; 512] {
     let mut h = [0u8; 512];
     let nb = name.as_bytes();
     let nlen = nb.len().min(100);
     h[..nlen].copy_from_slice(&nb[..nlen]);
 
-    write_octal(&mut h[100..108], mode as u64);
-    write_octal(&mut h[108..116], 0);
-    write_octal(&mut h[116..124], 0);
-    write_octal(&mut h[124..136], size);
-    write_octal(&mut h[136..148], mtime);
+    write_numeric(&mut h[100..108], mode as u64);
+    write_numeric(&mut h[108..116], 0);
+    write_numeric(&mut h[116..124], 0);
+    write_numeric(&mut h[124..136], size);
+    write_numeric(&mut h[136..148], mtime);
 
     // Checksum field filled with ASCII spaces during calculation
     for b in &mut h[148..156] {
@@ -105,13 +119,25 @@ fn make_tar_header(name: &str, size: u64, mode: u32, mtime: u64, typeflag: u8) -
     h
 }
 
-fn write_octal(dst: &mut [u8], val: u64) {
+/// Write POSIX octal when value fits; fall back to GNU base-256 binary encoding for >8GiB sizes.
+fn write_numeric(dst: &mut [u8], val: u64) {
     let width = dst.len() - 1;
-    let s = format!("{:0width$o}", val, width = width);
-    let sb = s.as_bytes();
-    let copy_len = sb.len().min(width);
-    dst[..copy_len].copy_from_slice(&sb[sb.len() - copy_len..]);
-    dst[width] = 0;
+    let max_octal = (1u64.checked_shl((width * 3) as u32)).map(|v| v - 1).unwrap_or(u64::MAX);
+    if val <= max_octal {
+        let s = format!("{:0width$o}", val, width = width);
+        let sb = s.as_bytes();
+        let copy_len = sb.len().min(width);
+        dst[..copy_len].copy_from_slice(&sb[sb.len() - copy_len..]);
+        dst[width] = 0;
+    } else {
+        dst.fill(0);
+        dst[0] = 0x80;
+        let be = val.to_be_bytes();
+        let dst_len = dst.len();
+        let start = dst_len.saturating_sub(be.len());
+        let copy_n = dst_len - start;
+        dst[start..].copy_from_slice(&be[be.len() - copy_n..]);
+    }
 }
 
 #[cfg(test)]
@@ -125,9 +151,38 @@ mod tests {
         let e2 = b.add_file("sub/b.bin", &[42u8; 700], 0o644, 1700000000);
         let (raw, entries) = b.finish();
         assert_eq!(entries.len(), 2);
-        assert_eq!(&raw[e1.off as usize..(e1.off + e1.len) as usize], b"hello world");
-        assert_eq!(&raw[e2.off as usize..(e2.off + e2.len) as usize], &[42u8; 700]);
+        assert_eq!(
+            &raw[e1.off as usize..(e1.off + e1.len) as usize],
+            b"hello world"
+        );
+        assert_eq!(
+            &raw[e2.off as usize..(e2.off + e2.len) as usize],
+            &[42u8; 700]
+        );
         assert_eq!(e1.off % 512, 0);
         assert_eq!(e2.off % 512, 0);
+    }
+
+    #[test]
+    fn test_tar_pack_multibyte_long_utf8_path_no_panic() {
+        let mut b = TarPackBuilder::with_capacity(4096);
+        // 35 Chinese characters = 105 bytes, byte 100 lands mid-character
+        let long_utf8 = format!("{}/模型权重文件.bin", "数据集目录".repeat(7));
+        assert!(long_utf8.len() > 100);
+        assert!(!long_utf8.is_char_boundary(100));
+        let e = b.add_file(&long_utf8, b"weights", 0o644, 1700000000);
+        let (raw, entries) = b.finish();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(&raw[e.off as usize..(e.off + e.len) as usize], b"weights");
+    }
+
+    #[test]
+    fn test_tar_header_large_size_base256() {
+        let mut field = [0u8; 12];
+        let huge = 10u64 << 30; // 10 GiB > 8 GiB octal cap
+        write_numeric(&mut field, huge);
+        assert_eq!(field[0], 0x80);
+        let decoded = u64::from_be_bytes(field[4..12].try_into().unwrap());
+        assert_eq!(decoded, huge);
     }
 }

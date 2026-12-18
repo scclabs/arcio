@@ -1,7 +1,7 @@
 use anyhow::{anyhow, bail, Result};
 use arcio_common::{
-    parse_duration_secs, BlobKind, BlobLedger, BlobMeta, ClusterSummary, PoolPaths,
-    PvcSummaryEntry, TierSpec, VolumeMeta, XATTR_TIER,
+    parse_duration_secs, validate_relative_subpath, validate_vol_id, BlobKind, BlobLedger,
+    BlobMeta, ClusterSummary, PoolPaths, PvcSummaryEntry, TierSpec, VolumeMeta, XATTR_TIER,
 };
 use arcio_fuse::sys;
 use arcio_s3::{S3Client, S3Config, TarPackBuilder};
@@ -9,9 +9,13 @@ use chrono::Utc;
 use clap::{Args, Parser, Subcommand};
 use std::collections::HashMap;
 use std::ffi::CString;
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
+
+const MAX_WALK_DEPTH: usize = 256;
 
 #[derive(Parser)]
 #[command(name = "arcctl", about = "ArcIO Hybrid-Flash CSI Operations & Migration CLI")]
@@ -32,10 +36,11 @@ struct S3Args {
     s3_prefix: String,
     #[arg(long, env = "ARCIO_S3_REGION", default_value = "us-east-1")]
     s3_region: String,
-    #[arg(long, env = "ARCIO_S3_ACCESS_KEY", default_value = "")]
-    s3_access_key: String,
-    #[arg(long, env = "ARCIO_S3_SECRET_KEY", default_value = "")]
-    s3_secret_key: String,
+    /// Optional secret file path (secrets are intentionally NOT accepted via CLI args)
+    #[arg(long)]
+    s3_secret_key_file: Option<PathBuf>,
+    #[arg(long, env = "ARCIO_S3_CA_CERT_FILE")]
+    s3_ca_cert_file: Option<PathBuf>,
 }
 
 impl S3Args {
@@ -43,14 +48,28 @@ impl S3Args {
         if self.s3_endpoint.is_empty() || self.s3_bucket.is_empty() {
             bail!("S3 endpoint and bucket must be specified via flags or ARCIO_S3_* env vars");
         }
+        let access_key = std::env::var("ARCIO_S3_ACCESS_KEY").unwrap_or_default();
+        let secret_key = if let Some(ref f) = self.s3_secret_key_file {
+            std::fs::read_to_string(f)?.trim().to_string()
+        } else {
+            std::env::var("ARCIO_S3_SECRET_KEY").unwrap_or_default()
+        };
+        let ca_cert_pem = if let Some(ref f) = self.s3_ca_cert_file {
+            Some(std::fs::read_to_string(f)?)
+        } else {
+            std::env::var("ARCIO_S3_CA_CERT_PEM")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        };
         S3Client::new(S3Config {
             endpoint: self.s3_endpoint.clone(),
             bucket: self.s3_bucket.clone(),
             prefix: self.s3_prefix.clone(),
             region: self.s3_region.clone(),
-            access_key: self.s3_access_key.clone(),
-            secret_key: self.s3_secret_key.clone(),
+            access_key,
+            secret_key,
             force_path_style: true,
+            ca_cert_pem,
             ..Default::default()
         })
     }
@@ -84,7 +103,7 @@ enum Command {
         #[command(flatten)]
         s3: S3Args,
     },
-    /// Online non-blocking quota reconciliation for a volume (updates baseline.slot)
+    /// Online non-blocking quota reconciliation for a volume (advances baseline_epoch in baseline.slot)
     QuotaReconcile {
         #[arg(long)]
         vol_id: String,
@@ -98,9 +117,9 @@ enum Command {
     },
     /// List soft-deleted PVCs in `.vol_trash`
     PvcTrashList,
-    /// Query or toggle on-demand slow-request trace on a running `arcio-node` HTTP debug endpoint
+    /// Query or toggle on-demand slow-request trace on a running `arcio-node` loopback debug endpoint
     Trace {
-        #[arg(long, default_value = "http://127.0.0.1:9108")]
+        #[arg(long, default_value = "http://127.0.0.1:9109")]
         node_url: String,
         #[arg(long)]
         vol_id: String,
@@ -109,9 +128,9 @@ enum Command {
         #[arg(long)]
         disable: bool,
     },
-    /// Trigger warmup on a running `arcio-node` HTTP endpoint
+    /// Trigger warmup on a running `arcio-node` loopback debug endpoint
     Warmup {
-        #[arg(long, default_value = "http://127.0.0.1:9108")]
+        #[arg(long, default_value = "http://127.0.0.1:9109")]
         node_url: String,
         #[arg(long)]
         vol_id: String,
@@ -136,6 +155,7 @@ async fn main() -> Result<()> {
             vol_id,
             s3,
         } => {
+            validate_vol_id(&vol_id)?;
             let cold_secs = parse_duration_secs(&cold_older_than)?;
             let s3_client = s3.build()?;
             cmd_migrate(&paths, &s3_client, &src_dir, &vol_id, cold_secs).await
@@ -147,11 +167,27 @@ async fn main() -> Result<()> {
             target_subpath,
             s3,
         } => {
+            validate_vol_id(&vol_id)?;
             let s3_client = s3.build()?;
-            cmd_import_s3(&paths, &s3_client, &src_bucket, &src_prefix, &vol_id, &target_subpath).await
+            cmd_import_s3(
+                &paths,
+                &s3_client,
+                &src_bucket,
+                &src_prefix,
+                &vol_id,
+                &target_subpath,
+            )
+            .await
         }
-        Command::QuotaReconcile { vol_id } => cmd_reconcile(&paths, &vol_id),
+        Command::QuotaReconcile { vol_id } => {
+            validate_vol_id(&vol_id)?;
+            cmd_reconcile(&paths, &vol_id)
+        }
         Command::PvcRestore { vol_id, new_vol_id } => {
+            validate_vol_id(&vol_id)?;
+            if let Some(ref nv) = new_vol_id {
+                validate_vol_id(nv)?;
+            }
             cmd_pvc_restore(&paths, &vol_id, new_vol_id.as_deref())
         }
         Command::PvcTrashList => cmd_pvc_trash_list(&paths),
@@ -161,15 +197,18 @@ async fn main() -> Result<()> {
             slow_ms,
             disable,
         } => {
-            let url = format!(
-                "{}/debug/trace/{}?enable={}&slow_ms={}&limit=100",
-                node_url.trim_end_matches('/'),
-                vol_id,
-                !disable,
-                slow_ms
-            );
-            let txt = reqwest::get(&url).await?.text().await?;
-            println!("{}", txt);
+            validate_vol_id(&vol_id)?;
+            let mut url = reqwest::Url::parse(&node_url)?;
+            url.path_segments_mut()
+                .map_err(|_| anyhow!("invalid node_url"))?
+                .extend(["debug", "trace", &vol_id]);
+            url.query_pairs_mut()
+                .append_pair("enable", &(!disable).to_string())
+                .append_pair("slow_ms", &slow_ms.to_string())
+                .append_pair("limit", "100");
+            let cli = reqwest::Client::new();
+            let resp = cli.post(url).send().await?.error_for_status()?;
+            println!("{}", resp.text().await?);
             Ok(())
         }
         Command::Warmup {
@@ -178,16 +217,18 @@ async fn main() -> Result<()> {
             subpath,
             to_flash,
         } => {
-            let url = format!(
-                "{}/debug/warmup/{}?subpath={}&to_flash={}",
-                node_url.trim_end_matches('/'),
-                vol_id,
-                subpath,
-                to_flash
-            );
+            validate_vol_id(&vol_id)?;
+            let clean_sub = validate_relative_subpath(&subpath)?;
+            let mut url = reqwest::Url::parse(&node_url)?;
+            url.path_segments_mut()
+                .map_err(|_| anyhow!("invalid node_url"))?
+                .extend(["debug", "warmup", &vol_id]);
+            url.query_pairs_mut()
+                .append_pair("subpath", &clean_sub.to_string_lossy())
+                .append_pair("to_flash", &to_flash.to_string());
             let cli = reqwest::Client::new();
-            let txt = cli.post(&url).send().await?.text().await?;
-            println!("{}", txt);
+            let resp = cli.post(url).send().await?.error_for_status()?;
+            println!("{}", resp.text().await?);
             Ok(())
         }
         Command::Info => {
@@ -198,6 +239,16 @@ async fn main() -> Result<()> {
     }
 }
 
+struct MigrateFileMeta {
+    src_path: PathBuf,
+    rel_path: String,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    mtime: i64,
+    mtime_nsec: i64,
+}
+
 async fn cmd_migrate(
     paths: &PoolPaths,
     s3: &S3Client,
@@ -205,41 +256,63 @@ async fn cmd_migrate(
     vol_id: &str,
     cold_older_than_secs: u64,
 ) -> Result<()> {
-    let dst_data = paths.volume_data_dir(vol_id);
+    let dst_data = paths.volume_data_dir(vol_id)?;
     if !dst_data.exists() {
-        bail!("destination volume '{}' does not exist at {}", vol_id, dst_data.display());
+        bail!(
+            "destination volume '{}' does not exist at {}",
+            vol_id,
+            dst_data.display()
+        );
     }
     let ledger = BlobLedger::new(paths.clone());
     let now = now_secs();
-    let mut files = Vec::new();
-    walk_files(src_dir, src_dir, &mut files)?;
+    let entries = walk_entries_iterative(src_dir)?;
 
     let mut hot_count = 0usize;
     let mut cold_count = 0usize;
-    let mut cold_batch: Vec<(PathBuf, String, u64, u32, u64)> = Vec::new();
+    let mut symlink_count = 0usize;
+    let mut cold_batch: Vec<MigrateFileMeta> = Vec::new();
     let mut cold_batch_bytes = 0usize;
 
-    for (src_path, rel_path) in files {
+    for (src_path, rel_path) in entries {
         let meta = std::fs::symlink_metadata(&src_path)?;
-        if !meta.is_file() {
-            continue;
-        }
-        use std::os::unix::fs::MetadataExt;
-        let sz = meta.len();
-        let mtime = meta.mtime().max(0) as u64;
-        let age = now.saturating_sub(mtime);
         let dst_path = dst_data.join(&rel_path);
         if let Some(p) = dst_path.parent() {
             std::fs::create_dir_all(p)?;
         }
+        if meta.file_type().is_symlink() {
+            let target = std::fs::read_link(&src_path)?;
+            let _ = std::fs::remove_file(&dst_path);
+            std::os::unix::fs::symlink(&target, &dst_path)?;
+            if let Ok(cdst) = CString::new(dst_path.to_string_lossy().as_bytes()) {
+                unsafe {
+                    let _ = libc::lchown(cdst.as_ptr(), meta.uid(), meta.gid());
+                }
+            }
+            symlink_count += 1;
+            continue;
+        }
+        if !meta.is_file() {
+            continue;
+        }
+        let sz = meta.len();
+        let mtime = meta.mtime();
+        let mtime_nsec = meta.mtime_nsec();
+        let age = now.saturating_sub(mtime.max(0) as u64);
 
         if age < cold_older_than_secs || sz == 0 {
+            if std::fs::symlink_metadata(&dst_path)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                let _ = std::fs::remove_file(&dst_path);
+            }
             std::fs::copy(&src_path, &dst_path)?;
+            preserve_file_meta(&dst_path, meta.uid(), meta.gid(), meta.mode(), mtime, mtime_nsec);
             hot_count += 1;
         } else if sz >= 16 * 1024 * 1024 {
-            // Stream large cold file directly to S3 large/ and write 0-byte stub on flash!
             let blob_id = format!("l_{}", &Uuid::new_v4().simple().to_string()[..12]);
-            let s3_key = s3.volume_large_key(vol_id, &blob_id);
+            let s3_key = s3.volume_large_key(vol_id, &blob_id)?;
             ledger.record_inflight(vol_id, &blob_id, &s3_key)?;
             let xxh3 = s3.put_large_file(vol_id, &s3_key, &src_path, sz).await?;
             ledger.write_meta(
@@ -253,25 +326,44 @@ async fn cmd_migrate(
                     member_paths: vec![rel_path.clone()],
                 },
             )?;
-            ledger.clear_inflight(vol_id)?;
-            create_cold_stub(&dst_path, &TierSpec::Large { blob_id, sz, xxh3 }, meta.mode())?;
+            ledger.remove_inflight(vol_id, &blob_id)?;
+            create_cold_stub(
+                &dst_path,
+                &TierSpec::Large { blob_id, sz, xxh3 },
+                meta.uid(),
+                meta.gid(),
+                meta.mode(),
+                mtime,
+                mtime_nsec,
+            )?;
             cold_count += 1;
         } else {
             if !cold_batch.is_empty() && cold_batch_bytes + (sz as usize) > 64 * 1024 * 1024 {
-                cold_count += flush_migrate_pack(s3, &ledger, &dst_data, vol_id, &cold_batch).await?;
+                cold_count +=
+                    flush_migrate_pack(s3, &ledger, &dst_data, vol_id, &cold_batch).await?;
                 cold_batch.clear();
                 cold_batch_bytes = 0;
             }
             cold_batch_bytes += sz as usize;
-            cold_batch.push((src_path, rel_path, sz, meta.mode(), mtime));
+            cold_batch.push(MigrateFileMeta {
+                src_path,
+                rel_path,
+                mode: meta.mode(),
+                uid: meta.uid(),
+                gid: meta.gid(),
+                mtime,
+                mtime_nsec,
+            });
         }
     }
     if !cold_batch.is_empty() {
         cold_count += flush_migrate_pack(s3, &ledger, &dst_data, vol_id, &cold_batch).await?;
     }
+    // Automatically reconcile quota baseline after migration
+    let _ = cmd_reconcile(paths, vol_id);
     println!(
-        "migrate complete: vol_id={} hot_files={} cold_stub_files={}",
-        vol_id, hot_count, cold_count
+        "migrate complete: vol_id={} hot_files={} cold_stub_files={} symlinks={}",
+        vol_id, hot_count, cold_count, symlink_count
     );
     Ok(())
 }
@@ -281,20 +373,20 @@ async fn flush_migrate_pack(
     ledger: &BlobLedger,
     dst_data: &Path,
     vol_id: &str,
-    batch: &[(PathBuf, String, u64, u32, u64)],
+    batch: &[MigrateFileMeta],
 ) -> Result<usize> {
     let mut builder = TarPackBuilder::with_capacity(64 * 1024 * 1024);
     let mut entries = Vec::new();
     let mut total_bytes = 0i64;
-    for (src, rel, _sz, mode, mtime) in batch {
-        let data = tokio::fs::read(src).await?;
-        let pm = builder.add_file(rel, &data, *mode, *mtime);
-        total_bytes += pm.len as i64;
-        entries.push((rel.clone(), *mode, pm));
+    for item in batch {
+        let data = tokio::fs::read(&item.src_path).await?;
+        let pm = builder.add_file(&item.rel_path, &data, item.mode, item.mtime.max(0) as u64);
+        total_bytes = total_bytes.saturating_add(pm.len as i64);
+        entries.push((item, pm));
     }
     let ym = Utc::now().format("%Y-%m").to_string();
     let pack_id = format!("{}/m_{}.tar", ym, &Uuid::new_v4().simple().to_string()[..12]);
-    let s3_key = s3.volume_pack_key(vol_id, &pack_id);
+    let s3_key = s3.volume_pack_key(vol_id, &pack_id)?;
     let (raw, _) = builder.finish();
     ledger.record_inflight(vol_id, &pack_id, &s3_key)?;
     s3.put_object(vol_id, &s3_key, raw).await?;
@@ -306,12 +398,12 @@ async fn flush_migrate_pack(
             kind: BlobKind::Pack,
             total_bytes,
             created_at_secs: now_secs(),
-            member_paths: entries.iter().map(|(r, _, _)| r.clone()).collect(),
+            member_paths: entries.iter().map(|(i, _)| i.rel_path.clone()).collect(),
         },
     )?;
-    ledger.clear_inflight(vol_id)?;
-    for (rel, mode, pm) in &entries {
-        let dst = dst_data.join(rel);
+    ledger.remove_inflight(vol_id, &pack_id)?;
+    for (item, pm) in &entries {
+        let dst = dst_data.join(&item.rel_path);
         create_cold_stub(
             &dst,
             &TierSpec::Pack {
@@ -321,7 +413,11 @@ async fn flush_migrate_pack(
                 sz: pm.len,
                 xxh3: pm.xxh3,
             },
-            *mode,
+            item.uid,
+            item.gid,
+            item.mode,
+            item.mtime,
+            item.mtime_nsec,
         )?;
     }
     Ok(entries.len())
@@ -335,11 +431,13 @@ async fn cmd_import_s3(
     vol_id: &str,
     target_subpath: &str,
 ) -> Result<()> {
-    let base = paths.volume_data_dir(vol_id).join(target_subpath.trim_start_matches('/'));
+    let clean_sub = validate_relative_subpath(target_subpath)?;
+    let base = paths.volume_data_dir(vol_id)?.join(&clean_sub);
     std::fs::create_dir_all(&base)?;
     let objs = s3.list_objects(src_bucket, src_prefix).await?;
     let mut imported = 0usize;
     let mut total_bytes = 0u64;
+    let now = now_secs() as i64;
     for obj in objs {
         if obj.key.ends_with('/') {
             continue;
@@ -352,7 +450,15 @@ async fn cmd_import_s3(
         if rel.is_empty() {
             continue;
         }
-        let dst = base.join(rel);
+        // Zero-trust path validation: reject malicious external S3 keys containing `..` or root escapes!
+        let clean_rel = match validate_relative_subpath(rel) {
+            Ok(p) if !p.as_os_str().is_empty() => p,
+            _ => {
+                eprintln!("skipping unsafe external S3 key: '{}'", obj.key);
+                continue;
+            }
+        };
+        let dst = base.join(&clean_rel);
         if let Some(p) = dst.parent() {
             std::fs::create_dir_all(p)?;
         }
@@ -361,10 +467,12 @@ async fn cmd_import_s3(
             key: obj.key,
             sz: obj.size,
         };
-        create_cold_stub(&dst, &spec, 0o444)?;
+        spec.validate()?;
+        create_cold_stub(&dst, &spec, 0, 0, 0o444, now, 0)?;
         imported += 1;
-        total_bytes += obj.size;
+        total_bytes = total_bytes.saturating_add(obj.size);
     }
+    let _ = cmd_reconcile(paths, vol_id);
     println!(
         "import-s3 complete: vol_id={} imported_objects={} logical_bytes={}",
         vol_id, imported, total_bytes
@@ -372,36 +480,71 @@ async fn cmd_import_s3(
     Ok(())
 }
 
-fn create_cold_stub(dst: &Path, spec: &TierSpec, mode: u32) -> Result<()> {
+fn preserve_file_meta(path: &Path, uid: u32, gid: u32, mode: u32, mtime: i64, mtime_nsec: i64) {
+    if let Ok(cp) = CString::new(path.to_string_lossy().as_bytes()) {
+        let fd = unsafe { libc::open(cp.as_ptr(), libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+        if fd >= 0 {
+            let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+            unsafe {
+                let _ = libc::fchown(owned.as_raw_fd(), uid, gid);
+                let _ = libc::fchmod(owned.as_raw_fd(), (mode & 0o7777) as libc::mode_t);
+                let times = [
+                    libc::timespec {
+                        tv_sec: 0,
+                        tv_nsec: libc::UTIME_OMIT,
+                    },
+                    libc::timespec {
+                        tv_sec: mtime as _,
+                        tv_nsec: mtime_nsec as libc::c_long,
+                    },
+                ];
+                let _ = libc::futimens(owned.as_raw_fd(), times.as_ptr());
+            }
+        }
+    }
+}
+
+fn create_cold_stub(
+    dst: &Path,
+    spec: &TierSpec,
+    uid: u32,
+    gid: u32,
+    mode: u32,
+    mtime: i64,
+    mtime_nsec: i64,
+) -> Result<()> {
     std::fs::File::create(dst)?;
     let cpath = CString::new(dst.to_string_lossy().as_bytes())?;
     let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
     if fd < 0 {
         return Err(std::io::Error::last_os_error().into());
     }
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
     let cname = CString::new(XATTR_TIER)?;
     let encoded = spec.encode();
-    let res = sys::setxattr_fd(fd, &cname, encoded.as_bytes(), 0);
-    let _ = unsafe { libc::fchmod(fd, (mode & 0o7777) as libc::mode_t) };
-    unsafe { libc::close(fd) };
+    let res = sys::setxattr_fd(owned.as_raw_fd(), &cname, encoded.as_bytes(), 0);
+    unsafe {
+        let _ = libc::fchown(owned.as_raw_fd(), uid, gid);
+        let _ = libc::fchmod(owned.as_raw_fd(), (mode & 0o7777) as libc::mode_t);
+        let times = [
+            libc::timespec {
+                tv_sec: 0,
+                tv_nsec: libc::UTIME_OMIT,
+            },
+            libc::timespec {
+                tv_sec: mtime as _,
+                tv_nsec: mtime_nsec as libc::c_long,
+            },
+        ];
+        let _ = libc::futimens(owned.as_raw_fd(), times.as_ptr());
+    }
     res.map_err(|e| anyhow!("setxattr failed errno={}", e))
 }
 
 fn cmd_reconcile(paths: &PoolPaths, vol_id: &str) -> Result<()> {
-    let meta = VolumeMeta::load(&paths.volume_meta_path(vol_id))?;
-    let (d_log, d_fl, d_s3, d_in) = scan_tree_usage(&paths.volume_data_dir(vol_id));
-    let (t_log, t_fl, t_s3, t_in) = scan_tree_usage(&paths.volume_trash_dir(vol_id));
-
-    let entry = PvcSummaryEntry {
-        vol_uuid: meta.vol_uuid,
-        vol_id: vol_id.to_string(),
-        logical_used: d_log + t_log,
-        flash_used: d_fl + t_fl,
-        s3_used: d_s3 + t_s3,
-        trash_used: t_log,
-        inodes_used: d_in + t_in,
-        ..Default::default()
-    };
+    let meta = VolumeMeta::load(&paths.volume_meta_path(vol_id)?)?;
+    let (d_log, d_fl, d_s3, d_in) = scan_tree_usage_iterative(&paths.volume_data_dir(vol_id)?);
+    let (t_log, t_fl, t_s3, t_in) = scan_tree_usage_iterative(&paths.volume_trash_dir(vol_id)?);
 
     let base_path = paths.baseline_slot_path();
     let mut sum = ClusterSummary::read(&base_path).unwrap_or_else(|_| ClusterSummary {
@@ -410,11 +553,33 @@ fn cmd_reconcile(paths: &PoolPaths, vol_id: &str) -> Result<()> {
         node_seqs: HashMap::new(),
         volumes: HashMap::new(),
     });
-    sum.volumes.insert(hex::encode(meta.vol_uuid), entry.clone());
+    let key = hex::encode(meta.vol_uuid);
+    // Monotonically bump baseline_epoch so Controller ignores stale pre-reconcile node_*.slot deltas (fixes ROB-03)
+    let next_epoch = sum
+        .volumes
+        .get(&key)
+        .map(|v| v.baseline_epoch.saturating_add(1))
+        .unwrap_or(1);
+
+    let entry = PvcSummaryEntry {
+        vol_uuid: meta.vol_uuid,
+        vol_id: vol_id.to_string(),
+        baseline_epoch: next_epoch,
+        logical_used: d_log.saturating_add(t_log),
+        flash_used: d_fl.saturating_add(t_fl),
+        s3_used: d_s3.saturating_add(t_s3),
+        trash_used: t_log,
+        inodes_used: d_in.saturating_add(t_in),
+        ..Default::default()
+    };
+
+    sum.generated_at_ms = now_secs() * 1000;
+    sum.volumes.insert(key, entry.clone());
     sum.write_atomic(&base_path)?;
     println!(
-        "reconcile complete: vol_id={} logical={} flash={} s3={} trash={} inodes={}",
+        "reconcile complete: vol_id={} epoch={} logical={} flash={} s3={} trash={} inodes={}",
         vol_id,
+        entry.baseline_epoch,
         entry.logical_used,
         entry.flash_used,
         entry.s3_used,
@@ -424,50 +589,55 @@ fn cmd_reconcile(paths: &PoolPaths, vol_id: &str) -> Result<()> {
     Ok(())
 }
 
-fn scan_tree_usage(dir: &Path) -> (i64, i64, i64, i64) {
+/// Iterative tree scanner (immune to musl 128KiB stack overflow on deeply nested directories).
+fn scan_tree_usage_iterative(dir: &Path) -> (i64, i64, i64, i64) {
     let mut logical = 0i64;
     let mut flash = 0i64;
     let mut s3 = 0i64;
     let mut inodes = 0i64;
     let cname = CString::new(XATTR_TIER).unwrap();
-    fn rec(
-        d: &Path,
-        cname: &CString,
-        logical: &mut i64,
-        flash: &mut i64,
-        s3: &mut i64,
-        inodes: &mut i64,
-    ) {
-        let Ok(rd) = std::fs::read_dir(d) else { return };
+
+    let mut stack: Vec<(PathBuf, usize)> = vec![(dir.to_path_buf(), 0)];
+    while let Some((cur_dir, depth)) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&cur_dir) else {
+            continue;
+        };
         for ent in rd.flatten() {
             let p = ent.path();
-            let Ok(m) = std::fs::symlink_metadata(&p) else { continue };
-            *inodes += 1;
+            let Ok(m) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            inodes = inodes.saturating_add(1);
             if m.is_dir() {
-                rec(&p, cname, logical, flash, s3, inodes);
+                if depth + 1 < MAX_WALK_DEPTH {
+                    stack.push((p, depth + 1));
+                }
             } else if m.is_file() {
                 if m.len() > 0 {
-                    *logical += m.len() as i64;
-                    *flash += m.len() as i64;
+                    let sz = m.len() as i64;
+                    logical = logical.saturating_add(sz);
+                    flash = flash.saturating_add(sz);
                 } else if let Ok(cp) = CString::new(p.to_string_lossy().as_bytes()) {
                     let fd = unsafe {
-                        libc::open(cp.as_ptr(), sys::O_PATH_FLAG | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                        libc::open(
+                            cp.as_ptr(),
+                            sys::O_PATH_FLAG | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                        )
                     };
                     if fd >= 0 {
-                        if let Ok(raw) = sys::getxattr_fd(fd, cname) {
+                        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+                        if let Ok(raw) = sys::getxattr_fd(owned.as_raw_fd(), &cname) {
                             if let Ok(spec) = TierSpec::decode(&String::from_utf8_lossy(&raw)) {
                                 let sz = spec.logical_size() as i64;
-                                *logical += sz;
-                                *s3 += sz;
+                                logical = logical.saturating_add(sz);
+                                s3 = s3.saturating_add(sz);
                             }
                         }
-                        unsafe { libc::close(fd) };
                     }
                 }
             }
         }
     }
-    rec(dir, &cname, &mut logical, &mut flash, &mut s3, &mut inodes);
     (logical, flash, s3, inodes)
 }
 
@@ -483,39 +653,66 @@ fn cmd_pvc_trash_list(paths: &PoolPaths) -> Result<()> {
     Ok(())
 }
 
+fn matches_vol_trash_entry(entry_name: &str, vol_id: &str) -> bool {
+    if entry_name == vol_id {
+        return true;
+    }
+    let Some(rest) = entry_name.strip_prefix(vol_id).and_then(|s| s.strip_prefix('_')) else {
+        return false;
+    };
+    // Exact match: `<vol_id>_<unix_ts>` or `<vol_id>_<unix_ts>_<short_uuid>`
+    let ts_part = rest.split('_').next().unwrap_or("");
+    !ts_part.is_empty() && ts_part.bytes().all(|b| b.is_ascii_digit())
+}
+
 fn cmd_pvc_restore(paths: &PoolPaths, vol_id: &str, new_vol_id: Option<&str>) -> Result<()> {
     let vt_dir = paths.vol_trash_dir();
     let mut matched = None;
     for ent in std::fs::read_dir(&vt_dir)?.flatten() {
         let name = ent.file_name().to_string_lossy().to_string();
-        if name == vol_id || name.starts_with(&format!("{}_", vol_id)) {
+        if matches_vol_trash_entry(&name, vol_id) {
             matched = Some(ent.path());
             break;
         }
     }
     let src = matched.ok_or_else(|| anyhow!("volume '{}' not found in .vol_trash", vol_id))?;
     let target_id = new_vol_id.unwrap_or(vol_id);
-    let dst = paths.volume_root(target_id);
+    validate_vol_id(target_id)?;
+    let dst = paths.volume_root(target_id)?;
     if dst.exists() {
         bail!("destination volume '{}' already exists", target_id);
     }
     std::fs::rename(&src, &dst)?;
+    // Update .meta.json vol_id when restored under a new volume ID
+    if new_vol_id.is_some() {
+        let meta_path = paths.volume_meta_path(target_id)?;
+        if let Ok(mut meta) = VolumeMeta::load(&meta_path) {
+            meta.vol_id = target_id.to_string();
+            meta.save_atomic(&meta_path)?;
+        }
+    }
     println!("restored {} -> {}", src.display(), dst.display());
     Ok(())
 }
 
-fn walk_files(root: &Path, dir: &Path, out: &mut Vec<(PathBuf, String)>) -> Result<()> {
-    for ent in std::fs::read_dir(dir)?.flatten() {
-        let p = ent.path();
-        let meta = std::fs::symlink_metadata(&p)?;
-        if meta.is_dir() {
-            walk_files(root, &p, out)?;
-        } else if meta.is_file() {
-            let rel = p.strip_prefix(root)?.to_string_lossy().into_owned();
-            out.push((p, rel));
+fn walk_entries_iterative(root: &Path) -> Result<Vec<(PathBuf, String)>> {
+    let mut out = Vec::new();
+    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+    while let Some((dir, depth)) = stack.pop() {
+        for ent in std::fs::read_dir(&dir)?.flatten() {
+            let p = ent.path();
+            let meta = std::fs::symlink_metadata(&p)?;
+            if meta.is_dir() {
+                if depth + 1 < MAX_WALK_DEPTH {
+                    stack.push((p, depth + 1));
+                }
+            } else if meta.is_file() || meta.file_type().is_symlink() {
+                let rel = p.strip_prefix(root)?.to_string_lossy().into_owned();
+                out.push((p, rel));
+            }
         }
     }
-    Ok(())
+    Ok(out)
 }
 
 fn now_secs() -> u64 {
@@ -523,4 +720,50 @@ fn now_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_matches_vol_trash_entry_exact() {
+        assert!(matches_vol_trash_entry("foo_1700000000", "foo"));
+        assert!(matches_vol_trash_entry("foo_1700000000_a1b2c3", "foo"));
+        assert!(!matches_vol_trash_entry("foo_bar_1700000000", "foo"));
+        assert!(matches_vol_trash_entry("foo_bar_1700000000", "foo_bar"));
+    }
+
+    #[test]
+    fn test_reconcile_bumps_epoch_and_pvc_restore_updates_meta() {
+        let dir = std::env::temp_dir().join(format!("arcctl_test_{}", Uuid::new_v4()));
+        let paths = PoolPaths::new(&dir);
+        paths.ensure_base_dirs().unwrap();
+        let vol_id = "ns-pvc-1";
+        std::fs::create_dir_all(paths.volume_data_dir(vol_id).unwrap()).unwrap();
+        std::fs::create_dir_all(paths.volume_trash_dir(vol_id).unwrap()).unwrap();
+        std::fs::write(paths.volume_data_dir(vol_id).unwrap().join("a.bin"), vec![0u8; 4096]).unwrap();
+        let meta = VolumeMeta::new(vol_id.into(), "ns".into(), "pvc".into(), "pv".into(), 7, "arcio/".into());
+        meta.save_atomic(&paths.volume_meta_path(vol_id).unwrap()).unwrap();
+
+        cmd_reconcile(&paths, vol_id).unwrap();
+        let s1 = ClusterSummary::read(&paths.baseline_slot_path()).unwrap();
+        let e1 = s1.volumes.get(&hex::encode(meta.vol_uuid)).unwrap();
+        assert_eq!(e1.baseline_epoch, 1);
+        assert_eq!(e1.logical_used, 4096);
+
+        cmd_reconcile(&paths, vol_id).unwrap();
+        let s2 = ClusterSummary::read(&paths.baseline_slot_path()).unwrap();
+        let e2 = s2.volumes.get(&hex::encode(meta.vol_uuid)).unwrap();
+        assert_eq!(e2.baseline_epoch, 2);
+
+        // Move to .vol_trash and restore under new_vol_id
+        let trashed = paths.vol_trash_dir().join(format!("{}_1700000000_abc123", vol_id));
+        std::fs::rename(paths.volume_root(vol_id).unwrap(), &trashed).unwrap();
+        cmd_pvc_restore(&paths, vol_id, Some("ns-pvc-restored")).unwrap();
+        let m2 = VolumeMeta::load(&paths.volume_meta_path("ns-pvc-restored").unwrap()).unwrap();
+        assert_eq!(m2.vol_id, "ns-pvc-restored");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

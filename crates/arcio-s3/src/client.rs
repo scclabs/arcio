@@ -1,12 +1,18 @@
 use anyhow::{anyhow, bail, Result};
+use arcio_common::xattr::validate_s3_bucket_name;
+use arcio_common::validate_vol_id;
 use bytes::Bytes;
 use chrono::Utc;
 use dashmap::DashMap;
+use futures::stream::{self, StreamExt};
 use hmac::{Hmac, Mac};
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_LENGTH, HOST, RANGE};
+use reqwest::StatusCode;
 use sha2::{Digest, Sha256};
+use std::fmt;
+use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,7 +21,13 @@ use url::Url;
 
 type HmacSha256 = Hmac<Sha256>;
 
-#[derive(Debug, Clone)]
+const MAX_INMEM_STRIPED_READ: u64 = 64 * 1024 * 1024;
+const STREAM_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_RETRY_ATTEMPTS: usize = 3;
+const MAX_S3_PARTS: u64 = 9_500;
+const MAX_VOL_SEM_ENTRIES: usize = 1024;
+
+#[derive(Clone)]
 pub struct S3Config {
     pub endpoint: String,
     pub bucket: String,
@@ -25,9 +37,29 @@ pub struct S3Config {
     pub access_key: String,
     pub secret_key: String,
     pub force_path_style: bool,
+    /// Optional custom PEM CA bundle for enterprise MinIO / Ceph RGW endpoints
+    pub ca_cert_pem: Option<String>,
     pub max_global_concurrency: usize,
     pub max_per_vol_concurrency: usize,
     pub request_timeout_secs: u64,
+}
+
+impl fmt::Debug for S3Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("S3Config")
+            .field("endpoint", &self.endpoint)
+            .field("bucket", &self.bucket)
+            .field("prefix", &self.prefix)
+            .field("region", &self.region)
+            .field("access_key", &"<REDACTED>")
+            .field("secret_key", &"<REDACTED>")
+            .field("force_path_style", &self.force_path_style)
+            .field("has_custom_ca", &self.ca_cert_pem.is_some())
+            .field("max_global_concurrency", &self.max_global_concurrency)
+            .field("max_per_vol_concurrency", &self.max_per_vol_concurrency)
+            .field("request_timeout_secs", &self.request_timeout_secs)
+            .finish()
+    }
 }
 
 impl Default for S3Config {
@@ -40,9 +72,10 @@ impl Default for S3Config {
             access_key: String::new(),
             secret_key: String::new(),
             force_path_style: true,
+            ca_cert_pem: None,
             max_global_concurrency: 64,
             max_per_vol_concurrency: 16,
-            request_timeout_secs: 30,
+            request_timeout_secs: 60,
         }
     }
 }
@@ -66,20 +99,46 @@ pub struct S3Client {
 impl S3Client {
     pub fn new(mut cfg: S3Config) -> Result<Self> {
         cfg.endpoint = cfg.endpoint.trim_end_matches('/').to_string();
-        if !cfg.prefix.is_empty() && !cfg.prefix.ends_with('/') {
+        validate_s3_bucket_name(&cfg.bucket)?;
+        cfg.prefix = cfg.prefix.trim().trim_start_matches('/').to_string();
+        if cfg.prefix.is_empty() {
+            bail!("S3 prefix must be non-empty to isolate ArcIO-managed objects");
+        }
+        if cfg.prefix.contains("..") {
+            bail!("S3 prefix must not contain '..'");
+        }
+        if !cfg.prefix.ends_with('/') {
             cfg.prefix.push('/');
         }
         let endpoint_url = Url::parse(&cfg.endpoint)?;
+        if endpoint_url.scheme() != "http" && endpoint_url.scheme() != "https" {
+            bail!("unsupported S3 endpoint scheme: {}", endpoint_url.scheme());
+        }
+
+        let custom_certs: Vec<reqwest::Certificate> = if let Some(ref pem) = cfg.ca_cert_pem {
+            let trimmed = pem.trim();
+            if !trimmed.is_empty() {
+                reqwest::Certificate::from_pem_bundle(trimmed.as_bytes())
+                    .or_else(|_| reqwest::Certificate::from_pem(trimmed.as_bytes()).map(|c| vec![c]))?
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+
         // Build a small pool of HTTP clients to spread connections across backend S3 gateways / IPs
         let mut clients = Vec::with_capacity(4);
         for _ in 0..4 {
-            let c = reqwest::Client::builder()
+            let mut builder = reqwest::Client::builder()
                 .pool_max_idle_per_host(16)
                 .connect_timeout(Duration::from_secs(5))
-                .timeout(Duration::from_secs(cfg.request_timeout_secs.max(5)))
-                .tcp_nodelay(true)
-                .build()?;
-            clients.push(c);
+                .timeout(Duration::from_secs(cfg.request_timeout_secs.max(10)))
+                .tcp_nodelay(true);
+            for cert in &custom_certs {
+                builder = builder.add_root_certificate(cert.clone());
+            }
+            clients.push(builder.build()?);
         }
         let global_sem = Arc::new(Semaphore::new(cfg.max_global_concurrency.max(4)));
         Ok(Self {
@@ -100,21 +159,37 @@ impl S3Client {
         &self.cfg.bucket
     }
 
+    pub fn remove_volume_sem(&self, vol_id: &str) {
+        self.per_vol_sems.remove(vol_id);
+    }
+
     /// Build full S3 key strictly under the configured prefix (e.g. "arcio/volumes/<vol_id>/...")
-    pub fn scoped_key(&self, rel_key: &str) -> String {
+    pub fn scoped_key(&self, rel_key: &str) -> Result<String> {
         let rel = rel_key.trim_start_matches('/');
-        if !self.cfg.prefix.is_empty() && rel.starts_with(&self.cfg.prefix) {
+        if rel.is_empty()
+            || rel.split('/').any(|seg| seg == ".." || seg == ".")
+            || rel.bytes().any(|b| b == 0 || b < 0x20 || b == b'\\')
+        {
+            bail!("unsafe S3 object key: '{}'", rel_key);
+        }
+        let full = if rel.starts_with(&self.cfg.prefix) {
             rel.to_string()
         } else {
             format!("{}{}", self.cfg.prefix, rel)
+        };
+        if !full.starts_with(&self.cfg.prefix) {
+            bail!("S3 key '{}' escapes configured prefix '{}'", full, self.cfg.prefix);
         }
+        Ok(full)
     }
 
-    pub fn volume_pack_key(&self, vol_id: &str, pack_id: &str) -> String {
+    pub fn volume_pack_key(&self, vol_id: &str, pack_id: &str) -> Result<String> {
+        validate_vol_id(vol_id)?;
         self.scoped_key(&format!("volumes/{}/packs/{}", vol_id, pack_id))
     }
 
-    pub fn volume_large_key(&self, vol_id: &str, blob_id: &str) -> String {
+    pub fn volume_large_key(&self, vol_id: &str, blob_id: &str) -> Result<String> {
+        validate_vol_id(vol_id)?;
         self.scoped_key(&format!("volumes/{}/large/{}", vol_id, blob_id))
     }
 
@@ -130,23 +205,41 @@ impl S3Client {
         tokio::sync::OwnedSemaphorePermit,
         tokio::sync::OwnedSemaphorePermit,
     )> {
+        let max_per_vol = self.cfg.max_per_vol_concurrency.max(2);
+        if self.per_vol_sems.len() > MAX_VOL_SEM_ENTRIES {
+            self.per_vol_sems
+                .retain(|_, sem| sem.available_permits() < max_per_vol);
+        }
         let vol_sem = self
             .per_vol_sems
             .entry(vol_id.to_string())
-            .or_insert_with(|| Arc::new(Semaphore::new(self.cfg.max_per_vol_concurrency.max(2))))
+            .or_insert_with(|| Arc::new(Semaphore::new(max_per_vol)))
             .clone();
-        let vp = tokio::time::timeout(Duration::from_secs(10), vol_sem.acquire_owned())
+        let vp = tokio::time::timeout(Duration::from_secs(15), vol_sem.acquire_owned())
             .await
             .map_err(|_| anyhow!("S3 bulkhead timeout for volume {}", vol_id))??;
-        let gp = tokio::time::timeout(Duration::from_secs(10), self.global_sem.clone().acquire_owned())
-            .await
-            .map_err(|_| anyhow!("S3 global bulkhead timeout"))??;
+        let gp =
+            tokio::time::timeout(Duration::from_secs(15), self.global_sem.clone().acquire_owned())
+                .await
+                .map_err(|_| anyhow!("S3 global bulkhead timeout"))??;
         Ok((vp, gp))
     }
 
-    fn build_url_and_uri(&self, bucket: &str, key: &str, query: &str) -> (String, String, String) {
+    fn build_url_and_uri(
+        &self,
+        bucket: &str,
+        key: &str,
+        query: &str,
+    ) -> Result<(String, String, String)> {
+        validate_s3_bucket_name(bucket)?;
+        if key.split('/').any(|seg| seg == "..") {
+            bail!("S3 key must not contain '..' segment");
+        }
         let scheme = self.endpoint_url.scheme();
-        let host_base = self.endpoint_url.host_str().unwrap_or("localhost");
+        let host_base = self
+            .endpoint_url
+            .host_str()
+            .ok_or_else(|| anyhow!("missing host in S3 endpoint"))?;
         let port_str = self
             .endpoint_url
             .port()
@@ -166,7 +259,7 @@ impl S3Client {
             } else {
                 format!("{}://{}{}?{}", scheme, host, uri, query)
             };
-            (url, host, uri)
+            Ok((url, host, uri))
         } else {
             let host = format!("{}.{}{}", bucket, host_base, port_str);
             let uri = format!("/{}", encoded_key);
@@ -175,7 +268,7 @@ impl S3Client {
             } else {
                 format!("{}://{}{}?{}", scheme, host, uri, query)
             };
-            (url, host, uri)
+            Ok((url, host, uri))
         }
     }
 
@@ -259,29 +352,42 @@ impl S3Client {
     }
 
     pub async fn put_object(&self, vol_id: &str, key: &str, data: Bytes) -> Result<()> {
-        let full_key = self.scoped_key(key);
+        let full_key = self.scoped_key(key)?;
         let _permits = self.acquire_permits(vol_id).await?;
         let payload_hash = hex::encode(Sha256::digest(&data));
-        let (url, host, uri) = self.build_url_and_uri(&self.cfg.bucket, &full_key, "");
-        let mut headers = self.sign_headers("PUT", &host, &uri, "", &payload_hash, &[])?;
-        headers.insert(CONTENT_LENGTH, HeaderValue::from(data.len()));
+        let (url, host, uri) = self.build_url_and_uri(&self.cfg.bucket, &full_key, "")?;
 
-        let resp = self
-            .pick_client()
-            .put(&url)
-            .headers(headers)
-            .body(data)
-            .send()
-            .await?;
-        if !resp.status().is_success() {
-            let st = resp.status();
-            let txt = resp.text().await.unwrap_or_default();
-            bail!("S3 PUT {} failed: {} {}", full_key, st, txt);
+        for attempt in 0..MAX_RETRY_ATTEMPTS {
+            let mut headers = self.sign_headers("PUT", &host, &uri, "", &payload_hash, &[])?;
+            headers.insert(CONTENT_LENGTH, HeaderValue::from(data.len()));
+
+            match self
+                .pick_client()
+                .put(&url)
+                .headers(headers)
+                .body(data.clone())
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => return Ok(()),
+                Ok(resp) if is_retryable_status(resp.status()) && attempt + 1 < MAX_RETRY_ATTEMPTS => {
+                    retry_backoff(attempt).await;
+                }
+                Ok(resp) => {
+                    let st = resp.status();
+                    let txt = resp.text().await.unwrap_or_default();
+                    bail!("S3 PUT {} failed: {} {}", full_key, st, txt);
+                }
+                Err(_) if attempt + 1 < MAX_RETRY_ATTEMPTS => {
+                    retry_backoff(attempt).await;
+                }
+                Err(e) => return Err(e.into()),
+            }
         }
-        Ok(())
+        bail!("S3 PUT {} exhausted retries", full_key)
     }
 
-    /// Multipart upload for large cold files (>= 16MiB) in 16MiB chunks
+    /// Multipart upload for large cold files (>= 16MiB) with dynamic part sizing and guaranteed abort on any error.
     pub async fn put_large_file(
         &self,
         vol_id: &str,
@@ -289,18 +395,21 @@ impl S3Client {
         file_path: &std::path::Path,
         file_size: u64,
     ) -> Result<u64> {
-        let full_key = self.scoped_key(key);
+        let full_key = self.scoped_key(key)?;
         if file_size <= 32 * 1024 * 1024 {
-            let buf = tokio::fs::read(file_path).await?;
-            let csum = xxhash_rust::xxh3::xxh3_64(&buf);
-            self.put_object(vol_id, &full_key, Bytes::from(buf)).await?;
-            return Ok(csum);
+            let meta = tokio::fs::metadata(file_path).await?;
+            if meta.len() <= 32 * 1024 * 1024 {
+                let buf = tokio::fs::read(file_path).await?;
+                let csum = xxhash_rust::xxh3::xxh3_64(&buf);
+                self.put_object(vol_id, &full_key, Bytes::from(buf)).await?;
+                return Ok(csum);
+            }
         }
 
         let _permits = self.acquire_permits(vol_id).await?;
         // 1. InitiateMultipartUpload
         let query = "uploads=";
-        let (url, host, uri) = self.build_url_and_uri(&self.cfg.bucket, &full_key, query);
+        let (url, host, uri) = self.build_url_and_uri(&self.cfg.bucket, &full_key, query)?;
         let empty_hash = hex::encode(Sha256::digest(b""));
         let headers = self.sign_headers("POST", &host, &uri, query, &empty_hash, &[])?;
         let resp = self
@@ -312,17 +421,42 @@ impl S3Client {
         if !resp.status().is_success() {
             let st = resp.status();
             let txt = resp.text().await.unwrap_or_default();
-            bail!("S3 InitiateMultipartUpload {} failed: {} {}", full_key, st, txt);
+            bail!(
+                "S3 InitiateMultipartUpload {} failed: {} {}",
+                full_key,
+                st,
+                txt
+            );
         }
         let xml = resp.text().await?;
         let upload_id = extract_xml_tag(&xml, "UploadId")
             .ok_or_else(|| anyhow!("missing UploadId in S3 response"))?;
 
-        // 2. Upload parts sequentially (computing streaming XXH3-64)
+        // Run part uploads + completion inside a helper so ANY error aborts the multipart upload cleanly
+        let upload_res = self
+            .upload_multipart_parts_and_complete(&full_key, &upload_id, file_path, file_size)
+            .await;
+        if upload_res.is_err() {
+            let _ = self.abort_multipart(&full_key, &upload_id).await;
+        }
+        upload_res
+    }
+
+    async fn upload_multipart_parts_and_complete(
+        &self,
+        full_key: &str,
+        upload_id: &str,
+        file_path: &std::path::Path,
+        file_size: u64,
+    ) -> Result<u64> {
         use tokio::io::AsyncReadExt;
         let mut f = tokio::fs::File::open(file_path).await?;
+        let actual_size = f.metadata().await?.len().max(file_size);
+        // Scale part size dynamically so files > 150 GiB stay within S3's 10,000-part limit
+        let part_size: usize = (actual_size.div_ceil(MAX_S3_PARTS) as usize)
+            .clamp(16 * 1024 * 1024, 512 * 1024 * 1024);
+
         let mut hasher = xxhash_rust::xxh3::Xxh3::new();
-        let part_size: usize = 16 * 1024 * 1024;
         let mut part_num: u32 = 1;
         let mut etags: Vec<(u32, String)> = Vec::new();
         let mut buf = vec![0u8; part_size];
@@ -339,51 +473,79 @@ impl S3Client {
             if filled == 0 {
                 break;
             }
+            if part_num > 10_000 {
+                bail!("S3 multipart upload exceeded 10,000 parts");
+            }
             hasher.update(&buf[..filled]);
             let part_bytes = Bytes::copy_from_slice(&buf[..filled]);
             let pq = format!(
                 "partNumber={}&uploadId={}",
                 part_num,
-                urlencoding::encode(&upload_id)
+                urlencoding::encode(upload_id)
             );
-            let (purl, phost, puri) = self.build_url_and_uri(&self.cfg.bucket, &full_key, &pq);
+            let (purl, phost, puri) = self.build_url_and_uri(&self.cfg.bucket, full_key, &pq)?;
             let phash = hex::encode(Sha256::digest(&part_bytes));
-            let mut phdrs = self.sign_headers("PUT", &phost, &puri, &pq, &phash, &[])?;
-            phdrs.insert(CONTENT_LENGTH, HeaderValue::from(part_bytes.len()));
-            let presp = self
-                .pick_client()
-                .put(&purl)
-                .headers(phdrs)
-                .body(part_bytes)
-                .send()
-                .await?;
-            if !presp.status().is_success() {
-                let st = presp.status();
-                let txt = presp.text().await.unwrap_or_default();
-                let _ = self.abort_multipart(&full_key, &upload_id).await;
-                bail!("S3 UploadPart {} failed: {} {}", part_num, st, txt);
+
+            let mut part_etag = None;
+            for attempt in 0..MAX_RETRY_ATTEMPTS {
+                let mut phdrs = self.sign_headers("PUT", &phost, &puri, &pq, &phash, &[])?;
+                phdrs.insert(CONTENT_LENGTH, HeaderValue::from(part_bytes.len()));
+                match self
+                    .pick_client()
+                    .put(&purl)
+                    .headers(phdrs)
+                    .body(part_bytes.clone())
+                    .send()
+                    .await
+                {
+                    Ok(presp) if presp.status().is_success() => {
+                        let etag = presp
+                            .headers()
+                            .get("etag")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string();
+                        part_etag = Some(etag);
+                        break;
+                    }
+                    Ok(presp)
+                        if is_retryable_status(presp.status())
+                            && attempt + 1 < MAX_RETRY_ATTEMPTS =>
+                    {
+                        retry_backoff(attempt).await;
+                    }
+                    Ok(presp) => {
+                        let st = presp.status();
+                        let txt = presp.text().await.unwrap_or_default();
+                        bail!("S3 UploadPart {} failed: {} {}", part_num, st, txt);
+                    }
+                    Err(_) if attempt + 1 < MAX_RETRY_ATTEMPTS => {
+                        retry_backoff(attempt).await;
+                    }
+                    Err(e) => return Err(e.into()),
+                }
             }
-            let etag = presp
-                .headers()
-                .get("etag")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .to_string();
+            let etag = part_etag.ok_or_else(|| anyhow!("UploadPart {} exhausted retries", part_num))?;
             etags.push((part_num, etag));
             part_num += 1;
         }
 
-        // 3. CompleteMultipartUpload
+        if etags.is_empty() {
+            bail!("cannot complete empty multipart upload for {}", full_key);
+        }
+
+        // CompleteMultipartUpload with XML-escaped ETags
         let mut body = String::from("<CompleteMultipartUpload>");
         for (pn, etag) in &etags {
             body.push_str(&format!(
                 "<Part><PartNumber>{}</PartNumber><ETag>{}</ETag></Part>",
-                pn, etag
+                pn,
+                escape_xml(etag)
             ));
         }
         body.push_str("</CompleteMultipartUpload>");
-        let cq = format!("uploadId={}", urlencoding::encode(&upload_id));
-        let (curl, chost, curi) = self.build_url_and_uri(&self.cfg.bucket, &full_key, &cq);
+        let cq = format!("uploadId={}", urlencoding::encode(upload_id));
+        let (curl, chost, curi) = self.build_url_and_uri(&self.cfg.bucket, full_key, &cq)?;
         let chash = hex::encode(Sha256::digest(body.as_bytes()));
         let chdrs = self.sign_headers("POST", &chost, &curi, &cq, &chash, &[])?;
         let cresp = self
@@ -396,14 +558,19 @@ impl S3Client {
         if !cresp.status().is_success() {
             let st = cresp.status();
             let txt = cresp.text().await.unwrap_or_default();
-            bail!("S3 CompleteMultipartUpload {} failed: {} {}", full_key, st, txt);
+            bail!(
+                "S3 CompleteMultipartUpload {} failed: {} {}",
+                full_key,
+                st,
+                txt
+            );
         }
         Ok(hasher.digest())
     }
 
     async fn abort_multipart(&self, full_key: &str, upload_id: &str) -> Result<()> {
         let q = format!("uploadId={}", urlencoding::encode(upload_id));
-        let (url, host, uri) = self.build_url_and_uri(&self.cfg.bucket, full_key, &q);
+        let (url, host, uri) = self.build_url_and_uri(&self.cfg.bucket, full_key, &q)?;
         let empty_hash = hex::encode(Sha256::digest(b""));
         let hdrs = self.sign_headers("DELETE", &host, &uri, &q, &empty_hash, &[])?;
         let _ = self.pick_client().delete(&url).headers(hdrs).send().await;
@@ -411,7 +578,7 @@ impl S3Client {
     }
 
     pub async fn get_object(&self, vol_id: &str, key: &str) -> Result<Bytes> {
-        let full_key = self.scoped_key(key);
+        let full_key = self.scoped_key(key)?;
         self.get_range_raw(vol_id, &self.cfg.bucket, &full_key, None)
             .await
     }
@@ -423,12 +590,13 @@ impl S3Client {
         offset: u64,
         len: u64,
     ) -> Result<Bytes> {
-        let full_key = self.scoped_key(key);
+        let full_key = self.scoped_key(key)?;
         if len == 0 {
             return Ok(Bytes::new());
         }
-        let end = offset + len - 1;
-        // Striped concurrent 4x4MiB Range GET for large reads (> 8MiB)
+        let end = offset
+            .checked_add(len - 1)
+            .ok_or_else(|| anyhow!("S3 range offset+len overflow"))?;
         if len > 8 * 1024 * 1024 {
             return self
                 .get_range_striped(vol_id, &self.cfg.bucket, &full_key, offset, len)
@@ -446,16 +614,72 @@ impl S3Client {
         offset: u64,
         len: u64,
     ) -> Result<Bytes> {
+        validate_s3_bucket_name(bucket)?;
         if len == 0 {
             return Ok(Bytes::new());
         }
+        let end = offset
+            .checked_add(len - 1)
+            .ok_or_else(|| anyhow!("external S3 range offset+len overflow"))?;
         if len > 8 * 1024 * 1024 {
             return self
                 .get_range_striped(vol_id, bucket, key, offset, len)
                 .await;
         }
-        self.get_range_raw(vol_id, bucket, key, Some((offset, offset + len - 1)))
+        self.get_range_raw(vol_id, bucket, key, Some((offset, end)))
             .await
+    }
+
+    /// Bounded-memory streaming download directly into a file writer (constant ~16MiB RAM even for 100GiB files).
+    /// Returns the streaming XXH3-64 checksum of all downloaded bytes.
+    pub async fn download_to_writer<W: Write>(
+        &self,
+        vol_id: &str,
+        external_bucket: Option<&str>,
+        key: &str,
+        start_offset: u64,
+        total_len: u64,
+        writer: &mut W,
+    ) -> Result<u64> {
+        let (bucket, full_key) = match external_bucket {
+            Some(b) => {
+                validate_s3_bucket_name(b)?;
+                (b.to_string(), key.to_string())
+            }
+            None => (self.cfg.bucket.clone(), self.scoped_key(key)?),
+        };
+        if total_len == 0 {
+            return Ok(xxhash_rust::xxh3::xxh3_64(b""));
+        }
+        let end_limit = start_offset
+            .checked_add(total_len)
+            .ok_or_else(|| anyhow!("streaming download range overflow"))?;
+
+        let mut chunks = Vec::new();
+        let mut cur = start_offset;
+        while cur < end_limit {
+            let chunk = (end_limit - cur).min(STREAM_CHUNK_BYTES);
+            chunks.push((cur, cur + chunk - 1));
+            cur += chunk;
+        }
+
+        // Preserve exact chunk order with bounded concurrency of 4 (<= 16 MiB in flight)
+        let mut s = stream::iter(chunks)
+            .map(|(start, end)| {
+                let b = bucket.clone();
+                let k = full_key.clone();
+                let vid = vol_id.to_string();
+                async move { self.get_range_raw(&vid, &b, &k, Some((start, end))).await }
+            })
+            .buffered(4);
+
+        let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+        while let Some(res) = s.next().await {
+            let bytes = res?;
+            hasher.update(&bytes);
+            writer.write_all(&bytes)?;
+        }
+        Ok(hasher.digest())
     }
 
     async fn get_range_striped(
@@ -466,20 +690,30 @@ impl S3Client {
         offset: u64,
         len: u64,
     ) -> Result<Bytes> {
-        let stripe = 4 * 1024 * 1024u64;
-        let mut futs = Vec::new();
+        if len > MAX_INMEM_STRIPED_READ {
+            bail!(
+                "in-memory striped S3 read {} exceeds {} byte cap; use streaming download",
+                len,
+                MAX_INMEM_STRIPED_READ
+            );
+        }
+        let limit = offset
+            .checked_add(len)
+            .ok_or_else(|| anyhow!("striped range overflow"))?;
+        let mut ranges = Vec::new();
         let mut cur = offset;
-        let limit = offset + len;
         while cur < limit {
-            let chunk = (limit - cur).min(stripe);
-            let s = cur;
-            let e = cur + chunk - 1;
-            futs.push(self.get_range_raw(vol_id, bucket, key, Some((s, e))));
+            let chunk = (limit - cur).min(STREAM_CHUNK_BYTES);
+            ranges.push((cur, cur + chunk - 1));
             cur += chunk;
         }
-        let parts = futures::future::try_join_all(futs).await?;
+        let mut s = stream::iter(ranges)
+            .map(|(start, end)| self.get_range_raw(vol_id, bucket, key, Some((start, end))))
+            .buffered(4);
+
         let mut out = Vec::with_capacity(len as usize);
-        for p in parts {
+        while let Some(part) = s.next().await {
+            let p = part?;
             out.extend_from_slice(&p);
         }
         Ok(Bytes::from(out))
@@ -493,62 +727,108 @@ impl S3Client {
         range: Option<(u64, u64)>,
     ) -> Result<Bytes> {
         let _permits = self.acquire_permits(vol_id).await?;
-        let (url, host, uri) = self.build_url_and_uri(bucket, full_key, "");
+        let (url, host, uri) = self.build_url_and_uri(bucket, full_key, "")?;
         let empty_hash = hex::encode(Sha256::digest(b""));
-        let mut headers = self.sign_headers("GET", &host, &uri, "", &empty_hash, &[])?;
-        if let Some((start, end)) = range {
-            headers.insert(
-                RANGE,
-                HeaderValue::from_str(&format!("bytes={}-{}", start, end))?,
-            );
+        let expected_len = range.map(|(s, e)| e.saturating_sub(s).saturating_add(1));
+
+        for attempt in 0..MAX_RETRY_ATTEMPTS {
+            let mut headers = self.sign_headers("GET", &host, &uri, "", &empty_hash, &[])?;
+            if let Some((start, end)) = range {
+                headers.insert(
+                    RANGE,
+                    HeaderValue::from_str(&format!("bytes={}-{}", start, end))?,
+                );
+            }
+            match self.pick_client().get(&url).headers(headers).send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    let st = resp.status();
+                    if let Some((start, _)) = range {
+                        if st != StatusCode::PARTIAL_CONTENT {
+                            // Only tolerate 200 OK if request started at 0 and returned <= expected_len
+                            if !(st == StatusCode::OK && start == 0) {
+                                bail!(
+                                    "S3 Range GET {}/{} returned unexpected status {}",
+                                    bucket,
+                                    full_key,
+                                    st
+                                );
+                            }
+                        }
+                    }
+                    let bytes = resp.bytes().await?;
+                    if let Some(exp) = expected_len {
+                        if (bytes.len() as u64) > exp {
+                            bail!(
+                                "S3 Range GET {}/{} returned {} bytes > expected {}",
+                                bucket,
+                                full_key,
+                                bytes.len(),
+                                exp
+                            );
+                        }
+                    }
+                    return Ok(bytes);
+                }
+                Ok(resp)
+                    if is_retryable_status(resp.status()) && attempt + 1 < MAX_RETRY_ATTEMPTS =>
+                {
+                    retry_backoff(attempt).await;
+                }
+                Ok(resp) => {
+                    let st = resp.status();
+                    let txt = resp.text().await.unwrap_or_default();
+                    bail!("S3 GET {}/{} failed: {} {}", bucket, full_key, st, txt);
+                }
+                Err(_) if attempt + 1 < MAX_RETRY_ATTEMPTS => {
+                    retry_backoff(attempt).await;
+                }
+                Err(e) => return Err(e.into()),
+            }
         }
-        let resp = self
-            .pick_client()
-            .get(&url)
-            .headers(headers)
-            .send()
-            .await?;
-        if !resp.status().is_success() {
-            let st = resp.status();
-            let txt = resp.text().await.unwrap_or_default();
-            bail!("S3 GET {}/{} failed: {} {}", bucket, full_key, st, txt);
-        }
-        Ok(resp.bytes().await?)
+        bail!("S3 GET {}/{} exhausted retries", bucket, full_key)
     }
 
     pub async fn delete_object(&self, key: &str) -> Result<()> {
-        let full_key = self.scoped_key(key);
-        // Safety guard: NEVER delete outside our configured prefix!
-        if !self.cfg.prefix.is_empty() && !full_key.starts_with(&self.cfg.prefix) {
-            bail!(
-                "refusing to delete S3 key '{}' outside configured prefix '{}'",
-                full_key,
-                self.cfg.prefix
-            );
-        }
-        let (url, host, uri) = self.build_url_and_uri(&self.cfg.bucket, &full_key, "");
+        let full_key = self.scoped_key(key)?;
+        let (url, host, uri) = self.build_url_and_uri(&self.cfg.bucket, &full_key, "")?;
         let empty_hash = hex::encode(Sha256::digest(b""));
-        let headers = self.sign_headers("DELETE", &host, &uri, "", &empty_hash, &[])?;
-        let resp = self
-            .pick_client()
-            .delete(&url)
-            .headers(headers)
-            .send()
-            .await?;
-        if !resp.status().is_success() && resp.status().as_u16() != 404 {
-            let st = resp.status();
-            let txt = resp.text().await.unwrap_or_default();
-            bail!("S3 DELETE {} failed: {} {}", full_key, st, txt);
+
+        for attempt in 0..MAX_RETRY_ATTEMPTS {
+            let headers = self.sign_headers("DELETE", &host, &uri, "", &empty_hash, &[])?;
+            match self
+                .pick_client()
+                .delete(&url)
+                .headers(headers)
+                .send()
+                .await
+            {
+                Ok(resp)
+                    if resp.status().is_success() || resp.status() == StatusCode::NOT_FOUND =>
+                {
+                    return Ok(());
+                }
+                Ok(resp)
+                    if is_retryable_status(resp.status()) && attempt + 1 < MAX_RETRY_ATTEMPTS =>
+                {
+                    retry_backoff(attempt).await;
+                }
+                Ok(resp) => {
+                    let st = resp.status();
+                    let txt = resp.text().await.unwrap_or_default();
+                    bail!("S3 DELETE {} failed: {} {}", full_key, st, txt);
+                }
+                Err(_) if attempt + 1 < MAX_RETRY_ATTEMPTS => {
+                    retry_backoff(attempt).await;
+                }
+                Err(e) => return Err(e.into()),
+            }
         }
-        Ok(())
+        bail!("S3 DELETE {} exhausted retries", full_key)
     }
 
     /// List objects under a prefix (supports external buckets for `arcctl import-s3`)
-    pub async fn list_objects(
-        &self,
-        bucket: &str,
-        prefix: &str,
-    ) -> Result<Vec<S3ObjectInfo>> {
+    pub async fn list_objects(&self, bucket: &str, prefix: &str) -> Result<Vec<S3ObjectInfo>> {
+        validate_s3_bucket_name(bucket)?;
         let mut results = Vec::new();
         let mut token: Option<String> = None;
 
@@ -570,22 +850,41 @@ impl S3Client {
                 .collect::<Vec<_>>()
                 .join("&");
 
-            let (url, host, uri) = self.build_url_and_uri(bucket, "", &query);
+            let (url, host, uri) = self.build_url_and_uri(bucket, "", &query)?;
             let empty_hash = hex::encode(Sha256::digest(b""));
-            let headers = self.sign_headers("GET", &host, &uri, &query, &empty_hash, &[])?;
-            let resp = self
-                .pick_client()
-                .get(&url)
-                .headers(headers)
-                .send()
-                .await?;
-            if !resp.status().is_success() {
-                let st = resp.status();
-                let txt = resp.text().await.unwrap_or_default();
-                bail!("S3 ListObjectsV2 {}/{} failed: {} {}", bucket, prefix, st, txt);
+            let mut xml_opt = None;
+            for attempt in 0..MAX_RETRY_ATTEMPTS {
+                let headers = self.sign_headers("GET", &host, &uri, &query, &empty_hash, &[])?;
+                match self.pick_client().get(&url).headers(headers).send().await {
+                    Ok(resp) if resp.status().is_success() => {
+                        xml_opt = Some(resp.text().await?);
+                        break;
+                    }
+                    Ok(resp)
+                        if is_retryable_status(resp.status())
+                            && attempt + 1 < MAX_RETRY_ATTEMPTS =>
+                    {
+                        retry_backoff(attempt).await;
+                    }
+                    Ok(resp) => {
+                        let st = resp.status();
+                        let txt = resp.text().await.unwrap_or_default();
+                        bail!(
+                            "S3 ListObjectsV2 {}/{} failed: {} {}",
+                            bucket,
+                            prefix,
+                            st,
+                            txt
+                        );
+                    }
+                    Err(_) if attempt + 1 < MAX_RETRY_ATTEMPTS => {
+                        retry_backoff(attempt).await;
+                    }
+                    Err(e) => return Err(e.into()),
+                }
             }
-            let xml = resp.text().await?;
-            let (batch, next_token) = parse_list_v2_xml(&xml);
+            let xml = xml_opt.ok_or_else(|| anyhow!("S3 ListObjectsV2 exhausted retries"))?;
+            let (batch, next_token) = parse_list_v2_xml(&xml)?;
             results.extend(batch);
             match next_token {
                 Some(t) if !t.is_empty() => token = Some(t),
@@ -597,21 +896,40 @@ impl S3Client {
 
     /// Delete all ArcIO-managed objects under a volume prefix (used when .vol_trash expires)
     pub async fn delete_volume_prefix(&self, vol_id: &str) -> Result<usize> {
-        if vol_id.is_empty() || vol_id.contains("..") {
-            bail!("invalid vol_id for prefix deletion: {}", vol_id);
-        }
-        let prefix = self.scoped_key(&format!("volumes/{}/", vol_id));
-        if !self.cfg.prefix.is_empty() && !prefix.starts_with(&self.cfg.prefix) {
-            bail!("safety violation: prefix '{}' outside '{}'", prefix, self.cfg.prefix);
-        }
+        validate_vol_id(vol_id)?;
+        let prefix = self.scoped_key(&format!("volumes/{}/", vol_id))?;
         let objs = self.list_objects(&self.cfg.bucket, &prefix).await?;
         let mut count = 0;
         for o in objs {
             self.delete_object(&o.key).await?;
             count += 1;
         }
+        self.remove_volume_sem(vol_id);
         Ok(count)
     }
+}
+
+fn is_retryable_status(st: StatusCode) -> bool {
+    st == StatusCode::TOO_MANY_REQUESTS
+        || st == StatusCode::REQUEST_TIMEOUT
+        || st.is_server_error()
+}
+
+async fn retry_backoff(attempt: usize) {
+    let ms = match attempt {
+        0 => 200,
+        1 => 600,
+        _ => 1500,
+    };
+    tokio::time::sleep(Duration::from_millis(ms)).await;
+}
+
+fn escape_xml(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
 }
 
 fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
@@ -635,14 +953,15 @@ fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
     Some(xml[start..end].to_string())
 }
 
-fn parse_list_v2_xml(xml: &str) -> (Vec<S3ObjectInfo>, Option<String>) {
+fn parse_list_v2_xml(xml: &str) -> Result<(Vec<S3ObjectInfo>, Option<String>)> {
     let mut reader = Reader::from_str(xml);
     let mut objects = Vec::new();
-    let mut next_token = None;
+    let mut next_token_buf = String::new();
+    let mut has_next_token = false;
     let mut in_contents = false;
     let mut cur_tag = String::new();
     let mut key = String::new();
-    let mut size = 0u64;
+    let mut size_buf = String::new();
     let mut etag = String::new();
 
     loop {
@@ -652,24 +971,27 @@ fn parse_list_v2_xml(xml: &str) -> (Vec<S3ObjectInfo>, Option<String>) {
                 if name == "Contents" {
                     in_contents = true;
                     key.clear();
-                    size = 0;
+                    size_buf.clear();
                     etag.clear();
                 } else {
+                    if name == "NextContinuationToken" {
+                        next_token_buf.clear();
+                        has_next_token = true;
+                    }
                     cur_tag = name;
                 }
             }
             Ok(Event::Text(t)) => {
-                if let Ok(txt) = t.unescape() {
-                    if in_contents {
-                        match cur_tag.as_str() {
-                            "Key" => key.push_str(&txt),
-                            "Size" => size = txt.trim().parse().unwrap_or(0),
-                            "ETag" => etag.push_str(txt.trim_matches('"')),
-                            _ => {}
-                        }
-                    } else if cur_tag == "NextContinuationToken" {
-                        next_token = Some(txt.into_owned());
+                let txt = t.unescape().map_err(|e| anyhow!("XML unescape error: {}", e))?;
+                if in_contents {
+                    match cur_tag.as_str() {
+                        "Key" => key.push_str(&txt),
+                        "Size" => size_buf.push_str(&txt),
+                        "ETag" => etag.push_str(txt.trim_matches('"')),
+                        _ => {}
                     }
+                } else if cur_tag == "NextContinuationToken" {
+                    next_token_buf.push_str(&txt);
                 }
             }
             Ok(Event::End(e)) => {
@@ -677,6 +999,9 @@ fn parse_list_v2_xml(xml: &str) -> (Vec<S3ObjectInfo>, Option<String>) {
                 if name == "Contents" {
                     in_contents = false;
                     if !key.is_empty() {
+                        let size = size_buf.trim().parse::<u64>().map_err(|_| {
+                            anyhow!("invalid Size '{}' in S3 ListObjectsV2 XML", size_buf)
+                        })?;
                         objects.push(S3ObjectInfo {
                             key: std::mem::take(&mut key),
                             size,
@@ -686,9 +1011,90 @@ fn parse_list_v2_xml(xml: &str) -> (Vec<S3ObjectInfo>, Option<String>) {
                 }
                 cur_tag.clear();
             }
-            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Eof) => break,
+            Err(e) => bail!("malformed S3 ListObjectsV2 XML: {}", e),
             _ => {}
         }
     }
-    (objects, next_token)
+    let next_token = if has_next_token && !next_token_buf.is_empty() {
+        Some(next_token_buf)
+    } else {
+        None
+    };
+    Ok((objects, next_token))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_s3_config_debug_redacts_secrets() {
+        let cfg = S3Config {
+            endpoint: "https://s3.example.com".into(),
+            bucket: "my-bucket".into(),
+            prefix: "arcio/".into(),
+            access_key: "AKIA_SUPER_SECRET".into(),
+            secret_key: "VERY_SECRET_KEY_12345".into(),
+            ..Default::default()
+        };
+        let dbg = format!("{:?}", cfg);
+        assert!(!dbg.contains("AKIA_SUPER_SECRET"));
+        assert!(!dbg.contains("VERY_SECRET_KEY_12345"));
+        assert!(dbg.contains("<REDACTED>"));
+    }
+
+    #[test]
+    fn test_s3_client_prefix_and_key_guards() {
+        let bad = S3Config {
+            endpoint: "https://s3.example.com".into(),
+            bucket: "my-bucket".into(),
+            prefix: "".into(),
+            ..Default::default()
+        };
+        assert!(S3Client::new(bad).is_err());
+
+        let ok = S3Config {
+            endpoint: "https://s3.example.com".into(),
+            bucket: "my-bucket".into(),
+            prefix: "arcio/".into(),
+            ..Default::default()
+        };
+        let cli = S3Client::new(ok).unwrap();
+        assert!(cli.scoped_key("volumes/../other/key").is_err());
+        assert!(cli.volume_pack_key("../evil", "p.tar").is_err());
+        assert!(cli.build_url_and_uri("bad@host", "k", "").is_err());
+    }
+
+    #[test]
+    fn test_parse_list_v2_xml_accumulates_entities_and_errors_on_malformed() {
+        let xml = r#"<ListBucketResult>
+            <Contents><Key>a/b&amp;c</Key><Size>123</Size><ETag>"abc"</ETag></Contents>
+            <NextContinuationToken>tok&amp;part2</NextContinuationToken>
+        </ListBucketResult>"#;
+        let (objs, tok) = parse_list_v2_xml(xml).unwrap();
+        assert_eq!(objs.len(), 1);
+        assert_eq!(objs[0].key, "a/b&c");
+        assert_eq!(objs[0].size, 123);
+        assert_eq!(tok.as_deref(), Some("tok&part2"));
+
+        assert!(parse_list_v2_xml("<ListBucketResult><Contents><Key>x</Key><Size>bad</Size></Contents>").is_err());
+    }
+
+    #[tokio::test]
+    async fn test_get_range_striped_rejects_oversized_range() {
+        let cli = S3Client::new(S3Config {
+            endpoint: "https://s3.example.com".into(),
+            bucket: "my-bucket".into(),
+            prefix: "arcio/".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        // > 64 MiB in-memory range must be rejected immediately (must use streaming download)
+        let err = cli
+            .get_range("vol-1", "volumes/vol-1/large/b.bin", 0, 65 * 1024 * 1024)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("streaming download"));
+    }
 }

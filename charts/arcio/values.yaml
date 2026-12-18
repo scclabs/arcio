@@ -1,9 +1,16 @@
 image:
   repository: ghcr.io/scclabs/arcio
-  tag: dev
-  pullPolicy: Always
+  tag: "0.1.0"
+  pullPolicy: IfNotPresent
 
 imagePullSecrets: []
+
+internalAuth:
+  create: true
+  secretName: "arcio-internal-auth"
+
+networkPolicy:
+  enabled: true
 
 sidecars:
   provisioner: registry.k8s.io/sig-storage/csi-provisioner:v5.3.0
@@ -20,9 +27,14 @@ s3:
   enabled: true
   secretName: "arcio-s3-creds"
   pathStyle: "true"
+  caCertSecretKey: ""
 
 controller:
   replicas: 1
+  runAsNonRoot: true
+  runAsUser: 1000
+  runAsGroup: 1000
+  fsGroup: 1000
   resources:
     requests:
       cpu: 100m
@@ -37,6 +49,7 @@ node:
   nvmeL2CacheDir: ""
   nvmeL2CacheGb: 20
   kubeletDir: /var/lib/kubelet
+  debugAddr: "127.0.0.1:9109"
   tolerations:
     - operator: Exists
   resources:

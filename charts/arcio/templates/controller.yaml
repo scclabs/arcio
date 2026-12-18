@@ -29,7 +29,14 @@ spec:
       labels:
         app.kubernetes.io/name: arcio-controller
     spec:
-      serviceAccountName: arcio-csi-sa
+      serviceAccountName: arcio-controller-sa
+      securityContext:
+        runAsNonRoot: {{ .Values.controller.runAsNonRoot }}
+        runAsUser: {{ .Values.controller.runAsUser }}
+        runAsGroup: {{ .Values.controller.runAsGroup }}
+        fsGroup: {{ .Values.controller.fsGroup }}
+        seccompProfile:
+          type: RuntimeDefault
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -38,6 +45,11 @@ spec:
         - name: arcio-controller
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
           args:
             - controller
             - --endpoint=unix:///csi/csi.sock
@@ -51,6 +63,11 @@ spec:
               valueFrom: { fieldRef: { fieldPath: metadata.name } }
             - name: RUST_LOG
               value: "info"
+            - name: ARCIO_INTERNAL_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.internalAuth.secretName }}
+                  key: internal-token
             {{- if .Values.s3.enabled }}
             - name: ARCIO_S3_ENDPOINT
               valueFrom: { secretKeyRef: { name: {{ .Values.s3.secretName }}, key: endpoint } }
@@ -66,6 +83,10 @@ spec:
               valueFrom: { secretKeyRef: { name: {{ .Values.s3.secretName }}, key: secret-key } }
             - name: ARCIO_S3_PATH_STYLE
               value: {{ .Values.s3.pathStyle | quote }}
+            {{- if .Values.s3.caCertSecretKey }}
+            - name: ARCIO_S3_CA_CERT_PEM
+              valueFrom: { secretKeyRef: { name: {{ .Values.s3.secretName }}, key: {{ .Values.s3.caCertSecretKey }}, optional: true } }
+            {{- end }}
             {{- end }}
           ports:
             - name: internal-grpc
@@ -87,6 +108,11 @@ spec:
               mountPath: /mnt/flash
         - name: csi-provisioner
           image: {{ .Values.sidecars.provisioner }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
           args:
             - --csi-address=/csi/csi.sock
             - --extra-create-metadata=true
@@ -98,6 +124,11 @@ spec:
               mountPath: /csi
         - name: csi-resizer
           image: {{ .Values.sidecars.resizer }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
           args:
             - --csi-address=/csi/csi.sock
             - --timeout=60s

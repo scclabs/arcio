@@ -17,7 +17,7 @@ spec:
       labels:
         app.kubernetes.io/name: arcio-node
     spec:
-      serviceAccountName: arcio-csi-sa
+      serviceAccountName: arcio-node-sa
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -35,6 +35,7 @@ spec:
             - node
             - --endpoint=unix:///csi/csi.sock
             - --metrics-addr=0.0.0.0:9108
+            - --debug-addr={{ .Values.node.debugAddr }}
             - --controller-addr=arcio-controller.{{ .Release.Namespace }}.svc:9107
             - --flash-root=/mnt/flash
             - --handoff-sock=/run/arcio/handoff.sock
@@ -49,6 +50,16 @@ spec:
               valueFrom: { fieldRef: { fieldPath: spec.nodeName } }
             - name: RUST_LOG
               value: "info"
+            - name: ARCIO_INTERNAL_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.internalAuth.secretName }}
+                  key: internal-token
+            - name: ARCIO_HANDOFF_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.internalAuth.secretName }}
+                  key: handoff-token
             {{- if .Values.s3.enabled }}
             - name: ARCIO_S3_ENDPOINT
               valueFrom: { secretKeyRef: { name: {{ .Values.s3.secretName }}, key: endpoint } }
@@ -64,10 +75,18 @@ spec:
               valueFrom: { secretKeyRef: { name: {{ .Values.s3.secretName }}, key: secret-key } }
             - name: ARCIO_S3_PATH_STYLE
               value: {{ .Values.s3.pathStyle | quote }}
+            {{- if .Values.s3.caCertSecretKey }}
+            - name: ARCIO_S3_CA_CERT_PEM
+              valueFrom: { secretKeyRef: { name: {{ .Values.s3.secretName }}, key: {{ .Values.s3.caCertSecretKey }}, optional: true } }
+            {{- end }}
             {{- end }}
           ports:
             - name: metrics
               containerPort: 9108
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sh", "-c", "sleep 2"]
           livenessProbe:
             httpGet:
               path: /healthz
@@ -100,6 +119,11 @@ spec:
             {{- end }}
         - name: csi-node-driver-registrar
           image: {{ .Values.sidecars.registrar }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
           args:
             - --csi-address=/csi/csi.sock
             - --kubelet-registration-path={{ .Values.node.kubeletDir }}/plugins/csi.arcio.io/csi.sock

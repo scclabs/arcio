@@ -1,0 +1,54 @@
+{{- if .Values.networkPolicy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: arcio-controller-ingress
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: arcio-controller
+  policyTypes:
+    - Ingress
+  ingress:
+    # Restrict internal coordination gRPC (9107) strictly to arcio-node pods in this namespace
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: arcio-node
+      ports:
+        - protocol: TCP
+          port: 9107
+    # Allow Prometheus/health scrapes on 9108 from same namespace or kube-system
+    - from:
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prometheus
+        - podSelector: {}
+      ports:
+        - protocol: TCP
+          port: 9108
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: arcio-node-ingress
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: arcio-node
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prometheus
+        - podSelector: {}
+      ports:
+        - protocol: TCP
+          port: 9108
+{{- end }}
