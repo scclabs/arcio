@@ -1,8 +1,15 @@
+use crate::paths::{sanitize_name, set_path_mode, validate_relative_subpath};
 use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::Write;
 use std::path::Path;
 use uuid::Uuid;
+use xxhash_rust::xxh3::xxh3_64;
+
+const MAX_WARMUP_PATHS: usize = 32;
+const MAX_TRASH_DAYS: u64 = 365;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VolumeMeta {
@@ -38,7 +45,7 @@ impl VolumeMeta {
             pvc_name,
             pv_name,
             created_at_ms: now,
-            vol_trash_days,
+            vol_trash_days: vol_trash_days.min(MAX_TRASH_DAYS),
             s3_prefix,
         }
     }
@@ -49,10 +56,25 @@ impl VolumeMeta {
     }
 
     pub fn save_atomic(&self, path: &Path) -> Result<()> {
-        let tmp = path.with_extension("json.tmp");
+        let parent = path
+            .parent()
+            .ok_or_else(|| anyhow!("missing parent directory for VolumeMeta"))?;
+        let fname = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(".meta.json");
+        let tmp = parent.join(format!("{}.tmp.{}", fname, Uuid::new_v4().simple()));
         let data = serde_json::to_string_pretty(self)?;
-        std::fs::write(&tmp, data)?;
+        {
+            let mut f = File::create(&tmp)?;
+            let _ = set_path_mode(&tmp, 0o600);
+            f.write_all(data.as_bytes())?;
+            f.sync_all()?;
+        }
         std::fs::rename(&tmp, path)?;
+        if let Ok(dir_f) = File::open(parent) {
+            let _ = dir_f.sync_all();
+        }
         Ok(())
     }
 }
@@ -108,17 +130,23 @@ impl VolumePolicy {
         annotations: &HashMap<String, String>,
         is_rwo: bool,
     ) -> Self {
-        let mut p = Self::default();
-        p.is_rwo = is_rwo;
+        let mut p = Self {
+            is_rwo,
+            ..Default::default()
+        };
         if capacity_bytes > 0 {
             p.logical_quota = capacity_bytes;
         }
         if let Some(v) = params.get("flashRatio") {
             if let Ok(r) = v.parse::<f64>() {
-                p.flash_ratio = r.clamp(0.01, 1.0);
+                if r.is_finite() {
+                    p.flash_ratio = r.clamp(0.01, 1.0);
+                }
             }
         }
-        p.flash_quota = ((p.logical_quota as f64) * p.flash_ratio).round() as i64;
+        p.flash_quota = ((p.logical_quota as f64) * p.flash_ratio)
+            .round()
+            .clamp(0.0, p.logical_quota as f64) as i64;
 
         if let Some(v) = params.get("coolAfter") {
             if let Ok(secs) = parse_duration_secs(v) {
@@ -132,7 +160,7 @@ impl VolumePolicy {
         }
         if let Some(v) = params.get("trashDays") {
             if let Ok(d) = v.parse::<u64>() {
-                p.trash_days = d;
+                p.trash_days = d.min(MAX_TRASH_DAYS);
             }
         }
         if let Some(v) = params.get("trashMinAge") {
@@ -142,7 +170,7 @@ impl VolumePolicy {
         }
         if let Some(v) = params.get("volTrashDays") {
             if let Ok(d) = v.parse::<u64>() {
-                p.vol_trash_days = d;
+                p.vol_trash_days = d.min(MAX_TRASH_DAYS);
             }
         }
         if let Some(v) = params.get("countTrashInQuota") {
@@ -150,7 +178,9 @@ impl VolumePolicy {
         }
         if let Some(v) = params.get("defaultMaxInodes") {
             if let Ok(n) = v.parse::<i64>() {
-                p.inode_quota = n;
+                if n > 0 {
+                    p.inode_quota = n;
+                }
             }
         }
         // Apply StorageClass default QoS if present
@@ -175,52 +205,72 @@ impl VolumePolicy {
             }
         }
 
-        // Apply dynamic PVC annotation overrides
+        // Apply tenant PVC annotation overrides strictly clamped within StorageClass boundaries
         p.apply_annotations(annotations);
         p
     }
 
+    /// Apply PVC annotations under strict zero-trust clamping:
+    /// Tenants may only tighten limits (never raise flash/inode limits above StorageClass ceilings,
+    /// never disable StorageClass QoS or cold tiering, and never supply escaping warmup paths).
     pub fn apply_annotations(&mut self, ann: &HashMap<String, String>) {
         if let Some(v) = ann.get("arcio.io/flash-quota") {
             if let Ok(q) = parse_k8s_quantity(v) {
-                self.flash_quota = q as i64;
+                if let Ok(qi) = i64::try_from(q) {
+                    if qi > 0 {
+                        let ceiling = self.flash_quota.min(self.logical_quota);
+                        self.flash_quota = qi.min(ceiling);
+                    }
+                }
             }
         }
         if let Some(v) = ann.get("arcio.io/max-inodes") {
             if let Ok(n) = v.parse::<i64>() {
-                self.inode_quota = n;
+                if n > 0 {
+                    if self.inode_quota > 0 {
+                        self.inode_quota = n.min(self.inode_quota);
+                    } else {
+                        self.inode_quota = n;
+                    }
+                }
             }
         }
         if let Some(v) = ann.get("arcio.io/meta-iops") {
             if let Ok(n) = v.parse::<u64>() {
-                self.meta_iops = n;
+                self.meta_iops = clamp_qos_limit(self.meta_iops, n);
             }
-        } else {
-            // Keep existing unless explicitly set to 0
         }
         if let Some(v) = ann.get("arcio.io/read-bw") {
             if let Ok(q) = parse_k8s_quantity(v) {
-                self.read_bw = q;
+                self.read_bw = clamp_qos_limit(self.read_bw, q);
             }
         }
         if let Some(v) = ann.get("arcio.io/write-bw") {
             if let Ok(q) = parse_k8s_quantity(v) {
-                self.write_bw = q;
+                self.write_bw = clamp_qos_limit(self.write_bw, q);
             }
         }
         if let Some(v) = ann.get("arcio.io/data-iops") {
             if let Ok(n) = v.parse::<u64>() {
-                self.data_iops = n;
+                self.data_iops = clamp_qos_limit(self.data_iops, n);
             }
         }
         if let Some(v) = ann.get("arcio.io/cool-after") {
             if let Ok(s) = parse_duration_secs(v) {
-                self.cool_after_secs = s;
+                if self.cool_after_secs > 0 {
+                    // Never allow tenant to disable or lengthen StorageClass-mandated cold tiering
+                    if s > 0 {
+                        self.cool_after_secs = s.min(self.cool_after_secs);
+                    }
+                } else {
+                    // StorageClass had tiering disabled; tenant may opt-in to cooling
+                    self.cool_after_secs = s;
+                }
             }
         }
         if let Some(v) = ann.get("arcio.io/trash-days") {
             if let Ok(d) = v.parse::<u64>() {
-                self.trash_days = d;
+                self.trash_days = d.min(self.trash_days.max(MAX_TRASH_DAYS).min(self.trash_days));
             }
         }
         if let Some(v) = ann.get("arcio.io/trash-min-age") {
@@ -231,21 +281,43 @@ impl VolumePolicy {
         if let Some(v) = ann.get("arcio.io/warmup-paths") {
             self.warmup_paths = v
                 .split(',')
-                .map(|s| s.trim().to_string())
+                .map(str::trim)
                 .filter(|s| !s.is_empty())
+                .filter_map(|s| validate_relative_subpath(s).ok())
+                .map(|p| p.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+                .take(MAX_WARMUP_PATHS)
                 .collect();
         }
     }
 
-    /// Safety margin for writable FUSE Passthrough: max(4 GiB, 5% of logical_quota)
-    /// For small test PVCs (< 4 GiB), scales gracefully to 20% of logical_quota so quota enforcement stays tight.
+    /// Safety margin for writable FUSE Passthrough: max(4 GiB, 5% of logical_quota) for large PVCs,
+    /// scaling cleanly to 20% of logical_quota for small PVCs so margin NEVER exceeds logical_quota.
     pub fn passthrough_write_margin(&self) -> i64 {
+        if self.logical_quota <= 0 {
+            return 0;
+        }
         let four_gib = 4i64 * 1024 * 1024 * 1024;
         if self.logical_quota <= four_gib * 2 {
-            (self.logical_quota / 5).max(16 * 1024 * 1024)
+            (self.logical_quota / 5).min(four_gib)
         } else {
             four_gib.max(self.logical_quota / 20)
         }
+    }
+}
+
+#[inline]
+fn clamp_qos_limit(sc_limit: u64, ann_val: u64) -> u64 {
+    if sc_limit > 0 {
+        // StorageClass enforces a ceiling; tenant cannot disable (0) or raise above sc_limit
+        if ann_val > 0 {
+            ann_val.min(sc_limit)
+        } else {
+            sc_limit
+        }
+    } else {
+        // StorageClass left unlimited; tenant may apply a self-imposed positive cap
+        ann_val
     }
 }
 
@@ -261,7 +333,7 @@ pub fn render_path_pattern(pattern: &str, ns: &str, pvc: &str, pv: &str) -> Stri
             .replace("${.PV.name}", pv)
             .replace("${.pv.name}", pv)
     };
-    let clean: String = raw
+    let mut clean: String = raw
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
@@ -271,11 +343,17 @@ pub fn render_path_pattern(pattern: &str, ns: &str, pvc: &str, pv: &str) -> Stri
             }
         })
         .collect();
-    let trimmed = clean.trim_matches(|c| c == '-' || c == '.');
+    while clean.contains("..") {
+        clean = clean.replace("..", "-");
+    }
+    let trimmed = clean.trim_matches(['-', '.']);
     if trimmed.is_empty() {
-        pv.to_string()
+        sanitize_name(pv)
     } else if trimmed.len() > 120 {
-        trimmed[..120].to_string()
+        // Preserve collision-resistance when truncating long names by appending 64-bit hash of full input
+        let h = xxh3_64(format!("{}\0{}\0{}\0{}", raw, ns, pvc, pv).as_bytes());
+        let prefix = trimmed[..103].trim_end_matches(['-', '.']);
+        format!("{}-{:016x}", prefix, h)
     } else {
         trimmed.to_string()
     }
@@ -315,10 +393,14 @@ pub fn parse_k8s_quantity(input: &str) -> Result<u64> {
                 .trim()
                 .parse()
                 .map_err(|_| anyhow!("invalid quantity: {}", s))?;
-            if v < 0.0 {
-                bail!("negative quantity: {}", s);
+            if !v.is_finite() || v < 0.0 {
+                bail!("non-finite or negative quantity: {}", s);
             }
-            return Ok((v * (*mult as f64)).round() as u64);
+            let prod = (v * (*mult as f64)).round();
+            if !prod.is_finite() || prod > (i64::MAX as f64) {
+                bail!("quantity overflow: {}", s);
+            }
+            return Ok(prod as u64);
         }
     }
     Ok(s.parse::<u64>()?)
@@ -329,18 +411,20 @@ pub fn parse_duration_secs(input: &str) -> Result<u64> {
     if s.is_empty() || s == "disabled" || s == "none" || s == "off" || s == "0" {
         return Ok(0);
     }
-    let mult = if let Some(n) = s.strip_suffix('d') {
-        return Ok(n.trim().parse::<u64>()? * 86400);
+    let (num_str, mult) = if let Some(n) = s.strip_suffix('d') {
+        (n.trim(), 86400u64)
     } else if let Some(n) = s.strip_suffix('h') {
-        return Ok(n.trim().parse::<u64>()? * 3600);
+        (n.trim(), 3600u64)
     } else if let Some(n) = s.strip_suffix('m') {
-        return Ok(n.trim().parse::<u64>()? * 60);
+        (n.trim(), 60u64)
     } else if let Some(n) = s.strip_suffix('s') {
-        return Ok(n.trim().parse::<u64>()?);
+        (n.trim(), 1u64)
     } else {
-        1u64
+        (s.as_str(), 1u64)
     };
-    Ok(s.parse::<u64>()? * mult)
+    let n = num_str.parse::<u64>()?;
+    n.checked_mul(mult)
+        .ok_or_else(|| anyhow!("duration overflow: {}", input))
 }
 
 #[cfg(test)]
@@ -356,8 +440,87 @@ mod tests {
         assert_eq!(parse_duration_secs("5m").unwrap(), 300);
         assert_eq!(parse_duration_secs("disabled").unwrap(), 0);
         assert_eq!(
-            render_path_pattern("${.PVC.namespace}-${.PVC.name}-${.PV.name}", "ai", "data", "pvc-1"),
+            render_path_pattern(
+                "${.PVC.namespace}-${.PVC.name}-${.PV.name}",
+                "ai",
+                "data",
+                "pvc-1"
+            ),
             "ai-data-pvc-1"
         );
+    }
+
+    #[test]
+    fn test_parsers_reject_nan_inf_overflow() {
+        assert!(parse_k8s_quantity("NaNGi").is_err());
+        assert!(parse_k8s_quantity("infGi").is_err());
+        assert!(parse_k8s_quantity("-10Gi").is_err());
+        assert!(parse_k8s_quantity("99999999Pi").is_err());
+        assert!(parse_duration_secs("9999999999999999999d").is_err());
+    }
+
+    #[test]
+    fn test_annotations_cannot_bypass_storageclass_limits() {
+        let mut sc = HashMap::new();
+        sc.insert("flashRatio".into(), "0.20".into());
+        sc.insert("coolAfter".into(), "24h".into());
+        sc.insert("defaultMaxInodes".into(), "10000".into());
+        sc.insert("metaIops".into(), "500".into());
+        sc.insert("readBw".into(), "100Mi".into());
+        sc.insert("writeBw".into(), "50Mi".into());
+        sc.insert("dataIops".into(), "1000".into());
+        sc.insert("trashDays".into(), "7".into());
+
+        let mut evil_ann = HashMap::new();
+        evil_ann.insert("arcio.io/flash-quota".into(), "100Ti".into());
+        evil_ann.insert("arcio.io/max-inodes".into(), "0".into());
+        evil_ann.insert("arcio.io/meta-iops".into(), "0".into());
+        evil_ann.insert("arcio.io/read-bw".into(), "999Gi".into());
+        evil_ann.insert("arcio.io/write-bw".into(), "0".into());
+        evil_ann.insert("arcio.io/data-iops".into(), "999999".into());
+        evil_ann.insert("arcio.io/cool-after".into(), "disabled".into());
+        evil_ann.insert("arcio.io/trash-days".into(), "999".into());
+        evil_ann.insert(
+            "arcio.io/warmup-paths".into(),
+            "../../victim/data, valid/sub".into(),
+        );
+
+        let p = VolumePolicy::from_params(100 << 30, &sc, &evil_ann, false);
+        assert_eq!(p.flash_quota, 20 << 30);
+        assert_eq!(p.inode_quota, 10000);
+        assert_eq!(p.meta_iops, 500);
+        assert_eq!(p.read_bw, 100 << 20);
+        assert_eq!(p.write_bw, 50 << 20);
+        assert_eq!(p.data_iops, 1000);
+        assert_eq!(p.cool_after_secs, 24 * 3600);
+        assert_eq!(p.trash_days, 7);
+        assert_eq!(p.warmup_paths, vec!["valid/sub".to_string()]);
+    }
+
+    #[test]
+    fn test_long_path_pattern_collision_resistant() {
+        let long_ns = "a".repeat(80);
+        let long_pvc = "b".repeat(80);
+        let r1 = render_path_pattern("${.PVC.namespace}-${.PVC.name}-${.PV.name}", &long_ns, &long_pvc, "pv-1");
+        let r2 = render_path_pattern("${.PVC.namespace}-${.PVC.name}-${.PV.name}", &long_ns, &long_pvc, "pv-2");
+        assert_ne!(r1, r2);
+        assert!(r1.len() <= 120);
+        assert!(r2.len() <= 120);
+    }
+
+    #[test]
+    fn test_small_pvc_passthrough_margin_never_exceeds_quota() {
+        let small_p = VolumePolicy {
+            logical_quota: 10_000,
+            ..Default::default()
+        };
+        assert_eq!(small_p.passthrough_write_margin(), 2_000);
+        assert!(small_p.passthrough_write_margin() < small_p.logical_quota);
+
+        let large_p = VolumePolicy {
+            logical_quota: 100i64 << 30,
+            ..Default::default()
+        };
+        assert_eq!(large_p.passthrough_write_margin(), 5i64 << 30);
     }
 }

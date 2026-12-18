@@ -1,9 +1,13 @@
+use crate::paths::validate_relative_subpath;
 use anyhow::{anyhow, bail, Result};
 
 pub const XATTR_TIER: &str = "user.arc.tier";
 pub const XATTR_PIN: &str = "user.arc.pin";
 pub const XATTR_STAT: &str = "user.arc.stat";
 pub const XATTR_WARMUP: &str = "user.arc.warmup";
+
+/// Maximum supported logical file size (16 TiB, aligned with ext4/POSIX cap in FUSE setattr)
+const MAX_TIER_FILE_SIZE: u64 = 16u64 << 40;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TierSpec {
@@ -31,7 +35,89 @@ pub enum TierSpec {
     },
 }
 
+pub fn validate_s3_bucket_name(bucket: &str) -> Result<()> {
+    if bucket.is_empty() || bucket.len() > 63 {
+        bail!("invalid S3 bucket length: {}", bucket.len());
+    }
+    if bucket.contains("..") {
+        bail!("invalid S3 bucket name containing '..': '{}'", bucket);
+    }
+    let bytes = bucket.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() || !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
+        bail!("S3 bucket must start and end with alphanumeric: '{}'", bucket);
+    }
+    if !bytes
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.' || b == b'_')
+    {
+        bail!("invalid characters in S3 bucket name: '{}'", bucket);
+    }
+    Ok(())
+}
+
+pub fn validate_managed_object_id(id: &str, allow_slash: bool) -> Result<()> {
+    if id.is_empty() || id.len() > 256 {
+        bail!("invalid managed blob/pack id length");
+    }
+    if id.starts_with('/') || id.ends_with('/') || id.contains("..") || id.contains("//") {
+        bail!("invalid traversal in managed blob/pack id: '{}'", id);
+    }
+    for b in id.bytes() {
+        let ok = b.is_ascii_alphanumeric()
+            || b == b'-'
+            || b == b'_'
+            || b == b'.'
+            || (allow_slash && b == b'/');
+        if !ok {
+            bail!("invalid character in managed blob/pack id: '{}'", id);
+        }
+    }
+    Ok(())
+}
+
 impl TierSpec {
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            TierSpec::Pack {
+                pack_id,
+                off,
+                len,
+                sz,
+                ..
+            } => {
+                validate_managed_object_id(pack_id, true)?;
+                if *sz > MAX_TIER_FILE_SIZE || *len > MAX_TIER_FILE_SIZE {
+                    bail!("pack tier spec size exceeds limit");
+                }
+                if off.checked_add(*len).is_none() {
+                    bail!("pack tier spec offset + len overflows u64");
+                }
+                Ok(())
+            }
+            TierSpec::Large { blob_id, sz, .. } => {
+                validate_managed_object_id(blob_id, false)?;
+                if *sz > MAX_TIER_FILE_SIZE {
+                    bail!("large tier spec size exceeds limit");
+                }
+                Ok(())
+            }
+            TierSpec::External { bucket, key, sz } => {
+                validate_s3_bucket_name(bucket)?;
+                if key.is_empty() || key.len() > 1024 {
+                    bail!("invalid external S3 key length");
+                }
+                if key.bytes().any(|b| b == 0 || b < 0x20 || b == b'\\') {
+                    bail!("invalid control character in external S3 key");
+                }
+                validate_relative_subpath(key)?;
+                if *sz > MAX_TIER_FILE_SIZE {
+                    bail!("external tier spec size exceeds limit");
+                }
+                Ok(())
+            }
+        }
+    }
+
     pub fn logical_size(&self) -> u64 {
         match self {
             TierSpec::Pack { sz, .. } => *sz,
@@ -95,7 +181,7 @@ impl TierSpec {
 
     pub fn decode(raw: &str) -> Result<Self> {
         let s = raw.trim();
-        if let Some(rest) = s.strip_prefix("pack://") {
+        let spec = if let Some(rest) = s.strip_prefix("pack://") {
             let (pack_id, q) = rest
                 .split_once('?')
                 .ok_or_else(|| anyhow!("invalid pack tier spec: missing query"))?;
@@ -114,13 +200,13 @@ impl TierSpec {
                     }
                 }
             }
-            Ok(TierSpec::Pack {
+            TierSpec::Pack {
                 pack_id: pack_id.to_string(),
                 off: off.ok_or_else(|| anyhow!("missing off"))?,
                 len: len.ok_or_else(|| anyhow!("missing len"))?,
                 sz: sz.ok_or_else(|| anyhow!("missing sz"))?,
                 xxh3: xxh3.unwrap_or(0),
-            })
+            }
         } else if let Some(rest) = s.strip_prefix("large://") {
             let (blob_id, q) = rest
                 .split_once('?')
@@ -136,11 +222,11 @@ impl TierSpec {
                     }
                 }
             }
-            Ok(TierSpec::Large {
+            TierSpec::Large {
                 blob_id: blob_id.to_string(),
                 sz: sz.ok_or_else(|| anyhow!("missing sz"))?,
                 xxh3: xxh3.unwrap_or(0),
-            })
+            }
         } else if let Some(rest) = s.strip_prefix("ext://s3://") {
             let (path, q) = rest
                 .split_once('?')
@@ -157,14 +243,16 @@ impl TierSpec {
                 }
             }
             let key = urlencoding::decode(key_enc)?.into_owned();
-            Ok(TierSpec::External {
+            TierSpec::External {
                 bucket: bucket.to_string(),
                 key,
                 sz: sz.ok_or_else(|| anyhow!("missing sz"))?,
-            })
+            }
         } else {
             bail!("unknown user.arc.tier format: {}", s)
-        }
+        };
+        spec.validate()?;
+        Ok(spec)
     }
 }
 
@@ -197,5 +285,17 @@ mod tests {
         };
         assert_eq!(TierSpec::decode(&e.encode()).unwrap(), e);
         assert!(!e.is_managed());
+    }
+
+    #[test]
+    fn reject_malicious_tier_specs() {
+        assert!(TierSpec::decode("pack://../../other/p.tar?off=0&len=10&sz=10").is_err());
+        assert!(TierSpec::decode("large://../escape?sz=10").is_err());
+        assert!(TierSpec::decode("ext://s3://bad@host/key?sz=10").is_err());
+        assert!(TierSpec::decode("ext://s3://valid-bkt/../../secret?sz=10").is_err());
+        assert!(TierSpec::decode(
+            "pack://2026-12/p_1.tar?off=18446744073709551610&len=100&sz=100"
+        )
+        .is_err());
     }
 }

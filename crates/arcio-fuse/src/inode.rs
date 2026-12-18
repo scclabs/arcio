@@ -1,25 +1,33 @@
 use arcio_common::TierSpec;
 use dashmap::DashMap;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, RwLock};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
-use std::os::unix::io::RawFd;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::os::unix::io::{AsRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
+
+pub type DirEntryTuple = (u64, i64, u8, Vec<u8>);
 
 /// Compact Inode entry tracked in memory while referenced by the kernel VFS (`lookup_cnt > 0`).
 pub struct InodeEntry {
     pub nodeid: u64,
-    pub dev: u64,
-    pub ino: u64,
-    /// Backing O_PATH | O_NOFOLLOW | O_CLOEXEC fd on /mnt/flash (lock-free read on hot path)
-    pub opath_fd: AtomicI32,
+    pub dev: AtomicU64,
+    pub ino: AtomicU64,
+    /// Reference-counted `O_PATH | O_NOFOLLOW | O_CLOEXEC` backing fd (zero use-after-close / FD reuse)
+    opath_fd: RwLock<Arc<OwnedFd>>,
     pub lookup_cnt: AtomicU64,
-    pub is_trash_tree: bool,
+    pub is_trash_tree: AtomicBool,
     pub is_pinned: AtomicBool,
-    /// Lock-free fast-path indicator for whether `tier` holds `Some(...)`
+    /// Fast-path indicator synchronized inside `tier.write()`
     pub has_tier: AtomicBool,
+    /// Per-inode authoritative size tracker (prevents multi-handle quota double-count / truncate drift)
+    pub last_known_size: AtomicI64,
+    /// Per-inode serialization lock for cold hydration / truncation / tiering transitions
+    pub hydrate_lock: Mutex<()>,
     /// Cached st_mode & st_gid (avoids extra parent fstat on create/mkdir/mknod/symlink)
     pub cached_mode: AtomicU32,
     pub cached_gid: AtomicU32,
@@ -30,9 +38,30 @@ pub struct InodeEntry {
 }
 
 impl InodeEntry {
+    /// Acquire a ref-counted handle to the current `O_PATH` fd; OS fd stays alive until all holders drop.
     #[inline]
-    pub fn fd(&self) -> RawFd {
-        self.opath_fd.load(Ordering::Acquire)
+    pub fn fd_guard(&self) -> Arc<OwnedFd> {
+        self.opath_fd.read().clone()
+    }
+
+    #[inline]
+    pub fn dev_val(&self) -> u64 {
+        self.dev.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn ino_val(&self) -> u64 {
+        self.ino.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn is_trash(&self) -> bool {
+        self.is_trash_tree.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn set_trash(&self, v: bool) {
+        self.is_trash_tree.store(v, Ordering::Release);
     }
 
     #[inline]
@@ -51,29 +80,18 @@ impl InodeEntry {
         self.cached_gid.store(gid, Ordering::Relaxed);
     }
 
+    /// Update `tier` and `has_tier` atomically under the write lock (prevents torn observation).
     #[inline]
     pub fn set_tier(&self, tier: Option<TierSpec>) {
-        if tier.is_none() && !self.has_tier.load(Ordering::Relaxed) {
-            return;
-        }
+        let mut g = self.tier.write();
         self.has_tier.store(tier.is_some(), Ordering::Release);
-        *self.tier.write() = tier;
+        *g = tier;
     }
 
-    pub fn replace_fd(&self, new_fd: RawFd) {
-        let old = self.opath_fd.swap(new_fd, Ordering::AcqRel);
-        if old >= 0 {
-            unsafe { libc::close(old) };
-        }
-    }
-}
-
-impl Drop for InodeEntry {
-    fn drop(&mut self) {
-        let fd = *self.opath_fd.get_mut();
-        if fd >= 0 {
-            unsafe { libc::close(fd) };
-        }
+    /// Safely swap the backing `O_PATH` fd; previous fd closes only after all in-flight holders drop.
+    pub fn replace_fd(&self, new_fd: OwnedFd) {
+        let mut g = self.opath_fd.write();
+        *g = Arc::new(new_fd);
     }
 }
 
@@ -83,33 +101,25 @@ pub struct FileHandle {
     pub nodeid: u64,
     pub flags: u32,
     pub kind: FileHandleKind,
-    pub last_known_size: AtomicI64,
     pub is_writable_passthrough: bool,
     pub backing_id: Option<i32>,
     pub lock_owner: AtomicU64,
 }
 
 pub enum FileHandleKind {
-    /// Real open backing fd on GPFS
-    Hot { fd: RawFd, holds_ofd_rdlock: bool },
-    /// Cold stub opened read-only (reads served from L1 RAM / L2 NVMe / S3)
+    /// Real open backing fd on GPFS (automatically closed via `OwnedFd`)
+    Hot {
+        fd: OwnedFd,
+        holds_ofd_rdlock: bool,
+    },
+    /// Cold stub opened read-only (holds ref-counted backing `O_PATH` fd)
     ColdRead {
         spec: TierSpec,
         parent_ino: u64,
-        backing_opath_fd: RawFd,
+        backing_opath: Arc<OwnedFd>,
     },
     /// Virtual `/.arc_stats` live snapshot
     VirtualStats { snapshot: Vec<u8> },
-}
-
-impl Drop for FileHandle {
-    fn drop(&mut self) {
-        if let FileHandleKind::Hot { fd, .. } = self.kind {
-            if fd >= 0 {
-                unsafe { libc::close(fd) };
-            }
-        }
-    }
 }
 
 /// Open directory stream handle (`dh`)
@@ -128,17 +138,38 @@ unsafe impl Send for DirStream {}
 
 impl DirStream {
     pub fn open_from_opath(opath_fd: RawFd) -> Result<Self, i32> {
-        let fd = crate::sys::open_proc_fd(opath_fd, libc::O_RDONLY | libc::O_DIRECTORY)?;
-        let ptr = unsafe { libc::fdopendir(fd) };
+        #[cfg(target_os = "linux")]
+        let fd = crate::sys::open_proc_fd_owned(opath_fd, libc::O_RDONLY | libc::O_DIRECTORY)?;
+        #[cfg(not(target_os = "linux"))]
+        let fd = crate::sys::openat2_no_symlinks_owned(
+            opath_fd,
+            c".",
+            (libc::O_RDONLY | libc::O_DIRECTORY) as u64,
+            0,
+        )?;
+        let raw = fd.into_raw_fd();
+        let ptr = unsafe { libc::fdopendir(raw) };
         if ptr.is_null() {
             let e = crate::sys::last_errno();
-            unsafe { libc::close(fd) };
+            unsafe { libc::close(raw) };
             return Err(e);
         }
         Ok(Self {
             dir_ptr: ptr,
             last_off: 0,
         })
+    }
+
+    pub fn fsync(&self) -> Result<(), i32> {
+        let fd = unsafe { libc::dirfd(self.dir_ptr) };
+        if fd < 0 {
+            return Err(crate::sys::last_errno());
+        }
+        if unsafe { libc::fsync(fd) } == 0 {
+            Ok(())
+        } else {
+            Err(crate::sys::last_errno())
+        }
     }
 
     pub fn seek_if_needed(&mut self, offset: i64) {
@@ -151,7 +182,7 @@ impl DirStream {
         }
     }
 
-    pub fn next_entry(&mut self) -> Result<Option<(u64, i64, u8, Vec<u8>)>, i32> {
+    pub fn next_entry(&mut self) -> Result<Option<DirEntryTuple>, i32> {
         unsafe {
             *errno_location() = 0;
             let ent = libc::readdir(self.dir_ptr);
@@ -207,11 +238,15 @@ pub struct SerializedInode {
     pub rel_path: Option<String>,
 }
 
-/// POSIX byte-range & flock lock table per inode (keyed by FUSE lock_owner)
-#[derive(Default)]
-pub struct LockTable {
-    active_count: AtomicUsize,
-    locks: Mutex<HashMap<u64, Vec<RangeLock>>>,
+#[derive(Debug, Clone, Copy)]
+pub struct LockReq {
+    pub nodeid: u64,
+    pub owner: u64,
+    pub start: u64,
+    pub end: u64,
+    pub typ: u32,
+    pub pid: u32,
+    pub is_flock: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -221,131 +256,229 @@ pub struct RangeLock {
     pub end: u64,
     pub typ: u32,
     pub pid: u32,
-    pub is_flock: bool,
+}
+
+#[derive(Default)]
+struct LockState {
+    posix: HashMap<u64, Vec<RangeLock>>,
+    flock: HashMap<u64, Vec<RangeLock>>,
+    interrupted: HashSet<u64>,
+    shutting_down: bool,
+}
+
+/// Separate POSIX byte-range & BSD `flock` lock tables with interruptible Condvar wait (no busy-spin deadlock).
+#[derive(Default)]
+pub struct LockTable {
+    active_count: AtomicUsize,
+    state: Mutex<LockState>,
+    cv: Condvar,
 }
 
 impl LockTable {
-    pub fn getlk(&self, nodeid: u64, owner: u64, start: u64, end: u64, typ: u32) -> Option<RangeLock> {
-        if self.active_count.load(Ordering::Relaxed) == 0 {
+    pub fn getlk(&self, req: LockReq) -> Option<RangeLock> {
+        if self.active_count.load(Ordering::Acquire) == 0 || req.start > req.end {
             return None;
         }
-        let g = self.locks.lock();
-        let list = g.get(&nodeid)?;
+        let g = self.state.lock();
+        let table = if req.is_flock { &g.flock } else { &g.posix };
+        let list = table.get(&req.nodeid)?;
         for l in list {
-            if l.owner == owner {
+            if l.owner == req.owner {
                 continue;
             }
-            if l.end >= start && end >= l.start {
-                if typ == libc::F_WRLCK as u32 || l.typ == libc::F_WRLCK as u32 {
-                    return Some(l.clone());
-                }
+            if l.end >= req.start
+                && req.end >= l.start
+                && (req.typ == libc::F_WRLCK as u32 || l.typ == libc::F_WRLCK as u32)
+            {
+                return Some(l.clone());
             }
         }
         None
     }
 
-    pub fn setlk(
-        &self,
-        nodeid: u64,
-        owner: u64,
-        start: u64,
-        end: u64,
-        typ: u32,
-        pid: u32,
-        is_flock: bool,
-    ) -> Result<(), i32> {
-        let mut g = self.locks.lock();
-        let list = g.entry(nodeid).or_default();
+    pub fn setlk(&self, req: LockReq) -> Result<(), i32> {
+        if req.start > req.end {
+            return Err(libc::EINVAL);
+        }
+        let mut g = self.state.lock();
+        let res = Self::apply_setlk_locked(&mut g, req);
+        if res.is_ok() {
+            self.active_count
+                .store(g.posix.len() + g.flock.len(), Ordering::Release);
+            if req.typ == libc::F_UNLCK as u32 {
+                self.cv.notify_all();
+            }
+        }
+        res
+    }
 
-        if typ == libc::F_UNLCK as u32 {
-            // Split/remove overlapping locks belonging to this owner
-            let mut next = Vec::with_capacity(list.len());
-            for l in list.drain(..) {
-                if l.owner != owner || l.end < start || l.start > end {
-                    next.push(l);
-                } else {
-                    if l.start < start {
-                        let mut left = l.clone();
-                        left.end = start - 1;
-                        next.push(left);
+    /// Blocking `FUSE_SETLKW` with `FUSE_INTERRUPT` and graceful session shutdown support.
+    pub fn setlk_blocking(&self, req: LockReq, unique: u64) -> Result<(), i32> {
+        if req.start > req.end {
+            return Err(libc::EINVAL);
+        }
+        let mut g = self.state.lock();
+        loop {
+            if g.interrupted.remove(&unique) || g.shutting_down {
+                return Err(libc::EINTR);
+            }
+            match Self::apply_setlk_locked(&mut g, req) {
+                Ok(()) => {
+                    self.active_count
+                        .store(g.posix.len() + g.flock.len(), Ordering::Release);
+                    if req.typ == libc::F_UNLCK as u32 {
+                        self.cv.notify_all();
                     }
-                    if l.end > end {
-                        let mut right = l.clone();
-                        right.start = end + 1;
-                        next.push(right);
-                    }
+                    return Ok(());
                 }
+                Err(libc::EAGAIN) => {
+                    let _ = self.cv.wait_for(&mut g, Duration::from_millis(50));
+                }
+                Err(e) => return Err(e),
             }
-            *list = next;
-            if list.is_empty() {
-                g.remove(&nodeid);
-            }
-            self.active_count.store(g.len(), Ordering::Release);
-            return Ok(());
         }
+    }
 
-        // Check conflict with other owners
-        for l in list.iter() {
-            if l.owner == owner {
-                continue;
-            }
-            if l.end >= start && end >= l.start {
-                if typ == libc::F_WRLCK as u32 || l.typ == libc::F_WRLCK as u32 {
-                    return Err(libc::EAGAIN);
-                }
-            }
+    pub fn interrupt(&self, unique: u64) {
+        let mut g = self.state.lock();
+        if g.interrupted.len() > 8192 {
+            g.interrupted.clear();
         }
+        g.interrupted.insert(unique);
+        self.cv.notify_all();
+    }
 
-        // Replace overlapping range for this owner
-        let mut next = Vec::with_capacity(list.len() + 2);
-        for l in list.drain(..) {
-            if l.owner != owner || l.end < start || l.start > end {
-                next.push(l);
-            } else {
-                if l.start < start {
-                    let mut left = l.clone();
-                    left.end = start - 1;
-                    next.push(left);
-                }
-                if l.end > end {
-                    let mut right = l.clone();
-                    right.start = end + 1;
-                    next.push(right);
-                }
-            }
-        }
-        next.push(RangeLock {
-            owner,
-            start,
-            end,
-            typ,
-            pid,
-            is_flock,
-        });
-        *list = next;
-        self.active_count.store(g.len(), Ordering::Release);
-        Ok(())
+    pub fn wake_for_shutdown(&self) {
+        let mut g = self.state.lock();
+        g.shutting_down = true;
+        self.cv.notify_all();
     }
 
     pub fn release_owner(&self, nodeid: u64, owner: u64) {
         if self.active_count.load(Ordering::Acquire) == 0 {
             return;
         }
-        let mut g = self.locks.lock();
-        if let Some(list) = g.get_mut(&nodeid) {
+        let mut g = self.state.lock();
+        let mut released = false;
+        if let Some(list) = g.posix.get_mut(&nodeid) {
+            let before = list.len();
             list.retain(|l| l.owner != owner);
-            if list.is_empty() {
-                g.remove(&nodeid);
+            if list.len() != before {
+                released = true;
             }
-            self.active_count.store(g.len(), Ordering::Release);
+            if list.is_empty() {
+                g.posix.remove(&nodeid);
+            }
+        }
+        if let Some(list) = g.flock.get_mut(&nodeid) {
+            let before = list.len();
+            list.retain(|l| l.owner != owner);
+            if list.len() != before {
+                released = true;
+            }
+            if list.is_empty() {
+                g.flock.remove(&nodeid);
+            }
+        }
+        if released {
+            self.active_count
+                .store(g.posix.len() + g.flock.len(), Ordering::Release);
+            self.cv.notify_all();
         }
     }
+
+    fn apply_setlk_locked(g: &mut LockState, req: LockReq) -> Result<(), i32> {
+        let table = if req.is_flock {
+            &mut g.flock
+        } else {
+            &mut g.posix
+        };
+        let list = table.entry(req.nodeid).or_default();
+
+        if req.typ == libc::F_UNLCK as u32 {
+            let mut next = Vec::with_capacity(list.len());
+            for l in list.drain(..) {
+                if l.owner != req.owner || l.end < req.start || l.start > req.end {
+                    next.push(l);
+                } else {
+                    if l.start < req.start {
+                        let mut left = l.clone();
+                        left.end = req.start - 1;
+                        next.push(left);
+                    }
+                    if l.end > req.end {
+                        let mut right = l.clone();
+                        right.start = req.end + 1;
+                        next.push(right);
+                    }
+                }
+            }
+            *list = next;
+            if list.is_empty() {
+                table.remove(&req.nodeid);
+            }
+            return Ok(());
+        }
+
+        // Check conflict with other owners in the SAME lock domain (POSIX vs flock kept independent)
+        for l in list.iter() {
+            if l.owner == req.owner {
+                continue;
+            }
+            if l.end >= req.start
+                && req.end >= l.start
+                && (req.typ == libc::F_WRLCK as u32 || l.typ == libc::F_WRLCK as u32)
+            {
+                return Err(libc::EAGAIN);
+            }
+        }
+
+        let mut next = Vec::with_capacity(list.len() + 2);
+        for l in list.drain(..) {
+            if l.owner != req.owner || l.end < req.start || l.start > req.end {
+                next.push(l);
+            } else {
+                if l.start < req.start {
+                    let mut left = l.clone();
+                    left.end = req.start - 1;
+                    next.push(left);
+                }
+                if l.end > req.end {
+                    let mut right = l.clone();
+                    right.start = req.end + 1;
+                    next.push(right);
+                }
+            }
+        }
+        next.push(RangeLock {
+            owner: req.owner,
+            start: req.start,
+            end: req.end,
+            typ: req.typ,
+            pid: req.pid,
+        });
+        *list = next;
+        Ok(())
+    }
+}
+
+pub struct InodeInsertSpec {
+    pub dev: u64,
+    pub ino: u64,
+    pub opath_fd: OwnedFd,
+    pub size: i64,
+    pub is_trash_tree: bool,
+    pub is_pinned: bool,
+    pub tier: Option<TierSpec>,
+    pub parent_name: Option<(u64, CString)>,
 }
 
 /// Manages active FUSE Inodes, hardlink reverse lookup `(dev, ino) -> nodeid`, and open handles.
 pub struct InodeTable {
     pub by_nodeid: DashMap<u64, Arc<InodeEntry>>,
     pub by_dev_ino: DashMap<(u64, u64), u64>,
+    /// Serializes lookup/insert/forget/rekey mutations to eliminate duplicate nodeids and ABA races.
+    index_lock: Mutex<()>,
     next_nodeid: AtomicU64,
     pub files: DashMap<u64, Arc<FileHandle>>,
     pub dirs: DashMap<u64, Arc<DirHandle>>,
@@ -354,10 +487,18 @@ pub struct InodeTable {
 }
 
 impl InodeTable {
-    pub fn new(root_fd: RawFd, root_dev: u64, root_ino: u64, trash_fd: RawFd, trash_dev: u64, trash_ino: u64) -> Self {
+    pub fn new(
+        root_fd: OwnedFd,
+        root_dev: u64,
+        root_ino: u64,
+        trash_fd: OwnedFd,
+        trash_dev: u64,
+        trash_ino: u64,
+    ) -> Self {
         let tbl = Self {
             by_nodeid: DashMap::new(),
             by_dev_ino: DashMap::new(),
+            index_lock: Mutex::new(()),
             next_nodeid: AtomicU64::new(crate::abi::ARC_FIRST_DYNAMIC_NODEID),
             files: DashMap::new(),
             dirs: DashMap::new(),
@@ -366,13 +507,15 @@ impl InodeTable {
         };
         let root = Arc::new(InodeEntry {
             nodeid: crate::abi::FUSE_ROOT_ID,
-            dev: root_dev,
-            ino: root_ino,
-            opath_fd: AtomicI32::new(root_fd),
+            dev: AtomicU64::new(root_dev),
+            ino: AtomicU64::new(root_ino),
+            opath_fd: RwLock::new(Arc::new(root_fd)),
             lookup_cnt: AtomicU64::new(1),
-            is_trash_tree: false,
+            is_trash_tree: AtomicBool::new(false),
             is_pinned: AtomicBool::new(false),
             has_tier: AtomicBool::new(false),
+            last_known_size: AtomicI64::new(0),
+            hydrate_lock: Mutex::new(()),
             cached_mode: AtomicU32::new(0),
             cached_gid: AtomicU32::new(0),
             tier: RwLock::new(None),
@@ -384,13 +527,15 @@ impl InodeTable {
 
         let trash = Arc::new(InodeEntry {
             nodeid: crate::abi::ARC_TRASH_NODEID,
-            dev: trash_dev,
-            ino: trash_ino,
-            opath_fd: AtomicI32::new(trash_fd),
+            dev: AtomicU64::new(trash_dev),
+            ino: AtomicU64::new(trash_ino),
+            opath_fd: RwLock::new(Arc::new(trash_fd)),
             lookup_cnt: AtomicU64::new(1),
-            is_trash_tree: true,
+            is_trash_tree: AtomicBool::new(true),
             is_pinned: AtomicBool::new(false),
             has_tier: AtomicBool::new(false),
+            last_known_size: AtomicI64::new(0),
+            hydrate_lock: Mutex::new(()),
             cached_mode: AtomicU32::new(0),
             cached_gid: AtomicU32::new(0),
             tier: RwLock::new(None),
@@ -407,86 +552,107 @@ impl InodeTable {
         self.by_nodeid.get(&nodeid).map(|e| e.value().clone())
     }
 
-    /// Fast-path lookup for an inode already tracked by `(dev, ino)` without opening a new `O_PATH` fd.
+    pub fn find_by_dev_ino(&self, dev: u64, ino: u64) -> Option<Arc<InodeEntry>> {
+        let _g = self.index_lock.lock();
+        let nid = self.by_dev_ino.get(&(dev, ino)).map(|v| *v)?;
+        self.by_nodeid.get(&nid).map(|e| e.value().clone())
+    }
+
+    /// Atomic lookup for an inode already tracked by `(dev, ino)` without opening a new `O_PATH` fd.
     pub fn lookup_existing_by_dev_ino(
         &self,
         dev: u64,
         ino: u64,
         mode: u32,
         gid: u32,
+        size: i64,
         tier: Option<TierSpec>,
     ) -> Option<Arc<InodeEntry>> {
+        let _g = self.index_lock.lock();
         let existing_id = self.by_dev_ino.get(&(dev, ino)).map(|v| *v)?;
         let ent = self.by_nodeid.get(&existing_id)?.value().clone();
-        ent.lookup_cnt.fetch_add(1, Ordering::Relaxed);
+        ent.lookup_cnt.fetch_add(1, Ordering::AcqRel);
         ent.update_mode_gid(mode, gid);
+        ent.last_known_size.store(size, Ordering::Release);
         ent.set_tier(tier);
         Some(ent)
     }
 
-    /// Insert or reuse existing nodeid for `(dev, ino)` (guarantees hardlinks share identical nodeid & st_ino).
-    /// Increments `lookup_cnt` by 1. Takes ownership of `opath_fd` (closes it if already present).
-    pub fn get_or_insert(
-        &self,
-        dev: u64,
-        ino: u64,
-        opath_fd: RawFd,
-        is_trash_tree: bool,
-        is_pinned: bool,
-        tier: Option<TierSpec>,
-        parent_name: Option<(u64, CString)>,
-    ) -> Arc<InodeEntry> {
-        if let Some(existing_id) = self.by_dev_ino.get(&(dev, ino)).map(|v| *v) {
+    /// Atomically insert or reuse existing nodeid for `(dev, ino)` (guarantees hardlinks share identical nodeid).
+    /// Increments `lookup_cnt` by 1. Takes ownership of `opath_fd` (automatically dropped if already present).
+    pub fn get_or_insert(&self, spec: InodeInsertSpec) -> Arc<InodeEntry> {
+        let _g = self.index_lock.lock();
+        if let Some(existing_id) = self.by_dev_ino.get(&(spec.dev, spec.ino)).map(|v| *v) {
             if let Some(ent) = self.by_nodeid.get(&existing_id) {
-                ent.lookup_cnt.fetch_add(1, Ordering::Relaxed);
-                ent.set_tier(tier);
-                if let Some(pn) = parent_name {
+                ent.lookup_cnt.fetch_add(1, Ordering::AcqRel);
+                ent.last_known_size.store(spec.size, Ordering::Release);
+                ent.set_tier(spec.tier);
+                if let Some(pn) = spec.parent_name {
                     *ent.parent_name.write() = Some(pn);
-                }
-                if opath_fd >= 0 {
-                    unsafe { libc::close(opath_fd) };
                 }
                 return ent.value().clone();
             }
         }
         let nodeid = self.next_nodeid.fetch_add(1, Ordering::Relaxed);
-        let has_t = tier.is_some();
+        let has_t = spec.tier.is_some();
         let ent = Arc::new(InodeEntry {
             nodeid,
-            dev,
-            ino,
-            opath_fd: AtomicI32::new(opath_fd),
+            dev: AtomicU64::new(spec.dev),
+            ino: AtomicU64::new(spec.ino),
+            opath_fd: RwLock::new(Arc::new(spec.opath_fd)),
             lookup_cnt: AtomicU64::new(1),
-            is_trash_tree,
-            is_pinned: AtomicBool::new(is_pinned),
+            is_trash_tree: AtomicBool::new(spec.is_trash_tree),
+            is_pinned: AtomicBool::new(spec.is_pinned),
             has_tier: AtomicBool::new(has_t),
+            last_known_size: AtomicI64::new(spec.size),
+            hydrate_lock: Mutex::new(()),
             cached_mode: AtomicU32::new(0),
             cached_gid: AtomicU32::new(0),
-            tier: RwLock::new(tier),
-            parent_name: RwLock::new(parent_name),
+            tier: RwLock::new(spec.tier),
+            parent_name: RwLock::new(spec.parent_name),
         });
         self.by_nodeid.insert(nodeid, ent.clone());
-        self.by_dev_ino.insert((dev, ino), nodeid);
+        self.by_dev_ino.insert((spec.dev, spec.ino), nodeid);
         ent
     }
 
+    /// Re-key `(dev, ino)` mapping when single-link atomic hydration replaces the underlying inode.
+    pub fn rekey_dev_ino(&self, ent: &InodeEntry, new_dev: u64, new_ino: u64) {
+        let _g = self.index_lock.lock();
+        let old_dev = ent.dev.swap(new_dev, Ordering::AcqRel);
+        let old_ino = ent.ino.swap(new_ino, Ordering::AcqRel);
+        self.by_dev_ino
+            .remove_if(&(old_dev, old_ino), |_, &v| v == ent.nodeid);
+        self.by_dev_ino.insert((new_dev, new_ino), ent.nodeid);
+    }
+
+    /// Atomic `forget` with saturating decrement and ABA-safe removal.
     pub fn forget(&self, nodeid: u64, nlookup: u64) {
         if nodeid < crate::abi::ARC_FIRST_DYNAMIC_NODEID {
             return;
         }
+        let _g = self.index_lock.lock();
         let should_remove = if let Some(ent) = self.by_nodeid.get(&nodeid) {
-            let prev = ent.lookup_cnt.fetch_sub(
-                nlookup.min(ent.lookup_cnt.load(Ordering::Relaxed)),
-                Ordering::AcqRel,
-            );
-            prev <= nlookup
+            let mut cur = ent.lookup_cnt.load(Ordering::Acquire);
+            loop {
+                let next = cur.saturating_sub(nlookup);
+                match ent.lookup_cnt.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break next == 0,
+                    Err(v) => cur = v,
+                }
+            }
         } else {
             false
         };
         if should_remove {
             if let Some((_, ent)) = self.by_nodeid.remove(&nodeid) {
-                // Only remove reverse mapping if it still points to this nodeid
-                self.by_dev_ino.remove_if(&(ent.dev, ent.ino), |_, &v| v == nodeid);
+                let key = (ent.dev_val(), ent.ino_val());
+                self.by_dev_ino.remove_if(&key, |_, &v| v == nodeid);
             }
         }
     }
@@ -495,24 +661,176 @@ impl InodeTable {
         self.next_fh.fetch_add(1, Ordering::Relaxed)
     }
 
-    pub fn export_inodes(&self) -> Vec<SerializedInode> {
+    pub fn export_inodes(&self, data_root: &Path, trash_root: &Path) -> Vec<SerializedInode> {
+        let _g = self.index_lock.lock();
         self.by_nodeid
             .iter()
             .filter(|e| *e.key() >= crate::abi::ARC_FIRST_DYNAMIC_NODEID)
             .map(|e| {
-                let fd = e.value().fd();
-                let rel_path = std::fs::read_link(format!("/proc/self/fd/{}", fd))
+                let fd_arc = e.value().fd_guard();
+                let is_trash = e.value().is_trash();
+                let base = if is_trash { trash_root } else { data_root };
+                let rel_path = std::fs::read_link(format!("/proc/self/fd/{}", fd_arc.as_raw_fd()))
                     .ok()
-                    .map(|p| p.to_string_lossy().into_owned());
+                    .and_then(|p| p.strip_prefix(base).ok().map(|r| r.to_string_lossy().into_owned()));
                 SerializedInode {
                     nodeid: *e.key(),
-                    dev: e.value().dev,
-                    ino: e.value().ino,
-                    lookup_cnt: e.value().lookup_cnt.load(Ordering::Relaxed),
-                    is_trash_tree: e.value().is_trash_tree,
+                    dev: e.value().dev_val(),
+                    ino: e.value().ino_val(),
+                    lookup_cnt: e.value().lookup_cnt.load(Ordering::Acquire),
+                    is_trash_tree: is_trash,
                     rel_path,
                 }
             })
             .collect()
+    }
+
+    /// Restore serialized kernel-referenced inodes after SCM_RIGHTS hot upgrade handoff.
+    pub fn restore_inodes(
+        &self,
+        data_root: &Path,
+        trash_root: &Path,
+        serialized: &[SerializedInode],
+    ) -> usize {
+        let _g = self.index_lock.lock();
+        let mut restored = 0usize;
+        let mut max_nid = crate::abi::ARC_FIRST_DYNAMIC_NODEID;
+        for rec in serialized {
+            if rec.nodeid < crate::abi::ARC_FIRST_DYNAMIC_NODEID || rec.lookup_cnt == 0 {
+                continue;
+            }
+            max_nid = max_nid.max(rec.nodeid.saturating_add(1));
+            let Some(ref rel) = rec.rel_path else {
+                continue;
+            };
+            let Ok(clean_rel) = arcio_common::validate_relative_subpath(rel) else {
+                continue;
+            };
+            let base = if rec.is_trash_tree {
+                trash_root
+            } else {
+                data_root
+            };
+            let Ok(opath) = crate::sys::open_subpath_confined(
+                base,
+                &clean_rel,
+                crate::sys::O_PATH_FLAG | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            ) else {
+                continue;
+            };
+            let Ok(st) = crate::sys::fstat_empty_path(opath.as_raw_fd()) else {
+                continue;
+            };
+            let dev = crate::sys::stat_dev(&st);
+            let ino = crate::sys::stat_ino(&st);
+            let ent = Arc::new(InodeEntry {
+                nodeid: rec.nodeid,
+                dev: AtomicU64::new(dev),
+                ino: AtomicU64::new(ino),
+                opath_fd: RwLock::new(Arc::new(opath)),
+                lookup_cnt: AtomicU64::new(rec.lookup_cnt),
+                is_trash_tree: AtomicBool::new(rec.is_trash_tree),
+                is_pinned: AtomicBool::new(false),
+                has_tier: AtomicBool::new(false),
+                last_known_size: AtomicI64::new(crate::sys::stat_size(&st)),
+                hydrate_lock: Mutex::new(()),
+                cached_mode: AtomicU32::new(crate::sys::mode_u32(st.st_mode)),
+                cached_gid: AtomicU32::new(st.st_gid),
+                tier: RwLock::new(None),
+                parent_name: RwLock::new(None),
+            });
+            self.by_nodeid.insert(rec.nodeid, ent);
+            self.by_dev_ino.insert((dev, ino), rec.nodeid);
+            restored += 1;
+        }
+        self.next_nodeid.fetch_max(max_nid, Ordering::AcqRel);
+        restored
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    #[test]
+    fn test_lock_table_separates_posix_and_flock_and_handles_interrupt() {
+        let lt = Arc::new(LockTable::default());
+        let posix_wr = LockReq {
+            nodeid: 100,
+            owner: 1,
+            start: 0,
+            end: 100,
+            typ: libc::F_WRLCK as u32,
+            pid: 10,
+            is_flock: false,
+        };
+        assert!(lt.setlk(posix_wr).is_ok());
+
+        // flock from another owner must NOT conflict with POSIX fcntl lock
+        let flock_wr = LockReq {
+            owner: 2,
+            is_flock: true,
+            ..posix_wr
+        };
+        assert!(lt.setlk(flock_wr).is_ok());
+
+        // Blocking POSIX lock from owner 2 wakes cleanly with EINTR on FUSE_INTERRUPT
+        let lt2 = lt.clone();
+        let h = std::thread::spawn(move || {
+            lt2.setlk_blocking(
+                LockReq {
+                    owner: 2,
+                    is_flock: false,
+                    ..posix_wr
+                },
+                999,
+            )
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        lt.interrupt(999);
+        assert_eq!(h.join().unwrap(), Err(libc::EINTR));
+    }
+
+    #[test]
+    fn test_inode_table_concurrent_insert_and_forget_no_aba_or_underflow() {
+        let dir = std::env::temp_dir().join(format!("arcio_ino_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f1 = std::fs::File::open(&dir).unwrap();
+        let f2 = std::fs::File::open(&dir).unwrap();
+        let tbl = Arc::new(InodeTable::new(f1.into(), 1, 1, f2.into(), 1, 2));
+
+        let bar = Arc::new(Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let t = tbl.clone();
+            let b = bar.clone();
+            let d = dir.clone();
+            handles.push(std::thread::spawn(move || {
+                let fd: OwnedFd = std::fs::File::open(&d).unwrap().into();
+                b.wait();
+                t.get_or_insert(InodeInsertSpec {
+                    dev: 42,
+                    ino: 9999,
+                    opath_fd: fd,
+                    size: 128,
+                    is_trash_tree: false,
+                    is_pinned: false,
+                    tier: None,
+                    parent_name: None,
+                })
+                .nodeid
+            }));
+        }
+        let ids: Vec<u64> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        // All 8 concurrent lookups MUST converge on the exact same nodeid
+        assert!(ids.iter().all(|&id| id == ids[0]));
+        let ent = tbl.get(ids[0]).unwrap();
+        assert_eq!(ent.lookup_cnt.load(Ordering::Acquire), 8);
+
+        // Oversized forget must saturate to 0 and cleanly remove without underflow
+        tbl.forget(ids[0], 100);
+        assert!(tbl.get(ids[0]).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

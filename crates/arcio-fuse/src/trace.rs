@@ -15,6 +15,16 @@ pub struct SlowTraceEntry {
     pub errno: i32,
 }
 
+pub struct TraceRecord<'a> {
+    pub duration_us: u64,
+    pub uid: u32,
+    pub pid: u32,
+    pub op: &'a str,
+    pub path: &'a str,
+    pub tier: &'a str,
+    pub errno: i32,
+}
+
 /// Zero-overhead-when-off ring buffer for `arcctl trace --slow-ms`
 pub struct TraceBuffer {
     enabled: AtomicBool,
@@ -34,7 +44,8 @@ impl TraceBuffer {
     }
 
     pub fn enable(&self, slow_ms: u64) {
-        self.threshold_us.store(slow_ms * 1000, Ordering::Relaxed);
+        self.threshold_us
+            .store(slow_ms.saturating_mul(1000), Ordering::Relaxed);
         self.enabled.store(true, Ordering::Relaxed);
     }
 
@@ -48,20 +59,11 @@ impl TraceBuffer {
     }
 
     #[inline]
-    pub fn record(
-        &self,
-        duration_us: u64,
-        uid: u32,
-        pid: u32,
-        op: &str,
-        path: &str,
-        tier: &str,
-        errno: i32,
-    ) {
+    pub fn record(&self, rec: TraceRecord<'_>) {
         if !self.enabled.load(Ordering::Relaxed) {
             return;
         }
-        if duration_us < self.threshold_us.load(Ordering::Relaxed) && errno == 0 {
+        if rec.duration_us < self.threshold_us.load(Ordering::Relaxed) && rec.errno == 0 {
             return;
         }
         let ts_ms = std::time::SystemTime::now()
@@ -74,18 +76,18 @@ impl TraceBuffer {
         }
         q.push_back(SlowTraceEntry {
             ts_ms,
-            duration_us,
-            uid,
-            pid,
-            op: op.to_string(),
-            path: path.to_string(),
-            tier: tier.to_string(),
-            errno,
+            duration_us: rec.duration_us,
+            uid: rec.uid,
+            pid: rec.pid,
+            op: rec.op.to_string(),
+            path: rec.path.to_string(),
+            tier: rec.tier.to_string(),
+            errno: rec.errno,
         });
     }
 
     pub fn snapshot(&self, limit: usize) -> Vec<SlowTraceEntry> {
         let q = self.entries.lock();
-        q.iter().rev().take(limit).cloned().collect()
+        q.iter().rev().take(limit.min(self.capacity)).cloned().collect()
     }
 }

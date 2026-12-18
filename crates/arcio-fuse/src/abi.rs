@@ -9,6 +9,9 @@ pub const ARC_STATS_NODEID: u64 = 2;
 pub const ARC_TRASH_NODEID: u64 = 3;
 pub const ARC_FIRST_DYNAMIC_NODEID: u64 = 100;
 
+/// Maximum reply buffer allocation per FUSE worker (32 MiB hard cap against OOM/overflow)
+const MAX_OUT_BUF_CAP: usize = 32 * 1024 * 1024;
+
 // Opcodes
 pub const FUSE_LOOKUP: u32 = 1;
 pub const FUSE_FORGET: u32 = 2;
@@ -55,6 +58,9 @@ pub const FUSE_READDIRPLUS: u32 = 44;
 pub const FUSE_RENAME2: u32 = 45;
 pub const FUSE_LSEEK: u32 = 46;
 pub const FUSE_COPY_FILE_RANGE: u32 = 47;
+
+// Kernel notification codes (sent via FuseOutHeader.error with unique == 0)
+pub const FUSE_NOTIFY_INVAL_INODE: i32 = 2;
 
 // INIT flags (flags)
 pub const FUSE_ASYNC_READ: u32 = 1 << 0;
@@ -149,6 +155,20 @@ pub struct FuseOutHeader {
     pub len: u32,
     pub error: i32,
     pub unique: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FuseInterruptIn {
+    pub unique: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FuseNotifyInvalInodeOut {
+    pub ino: u64,
+    pub off: i64,
+    pub len: i64,
 }
 
 #[repr(C)]
@@ -572,6 +592,7 @@ pub struct AlignedOutBuf {
 
 impl AlignedOutBuf {
     pub fn with_capacity(cap: usize) -> Self {
+        let cap = cap.clamp(4096, MAX_OUT_BUF_CAP);
         let mut raw = vec![0u8; cap + 8192];
         let addr = raw.as_mut_ptr() as usize;
         let align_off = (4096 - (addr & 4095)) & 4095;
@@ -592,6 +613,11 @@ impl AlignedOutBuf {
     #[inline]
     pub fn len(&self) -> usize {
         self.len
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
     }
 
     #[inline]
@@ -621,7 +647,7 @@ impl AlignedOutBuf {
 
     #[inline]
     pub fn extend_from_slice(&mut self, data: &[u8]) {
-        let end = self.len + data.len();
+        let end = self.len.checked_add(data.len()).expect("AlignedOutBuf overflow");
         if end > self.cap {
             self.grow(end);
         }
@@ -634,7 +660,7 @@ impl AlignedOutBuf {
         if n == 0 {
             return;
         }
-        let end = self.len + n;
+        let end = self.len.checked_add(n).expect("AlignedOutBuf overflow");
         if end > self.cap {
             self.grow(end);
         }
@@ -642,16 +668,19 @@ impl AlignedOutBuf {
         self.len = end;
     }
 
-    /// Returns a writable pointer right at the current end (4096-byte aligned when `len == 16`)
-    /// WITHOUT zero-initializing the buffer (ideal for `pread`).
+    /// Checked writable pointer at the current end (4096-byte aligned when `len == 16`).
+    /// Returns `Err(ENOMEM)` if `len + need` exceeds `MAX_OUT_BUF_CAP` or overflows.
     #[inline]
-    pub fn spare_mut_ptr(&mut self, need: usize) -> (*mut u8, usize) {
-        let end = self.len + need;
+    pub fn try_spare_mut_ptr(&mut self, need: usize) -> Result<(*mut u8, usize), i32> {
+        let end = self.len.checked_add(need).ok_or(libc::ENOMEM)?;
+        if end > MAX_OUT_BUF_CAP {
+            return Err(libc::ENOMEM);
+        }
         if end > self.cap {
             self.grow(end);
         }
         let ptr = unsafe { self.raw.as_mut_ptr().add(self.start + self.len) };
-        (ptr, need)
+        Ok((ptr, need))
     }
 
     #[inline]
@@ -671,7 +700,13 @@ impl AlignedOutBuf {
     }
 
     fn grow(&mut self, min_cap: usize) {
-        let new_cap = min_cap.next_power_of_two().max(self.cap * 2);
+        let target = min_cap.min(MAX_OUT_BUF_CAP);
+        assert!(min_cap <= MAX_OUT_BUF_CAP, "AlignedOutBuf cap exceeded");
+        let new_cap = target
+            .checked_next_power_of_two()
+            .unwrap_or(MAX_OUT_BUF_CAP)
+            .max(self.cap.saturating_mul(2))
+            .min(MAX_OUT_BUF_CAP);
         let mut new_raw = vec![0u8; new_cap + 8192];
         let addr = new_raw.as_mut_ptr() as usize;
         let align_off = (4096 - (addr & 4095)) & 4095;
@@ -704,10 +739,14 @@ mod tests {
         assert_eq!(std::mem::size_of::<FuseDirent>(), 24);
         assert_eq!(std::mem::size_of::<FuseDirentPlus>(), 152);
         assert_eq!(std::mem::size_of::<FuseBackingMap>(), 16);
+        assert_eq!(std::mem::size_of::<FuseInterruptIn>(), 8);
+        assert_eq!(std::mem::size_of::<FuseNotifyInvalInodeOut>(), 24);
 
         let mut ob = AlignedOutBuf::with_capacity(65536);
+        assert!(ob.is_empty());
         ob.reserve_header();
-        let (ptr, _) = ob.spare_mut_ptr(4096);
+        let (ptr, _) = ob.try_spare_mut_ptr(4096).unwrap();
         assert_eq!((ptr as usize) % 4096, 0);
+        assert_eq!(ob.try_spare_mut_ptr(usize::MAX), Err(libc::ENOMEM));
     }
 }
