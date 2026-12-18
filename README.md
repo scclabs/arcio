@@ -148,26 +148,26 @@ arcctl quota reconcile -n team-ai llm-corpus-pvc
 
 ---
 
-## 实测性能对比（纯 GPFS vs ArcIO `v0.1.0-rc4` vs JuiceFS CE `v1.3.1`）
+## 实测性能对比（纯 GPFS vs ArcIO 热/冷层 vs JuiceFS CE `v1.3.1`）
 
-在 Kubernetes GPU 节点（Linux `5.15`，尚未启用 6.9+ `FUSE_PASSTHROUGH`）上，同节点对比 **纯 GPFS**、**ArcIO (`v0.1.0-rc4`)**、**JuiceFS 无缓存盘（`cache-size=0`）** 以及 **JuiceFS + 3.84TB 企业级 NVMe SSD 缓存盘（`100GiB` 标准模式 / `writeback` 写回模式）** 的核心数据如下（完整 14 项基准、冷分层预取、调优复盘与复现命令详见 [docs/benchmarks.md](docs/benchmarks.md)）：
+在双 GPU 节点（Linux `5.15`，尚未启用 6.9+ `FUSE_PASSTHROUGH`）上，通过**跨节点写读分离（消除单节点页缓存偏差）**与**穿透 `2GiB` 写缓冲的 `6~8GiB` 持续写**，对 **纯 GPFS**、**ArcIO (`v0.1.0-rc4` 热层 / S3 冷层)** 与 **JuiceFS CE `v1.3.1`（默认 `cache=0` / 3.84TB NVMe SSD `100GiB` + `open-cache=1` 对齐页缓存）** 进行公平评测（完整 `[F1]`–`[F6]` 含 P99 尾延迟、单节点 `writeback` 与复现脚本详见 [docs/benchmarks.md](docs/benchmarks.md)）：
 
-| 测试场景 | 纯 GPFS | ArcIO (`v0.1.0-rc4`) | JuiceFS (`cache=0`) | JuiceFS + NVMe (`100GiB`) | JuiceFS + NVMe + WB |
+| 公平测试场景 | 纯 GPFS | ArcIO (Hot) | ArcIO (Cold S3) | JuiceFS (`cache=0`) | JuiceFS + NVMe + `open-cache=1` |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| **暖缓存 4KB 随机读**（`--invalidate=0`） | 1,089,058 IOPS | **2,165,270 IOPS** | 814 IOPS | 18,245 IOPS | 23,453 IOPS |
-| **暖缓存 1M 顺序读**（4 流, `--invalidate=0`） | 28,417.9 MiB/s | **28,009.4 MiB/s** | 27,241.9 MiB/s | **32,095.6 MiB/s** | 30,558.3 MiB/s |
-| **4×512MiB 顺序读**（`invalidate=1`） | 26,053.5 MiB/s | **7,984.5 MiB/s** | 2,952.7 MiB/s | 3,663.6 MiB/s | 3,428.6 MiB/s |
-| **4KB 随机读**（`O_DIRECT`, QD=16） | 32,476 IOPS | **51,819 IOPS** | 790 IOPS | 16,406 IOPS | 23,130 IOPS |
-| **4KB 随机写**（Buffered, 4 流） | 55,498 IOPS | **10,287 IOPS** | 1,071 IOPS | 1,266 IOPS | 1,287 IOPS |
-| **4KB 混合随机 70R/30W**（4 流） | 73.2k R / 31.4k W | **20.0k R / 8.6k W** | 381 R / 174 W | 527 R / 235 W | 687 R / 304 W |
-| **4KB 同步随机写**（`fsync=1`, 4 流） | 1,173 IOPS | **922 IOPS** | 284 IOPS | 314 IOPS | 665 IOPS |
-| **1GiB 顺序写**（Buffered + fsync, 1 流） | 1,620.3 MiB/s | **429.2 MiB/s** | 274.1 MiB/s | 256.6 MiB/s | 239.8 MiB/s |
-| **8×128MiB 并发写**（`bs=128K`, fsync） | 5,120.0 MiB/s | 1,812.4 MiB/s | 1,865.2 MiB/s | 2,011.8 MiB/s | **2,461.5 MiB/s** |
-| **4KiB 小文件创建 / 删除**（16 线程） | 590 /s · 659 /s | **400 /s · 806 /s** | 126 /s · 60 /s | 134 /s · 59 /s | 130 /s · 59 /s |
-| **64KiB 小文件创建 / 读取 / 删除**（16 线程） | 436 · 4,389 · 1,122 /s | **769 · 4,995 · 920 /s** | 122 · 1,767 · 62 /s | 130 · 3,931 · 59 /s | 137 · 3,486 · 59 /s |
-| **客户端峰值内存占用 (RSS)** | 内核模块 | **78.7 MiB** *(整节点共享 · 空闲 10.6 MiB)* | 667.5 MiB *(每 PVC)* | 1,266.6 MiB *(每 PVC)* | 957.0 MiB *(每 PVC)* |
+| **`[F1]` 6 GiB 穿透缓冲单流写** (`bs=1M`, fsync) | 2,177 MiB/s | **409 MiB/s** *(p99 3.1ms)* | — | 269 MiB/s *(p99 6.5ms)* | 251 MiB/s *(p99 6.0ms)* |
+| **`[F2]` 8 GiB 穿透缓冲 8 路并发写** (`bs=128K`, fsync) | 5,386 MiB/s | **1,887 MiB/s** *(p99 1.0ms)* | — | 2,054 MiB/s | **2,126 MiB/s** *(p99 0.9ms)* |
+| **`[F3-A]` 跨节点 2 GiB 顺序冷读**（Node B 首读） | 4,339 MiB/s | **3,821 MiB/s** *(88% GPFS)* | 452 MiB/s *(Epoch2 8.5GiB/s)* | 3,282 MiB/s | 2,829 MiB/s |
+| **`[F3-B]` 跨节点 4KB 随机冷读**（Node B 首读） | 22,875 IOPS | **19,464 IOPS** *(p99 1.47ms)* | — | 794 IOPS *(p99 12.0ms)* | 19,268 IOPS *(p99 2.15ms)* |
+| **`[F3-B]` 跨节点 4KB 随机暖读**（Node B 二轮读） | 1.23M IOPS | **3.89M IOPS** *(p99 1.7us)* | — | 3.81M IOPS *(p99 1.6us)* | **3.91M IOPS** *(p99 1.6us)* |
+| **`[F4]` 跨节点 AI 小文件冷读**（2k×64KiB, 16t） | 1,306 /s | **1,600 /s** | **1,334 /s** *(102% GPFS)* | 1,911 /s | **2,138 /s** |
+| **`[F4]` 跨节点 AI 小文件暖读**（2k×64KiB, 16t） | 6,525 /s | 3,995 /s | **4,251 /s** *(p99 8.67ms 最低)* | 3,551 /s | 4,180 /s *(p99 13.57ms)* |
+| **`[F5]` 60s 长稳 4KB 随机覆写**（抗碎片衰减） | 32,843 IOPS | **8,476 IOPS** *(p99 0.90ms)* | — | 657 IOPS *(p99 15.1ms)* | 980 IOPS *(p99 8.59ms)* |
+| **`[F5]` 4KB 同步随机写** (`fsync=1`, 4 流) | 1,220 IOPS | **813 IOPS** | — | 284 IOPS | 312 IOPS |
+| **`[F6]` 跨节点 RWX 即时可见** (50×64KiB 往返) | 50/50 · 29.9ms | **50/50 · 34.2ms** | — | 50/50 · 40.5ms | 50/50 · 38.4ms |
+| **16 线程小文件创建 / 删除**（64KiB, 2,000 文件） | 436 · 1,122 /s | **769 · 920 /s** | — | 122 · 62 /s | 130 · 59 /s |
+| **客户端内存占用 (RSS)** | 内核模块 | **10.6 MiB 空闲 / 85 MiB 峰值** *(整节点共享)* | 同左 | 335~668 MiB *(每 PVC)* | 378~1,267 MiB *(每 PVC)* |
 
-> 即使为 JuiceFS 配备本地企业级 NVMe SSD 缓存盘（甚至开启牺牲跨节点一致性的 `writeback`），ArcIO 仍在 **4KB 随机写（8x）、4KB 混合读写（29x~38x）、4KB 同步写（1.4x~2.9x）、4KB 穿透随机读（2.2x~3.3x）、小文件创建（3x~5.9x）与小文件删除（13.7x~15.6x）** 上全面领先，同时免去外部元数据数据库运维，节点内存占用仅为 JuiceFS+NVMe 单卷的 **1/16**。
+> 公平口径下可见：**① 两者暖缓存 4KB 随机读均达 3.8~3.9M IOPS**；**② ArcIO 混闪 S3 `.tar` 冷分层小文件跨节点首读即追平纯 GPFS（102%），二轮读 `p99` 延迟全场最低（8.67ms）**；**③ 在 60s 长稳 4KB 随机改写（8.65x 吞吐、9.6x 低 `p99`）、同步随机写（2.61x）、穿透缓冲单流写（1.63x）、跨节点大文件首读（1.35x）与海量小文件增删（5.9x / 15.6x）上，ArcIO 依然大幅领先配备 3.84TB NVMe 缓存盘的 JuiceFS，同时无需外部元数据 DB 且内存仅为单卷 JuiceFS 的 1/8~1/15**。
 
 ---
 
@@ -177,7 +177,7 @@ arcctl quota reconcile -n team-ai llm-corpus-pvc
 | :--- | :--- |
 | [docs/architecture.md](docs/architecture.md) | **核心混闪引擎设计**：全闪 Backing PVC 布局、`st_size > 0` 零 `getxattr` 短路、三态 FUSE I/O 通路（读写双开 `Passthrough` / `splice` 代理 / L1 内存 + 可选 L2 本地 NVMe + 条带化 S3 冷读）、`fuse-over-io-uring`、`noatime` 时间轮布隆冷化、引用日志折叠 GC 与星型 `O_DIRECT` 槽位协议 |
 | [docs/csi-governance-and-operations.md](docs/csi-governance-and-operations.md) | **CSI 治理、迁移与运维设计**：CSI 生命周期与 `pathPattern`、JuiceFS 冷热分流迁移 `migrate` 与 `import-s3`、PVC 三元 Quota & 动态 QoS、双层回收站（自动 FIFO 腾退）、零拷贝克隆 `clone`、`/.arc_stats` 自查与 `trace` 慢请求诊断、热升级与崩溃重挂自愈、Prometheus 指标与 3 阶段路线图 |
-| [docs/benchmarks.md](docs/benchmarks.md) | **性能基准与兼容验证报告**：纯 GPFS、ArcIO (`v0.1.0-rc4`) 与 JuiceFS CE `v1.3.1`（无缓存盘 / NVMe 缓存盘 / NVMe Writeback）14 项同节点性能对比、内存占用对比、S3 冷包 L1 RAM 预取实测、调优复盘与 POSIX (`pjdfstest` 5,407/5,407) 验证报告 |
+| [docs/benchmarks.md](docs/benchmarks.md) | **性能基准与兼容验证报告**：跨节点 6 大公平基准（纯 GPFS / ArcIO 热层与 S3 冷层 / JuiceFS 无缓存盘与 NVMe+`open-cache=1`）、P99 尾延迟、60s 长稳抗碎片衰减、跨节点 RWX 可见性、内存占用与 POSIX (`pjdfstest` 5,407/5,407) 验证报告 |
 
 ---
 
