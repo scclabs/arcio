@@ -1,0 +1,20 @@
+{{- if .Values.storageClass.create }}
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: {{ .Values.storageClass.name }}
+provisioner: csi.arcio.io
+allowVolumeExpansion: true
+reclaimPolicy: {{ .Values.storageClass.reclaimPolicy }}
+volumeBindingMode: Immediate
+parameters:
+  pathPattern: {{ .Values.storageClass.pathPattern | quote }}
+  flashRatio: {{ .Values.storageClass.flashRatio | quote }}
+  coolAfter: {{ .Values.storageClass.coolAfter | quote }}
+  pinMaxFileSize: {{ .Values.storageClass.pinMaxFileSize | quote }}
+  trashDays: {{ .Values.storageClass.trashDays | quote }}
+  trashMinAge: {{ .Values.storageClass.trashMinAge | quote }}
+  volTrashDays: {{ .Values.storageClass.volTrashDays | quote }}
+  countTrashInQuota: {{ .Values.storageClass.countTrashInQuota | quote }}
+  defaultMaxInodes: {{ .Values.storageClass.defaultMaxInodes | quote }}
+{{- end }}

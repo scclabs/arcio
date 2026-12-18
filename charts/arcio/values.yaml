@@ -1,0 +1,62 @@
+image:
+  repository: ghcr.io/scclabs/arcio
+  tag: dev
+  pullPolicy: Always
+
+imagePullSecrets: []
+
+sidecars:
+  provisioner: registry.k8s.io/sig-storage/csi-provisioner:v5.3.0
+  resizer: registry.k8s.io/sig-storage/csi-resizer:v1.14.0
+  registrar: registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.14.0
+  livenessprobe: registry.k8s.io/sig-storage/livenessprobe:v2.15.0
+
+backingPool:
+  existingClaim: ""
+  storageClass: "shared-gpfs"
+  size: "500Gi"
+
+s3:
+  enabled: true
+  secretName: "arcio-s3-creds"
+  pathStyle: "true"
+
+controller:
+  replicas: 1
+  resources:
+    requests:
+      cpu: 100m
+      memory: 64Mi
+    limits:
+      cpu: 2
+      memory: 512Mi
+
+node:
+  fuseWorkers: 32
+  ramCacheMb: 1024
+  nvmeL2CacheDir: ""
+  nvmeL2CacheGb: 20
+  kubeletDir: /var/lib/kubelet
+  tolerations:
+    - operator: Exists
+  resources:
+    requests:
+      cpu: 100m
+      memory: 64Mi
+    limits:
+      cpu: 8
+      memory: 2Gi
+
+storageClass:
+  create: true
+  name: arcio-hybrid
+  reclaimPolicy: Delete
+  pathPattern: "${.PVC.namespace}-${.PVC.name}-${.PV.name}"
+  flashRatio: "0.20"
+  coolAfter: "72h"
+  pinMaxFileSize: "16Ki"
+  trashDays: "7"
+  trashMinAge: "5m"
+  volTrashDays: "7"
+  countTrashInQuota: "true"
+  defaultMaxInodes: "20000000"

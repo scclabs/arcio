@@ -1,0 +1,14 @@
+{{- if not .Values.backingPool.existingClaim }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: arcio-backing-pool
+  namespace: {{ .Release.Namespace }}
+spec:
+  accessModes:
+    - ReadWriteMany
+  storageClassName: {{ .Values.backingPool.storageClass }}
+  resources:
+    requests:
+      storage: {{ .Values.backingPool.size }}
+{{- end }}

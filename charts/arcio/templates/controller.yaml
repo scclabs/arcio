@@ -1,0 +1,114 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: arcio-controller
+  namespace: {{ .Release.Namespace }}
+spec:
+  selector:
+    app.kubernetes.io/name: arcio-controller
+  ports:
+    - name: internal-grpc
+      port: 9107
+      targetPort: 9107
+    - name: metrics
+      port: 9108
+      targetPort: 9108
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: arcio-controller
+  namespace: {{ .Release.Namespace }}
+spec:
+  replicas: {{ .Values.controller.replicas }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: arcio-controller
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: arcio-controller
+    spec:
+      serviceAccountName: arcio-csi-sa
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: arcio-controller
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - controller
+            - --endpoint=unix:///csi/csi.sock
+            - --internal-addr=0.0.0.0:9107
+            - --metrics-addr=0.0.0.0:9108
+            - --flash-root=/mnt/flash
+          env:
+            - name: POD_NAMESPACE
+              valueFrom: { fieldRef: { fieldPath: metadata.namespace } }
+            - name: POD_NAME
+              valueFrom: { fieldRef: { fieldPath: metadata.name } }
+            - name: RUST_LOG
+              value: "info"
+            {{- if .Values.s3.enabled }}
+            - name: ARCIO_S3_ENDPOINT
+              valueFrom: { secretKeyRef: { name: {{ .Values.s3.secretName }}, key: endpoint } }
+            - name: ARCIO_S3_BUCKET
+              valueFrom: { secretKeyRef: { name: {{ .Values.s3.secretName }}, key: bucket } }
+            - name: ARCIO_S3_PREFIX
+              valueFrom: { secretKeyRef: { name: {{ .Values.s3.secretName }}, key: prefix } }
+            - name: ARCIO_S3_REGION
+              valueFrom: { secretKeyRef: { name: {{ .Values.s3.secretName }}, key: region, optional: true } }
+            - name: ARCIO_S3_ACCESS_KEY
+              valueFrom: { secretKeyRef: { name: {{ .Values.s3.secretName }}, key: access-key } }
+            - name: ARCIO_S3_SECRET_KEY
+              valueFrom: { secretKeyRef: { name: {{ .Values.s3.secretName }}, key: secret-key } }
+            - name: ARCIO_S3_PATH_STYLE
+              value: {{ .Values.s3.pathStyle | quote }}
+            {{- end }}
+          ports:
+            - name: internal-grpc
+              containerPort: 9107
+            - name: metrics
+              containerPort: 9108
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 9108
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          resources:
+            {{- toYaml .Values.controller.resources | nindent 12 }}
+          volumeMounts:
+            - name: socket-dir
+              mountPath: /csi
+            - name: flash-pool
+              mountPath: /mnt/flash
+        - name: csi-provisioner
+          image: {{ .Values.sidecars.provisioner }}
+          args:
+            - --csi-address=/csi/csi.sock
+            - --extra-create-metadata=true
+            - --timeout=60s
+            - --leader-election=true
+            - --leader-election-namespace={{ .Release.Namespace }}
+          volumeMounts:
+            - name: socket-dir
+              mountPath: /csi
+        - name: csi-resizer
+          image: {{ .Values.sidecars.resizer }}
+          args:
+            - --csi-address=/csi/csi.sock
+            - --timeout=60s
+            - --leader-election=true
+            - --leader-election-namespace={{ .Release.Namespace }}
+          volumeMounts:
+            - name: socket-dir
+              mountPath: /csi
+      volumes:
+        - name: socket-dir
+          emptyDir: {}
+        - name: flash-pool
+          persistentVolumeClaim:
+            claimName: {{ .Values.backingPool.existingClaim | default "arcio-backing-pool" }}
