@@ -1,104 +1,149 @@
 # ArcIO
 
-**ArcIO**（**A**gnostic **R**DMA **C**onverged **I/O**，中文代号：**电弧**）是一套完全解耦底层硬件厂商、**无外部数据库（Zero-DB）与无外部协调器（Zero-etcd）**的高性能多租户统一存储虚拟化与冷热分层网关平台。
+**ArcIO**（中文代号：**电弧**）是一款**纯 Kubernetes 原生、零外部数据库（Zero-DB / Zero-etcd）的高性能混闪文件系统 CSI 驱动（`csi.arcio.io`）**。
 
-它以**任意全闪高性能共享文件系统**（GPFS / VastData / CephFS / 高端全闪 NAS 等标准 POSIX 共享挂载）作为**必选核心热底座**，将**任意混闪 S3 兼容对象存储**作为**可选插拔式容量扩展层**，对外统一提供 **NFS v3/v4.2、NVMe-oF、S3（全协议支持 TCP 与 RDMA）** 服务，并以极简架构交付企业级多租户隔离、目录级配额与 QoS、实时可观测性、回收站及毫秒级快照能力。
+当 Kubernetes 集群已经拥有**全闪共享文件系统 CSI**（如 CephFS、GPFS / Spectrum Scale、VastData、企业级全闪 NAS 等支持 `ReadWriteMany` 的存储类）和**对象存储（S3 兼容）**时，ArcIO 将两者无缝组合为一个统一的混闪文件存储池，按 **PVC 粒度**提供三元容量配额（Quota）、动态读写与元数据限流（QoS）、透明冷热分层、双层防误删回收站及实时监控，旨在成为 **JuiceFS 开源版**在 K8s 智算与云原生场景下的极简、高性能替代方案。
 
 ---
 
-## 核心特性矩阵
+## 为什么用 ArcIO 取代 JuiceFS 开源版？
 
-| 维度 | 核心能力 | 极简与高性能实现要点 |
+| 维度 | JuiceFS 开源版 (K8s CSI) | ArcIO (`csi.arcio.io`) |
 | :--- | :--- | :--- |
-| **底层契约** | **必选任意全闪 POSIX + 可选任意 S3** | 无 S3 时作为纯全闪多协议统一存储运行；接入 S3 后在线解锁冷数据、快照与回收站自动卸载（节省 80%+ 全闪容量） |
-| **文件服务** | **NFS v3 & NFS v4.2 (TCP / NFSoRDMA)** | 复用 Linux `knfsd` + `arcd`（`FUSE Passthrough` 内核直通），支持租户 `root` 挂载、目录 Quota/QoS、`.arc_trash` 回收站与 `O(1)` 世代快照 |
-| **块存储服务** | **NVMe/TCP & NVMe/RDMA (ANA 多路径)** | 复用 Intel `SPDK nvmf_tgt` + `io_uring` 全闪稀疏文件，原生支持卷级 IOPS/带宽 QoS、CoW 快照（冻结快照块自动下沉 S3）与 10ms 软删回收站 |
-| **对象服务** | **S3 over TCP & S3 over RDMA** | 双模 RDMA（Linux `SMC-R` 零改代码加速 + HTTP 控制面 / `libibverbs` 单边 RDMA 零拷贝数据面），支持与 NFS 共享目录视图及 `.arc_s3_trash` 防删库回收站 |
-| **混闪双态下沉** | **小文件聚合 + 存量 S3 原样直通** | 冷小文件按**同父目录**打包为标准未压缩 `64MB .tar`（免后台碎片 GC，支持单次 Range 直读与节点 `/dev/shm` 整包预取）；存量 S3 桶支持 1:1 原名空壳映射；冷读流式直返不回刷全闪 |
-| **Kubernetes CSI** | **原生单二进制 `csi.arcio.io`** | 文件卷本机 VFS Bind-Mount（跳过 NFS 回环），块卷本机 `ublk` 零烧核直挂；支持 PVC 注解声明式下发 Quota / 动态热更 QoS / `VolumeSnapshot` / 软删回收站 |
-| **零新增网关部署** | **下沉可信底座（0 专机采购）** | K8s 宿主机 DaemonSet / KVM Hypervisor `virtio-fs` / 裸金属本机 DPU 卸载均 **0 额外硬件、0 网络转发跳数**；仅无 DPU 裸金属走混部轻量微网关 Pod |
-| **极致低资源开销** | **常驻内存 `< 48 MiB` · 空闲 CPU `≈ 0%`** | 单进程多租户挂载多路复用、消灭 FUSE 双份页缓存、`MADV_DONTNEED` 弹性归还预取内存池、`ublk`/SPDK 动态中断休眠告别空转烧核 |
-| **多租户治理** | **租户 `root` 安全隔离 + 目录级 Quota/QoS** | 私有 Mount NS + `openat2(RESOLVE_IN_ROOT)` + `MOUNT_ATTR_IDMAP` UID 段位偏移；目录级三元原子配额；自适应双档位 Meta/Data QoS |
-| **主动编排与高级保护** | **并发预热 / Pinning / 可写克隆 / WORM / 异地灾备** | 无锁哈希分片多机并发 `warmup`、`user.arc.pin` 热钉住与规则化 ILM；十亿文件毫秒级零拷贝可写克隆；WORM Object Lock 与防勒索自动快照熔断；Epoch 日志零扫盘异步灾备 |
-| **安全合规与无损运维** | **细粒度 IAM/STS · 分帧加密 · 无感热升级** | 零数据库 S3 子账号/无状态 STS 与 S3↔POSIX UID/ACL 对齐；支持 Range 直读的 `64KiB` 分帧 KMS 信封加密与 `XXH3` 巡检；无锁防篡改审计日志；FUSE `FDSTORE` + `ublk` Recovery 热升级 |
-| **可观测与协同** | **零 DB / 零 etcd / 零扫盘实时监控与自助体验** | 依靠 `/mnt/flash/.arc_ctrl/stats/node_{i}.slot` 无锁 32KB 槽位实现毫秒级跨节点配额汇聚、Prometheus 指标导出，以及容器内免特权虚拟 `xattr`（`user.arc.vstat/vquota`）租户自助查询 |
+| **元数据架构** | **必须额外部署高可用 Redis / TiKV / PostgreSQL**<br/>（DB 抖动或 OOM 导致全集群挂载断流；亿级小文件下 DB 内存与运维负担极重） | **0 外部数据库（Zero-DB）**<br/>直接将现有全闪 CSI 创建的共享 RWX PVC 作为元数据底座与热数据层 |
+| **热数据读写性能** | 所有数据（不论冷热）均需在客户端切分为 `4MiB` 块上传 S3；高频随机改写产生大量碎片，强依赖后台 Compaction | **100% 活跃热文件原样落在全闪盘**；未限速且配额余量充足时**读写双开 Linux `FUSE Passthrough` 内核直通**（叠加 Linux 6.12+ `fuse-over-io-uring` 无锁元数据队列），逼近 98%+ 裸盘极限，热写入在 S3 侧 **0 请求、0 碎片** |
+| **冷数据格式与逃生** | S3 桶内为私有切片格式；一旦外部元数据 DB 损坏丢失，S3 数据完全无法拼回 | 按 PVC 隔离存放**标准未压缩 `64MiB .tar` 包（或大文件本体）**；极端灾难下直接用标准 `ls` 与 `tar -xf` 即可 100% 无损恢复 |
+| **节点资源开销** | Mount Pod 模式下**每节点每 PVC 独立进程**，单节点挂载数十个 PVC 动辄消耗十余 GB 内存 | **每节点唯一 1 个 `arcio-node` 进程**多路复用本机全部 PVC 会话，基线常驻内存 **`< 32 MiB`**，配合 `maxSurge: 1` 实现零断流热升级 |
+| **PVC 配额与 QoS** | 开源版缺少全闪/对象双层水位配额与细粒度多维 QoS 限流 | **原生 PVC 粒度**：三元 Quota（总逻辑容量 + 全闪热水位 + Inode 数，容器内 `df -h / df -i` 原生可见）+ 在线秒级热更 Meta/Data QoS |
 
 ---
 
 ## 总体架构概览
 
+管理员无需在宿主机手工配置 `/etc/fstab`。安装 ArcIO 时指定集群现有的**全闪 RWX StorageClass** 与 **S3 Bucket 凭证**，ArcIO 自动在 `arcio-system` 命名空间申请底层共享全闪底座 PVC（挂载于控制器与节点 DaemonSet 私有命名空间 `/mnt/flash`），对外按业务 PVC 切分隔离目录并结合 S3 提供无限冷容量扩展：
+
 ```mermaid
 flowchart TB
-    subgraph Clients["多租户客户端接入 (支持每租户独立 root 权限)"]
-        C_NFS["文件客户端<br/>NFS v3 / v4.2 (TCP & NFSoRDMA)<br/>K8s CSI / VirtioFS 直通"]
-        C_NVME["块存储客户端<br/>NVMe/TCP & NVMe/RDMA<br/>(ANA 多路径高可用)"]
-        C_S3["对象客户端<br/>S3 over TCP / SMC-R<br/>S3 Verbs 单边 RDMA"]
+    subgraph BizNS["业务 Namespace (AI 训练 / 应用团队)"]
+        POD1["业务 Pod A (挂载 PVC-1)<br/>df -h/-i 可见配额 · cat /.arc_stats 自查 · 自助 /.trash"]
+        POD2["业务 Pod B (挂载 PVC-2)<br/>独立 Quota 账本 · 动态 QoS · cp --reflink 秒级零拷贝克隆"]
     end
 
-    subgraph Gateways["ArcIO 无状态横向扩展网关集群 (Active-Active Gateways / Host Agents)"]
-        direction LR
-        P_NFS["Linux knfsd + arcd<br/>Passthrough / Splice 双档位"]
-        P_NVME["SPDK nvmf_tgt<br/>bdev_uring + lvol/esnap + QoS"]
-        P_S3["Arc S3-RDMA Gateway<br/>目录互通 + .arc_s3_trash"]
-        GOV["统一治理核心 (arcd core)<br/>Idmap UID偏移 · 目录三元Quota · 分层令牌桶QoS · O(1)快照/回收站 · 32KB无锁槽位监控"]
+    subgraph ArcNS["arcio-system Namespace (单一轻量二进制 arcd)"]
+        CTRL["arcio-controller (Deployment, K8s Lease 选主)<br/>CSI 置备/扩容 · 满额内存 gRPC 预支 · 指派单卷冷化责任节点<br/>每 2s 汇总全局 PVC 用量 · 调度回收站清理与 S3 GC"]
+        NODE["arcio-node (DaemonSet, 单节点单进程内存小于 32 MiB)<br/>按需 Watch 本机 PVC 配置 · 热/冷舱壁隔离 · fuse-over-io-uring<br/>读写双直通三态 I/O 引擎 · L1/L2 冷包预取 · FD 移交热升级"]
     end
 
-    subgraph Tiers["厂商无关底层存储池 (Hardware-Agnostic Storage Pool)"]
-        FLASH["【必选底座】任意全闪高性能共享文件系统 (/mnt/flash)<br/>GPFS / VastData / CephFS / 高端全闪 NAS<br/>承载：100% 活跃热数据 · 活跃块卷 · 全量 Inode 空壳存根 · 32KB 协同槽位"]
-        S3["【可选扩展】任意混闪 S3 对象存储 (s3://)<br/>按需挂载即刻激活：同目录 64MB .tar 小文件聚合 · 存量 S3 1:1 原样映射<br/>三级回收站数据 · 文件历史快照块 · 块存储冻结只读快照"]
+    subgraph Infra["K8s 集群现有基础设施 (零新增数据库 / 零新增硬件)"]
+        FLASH["现有全闪文件系统 CSI<br/>(自动挂载共享 RWX 底座 PVC 至 /mnt/flash)<br/>承载：100% 目录树 Inode · 活跃热文件 · 无锁协同文件"]
+        S3["现有 S3 兼容对象存储<br/>(s3://bucket/volumes/{vol_id}/...)<br/>承载：同目录 64MiB .tar 冷小文件包 · 冷大文件 · 回收站归档"]
     end
 
-    C_NFS <--> P_NFS
-    C_NVME <--> P_NVME
-    C_S3 <--> P_S3
-    P_NFS & P_NVME & P_S3 --- GOV
-    GOV <==>|"标准 POSIX (热读写 / 存根 / 槽位)"| FLASH
-    GOV -.->|"标准 S3 API (异步冷化 / Range 流式读)"| S3
+    POD1 & POD2 <==>|"本机 FUSE 直挂 (热读写 Passthrough 内核直通)"| NODE
+    CTRL <-.->|"通过 /mnt/flash/.arc_ctrl 无锁协同"| NODE
+    CTRL & NODE <==>|"标准 POSIX 读写"| FLASH
+    NODE -.->|"后台异步打包下沉 / 冷读流式 Range GET"| S3
 ```
 
 ---
 
-## 系统标识符与命名规范
+## 核心特性一览
 
-| 类别 | 规范定义 | 说明 |
-| :--- | :--- | :--- |
-| **核心二进制** | `arcd` / `arcctl` | `arcd` 为统一存储引擎守护进程（可选内嵌 CSI 与轻量控制台）；`arcctl` 为集群管控 CLI |
-| **全闪协同控制区** | `/mnt/flash/.arc_ctrl/` | 存放全局策略表 `policies.json`、统计槽 `stats/node_<id>.slot`、租户子账号策略 `iam/`、下沉预写日志 `wal/`、审计归档 `audit/` 与灾备变更日志 `journal/` |
-| **租户物理根目录** | `/mnt/flash/tenants/<tenant_id>/` | 下辖 `fs/`（文件与统一对象视图）、`block/`（SPDK 逻辑卷与快照链）、`s3/`（独立对象桶） |
-| **快照与回收站目录** | `.arc_snap/` · `.arc_trash/` | 用户可见只读快照视图为 `.snap/`（底层增量存放于 `.arc_snap_store/`）；文件与对象回收站位于 `.arc_trash/` |
-| **POSIX 扩展属性** | `user.arc.*` | `policy`（策略锚点）、`tier`（冷数据定位与校验和）、`epoch`（快照世代）、`pin`（热钉住）、`clone_src`（可写克隆基线）、`worm`（防篡改锁）、`monitor`（动态监控）及 `vstat/vquota/vcmd`（租户自助虚拟属性） |
-| **NVMe-oF NQN** | `nqn.2026-12.io.arcio:<tenant>:<vol>` | 每租户独立 Subsystem NQN 与 DH-HMAC-CHAP / Host NQN 白名单鉴权 |
+* **平滑迁移、可读目录与公共模型共享**：
+  * **旧 JuiceFS 冷热分流直迁（`arcctl migrate`）**：迁移时活跃热文件直写全闪、历史冷文件流式打包直传 S3 并在全闪仅落 `0` 字节存根，可将 **200 TiB 存量 JuiceFS 数据一次性平滑装入 30 TiB 全闪池**而不撑爆闪存；
+  * **外部 S3 数据湖秒级导入（`arcctl import-s3`）与存量目录原位纳管**：支持 10 秒零搬运挂载百 TB 存量 S3 桶为只读缓存加速目录，或通过 Static PV / `subPath` 原位纳管存量全闪目录与跨 Namespace 共享公共底座大模型权重（支持 `pathPattern` 可读底层目录命名与 `fsGroupPolicy: File` 秒级启动）。
+* **PVC 级三元配额（Quota）**：每个 PVC 独立管控 **总逻辑容量**（全闪 + S3 总和，直接对齐 PVC `requests.storage` 并支持在线扩容）、**全闪热驻留水位**（超水位不中断写入，自动触发后台冷化卸载至 S3）与 **最大 Inode 数**，业务容器内执行 `df -h` 与 `df -i` 直接可见。
+* **PVC 级动态服务质量（QoS）**：支持通过 StorageClass 默认参数或 PVC Annotation 在线秒级热调整 `meta-iops`（抑制异常 `find / ls` 扫盘）、`read-bw`、`write-bw` 与 `data-iops`。
+* **逼近裸盘极限的三态 I/O 与 `io_uring` 加速**：
+  * **热读写双直通**：未设对应方向限速且剩余逻辑配额充足（如 `> 4GiB` 安全窗口）的热文件，**读写均自动激活 Linux `FUSE Passthrough` 内核直通**（可写直通句柄通过后台 `200ms` 轻量 `fstat()` 采样与 `close` 结算同步配额），大块读写、4KB 随机写与 `mmap` 均达 **98%+ 原生全闪性能**；
+  * **临近满额与限流精准代理**：当 PVC 配置了带宽/IOPS QoS 或剩余配额进入 `< 4GiB`（或 `>= 95%`）收紧窗口时，自动切换至 FUSE 页缓存 + `splice()` 管道转发（完整兼容 PyTorch `safetensors` 等 `mmap` 场景），实现字节级精确配额拦截与令牌桶整形；
+  * **`fuse-over-io-uring` 与零冗余元数据快路径**：Linux 6.12+ 自动启用 Per-CPU `io_uring` 无锁共享内存队列；利用底层 `st_size > 0` 短路跳过 99% 的 `getxattr` RPC，底层底座强制 `noatime` 配合内存时间轮布隆过滤器消除读触发的全闪元数据写风暴，并启用 `FOPEN_NOFLUSH`（零阻塞 `close`）、`FUSE_COPY_FILE_RANGE` 服务端零网卡拷贝及 RWO/Pin 目录自适应长效 Dcache TTL；
+  * **冷读零刷盘 + L1 内存预取 / 可选 L2 本地 NVMe 不可变缓存**：读取 S3 冷大文件采用多 IP 条带化并发 `Range GET` 直返（不回写污染共享全闪）；同一目录连续读取 `>= 3` 个冷小文件自动整包拉取 `64MiB .tar` 至本机 L1 弹性内存池（空闲通过 `MADV_DONTNEED` 归还内存），并支持利用 GPU 节点本地闲置 NVMe 作为零一致性开销的 **L2 不可变冷包环形缓存**，多 Epoch 冷数据训练直享本机 PCIe 极速。
+* **双层零闪存负担回收站（防垃圾撑爆配额）**：
+  * **文件级 `/.trash`**：容器内 `rm / rmdir` 自动 `O(1)` 原子重命名至挂载点 `/.trash/YYYY-MM-DD-HH/`（自动过滤 `< 5m` 短命文件与 `*.tmp / *.lock` 临时垃圾；当正常写入逼近配额满额时**自动按 FIFO 淘汰旧垃圾腾出空间**，绝不卡死在线训练），用户可在容器内直接 `mv` 秒级自助恢复；
+  * **整卷级 `.vol_trash`**：误执行 `kubectl delete pvc` 时整卷软删除保留 N 天，支持一键恢复；进入两级回收站的数据在 **10 分钟内高优打包下沉至 S3 并释放全闪块**。
+* **零拷贝克隆、预热钉住与自查排障（看齐 JuiceFS 招牌体验）**：
+  * **秒级零拷贝克隆（`cp -r --reflink=auto` / `arcctl clone`）**：热文件下推底层 Reflink/服务端拷贝，冷存根仅复制空壳 Inode 并累加 S3 包引用计数，百 TB 数据集秒级拉出独立可写实验分支；
+  * **阻塞式预热与热钉住（`warmup` & `pin`）**：支持在无 GPU `initContainer` 中触发并发预热并轮询就绪后再启动 GPU 主容器，支持核心权重/索引目录永驻全闪；
+  * **免工具 `cat /.arc_stats` 与慢请求抓包 `arcctl trace`**：精简容器内无需安装 `getfattr`，直接 `cat /.arc_stats` 即可查看配额、各层缓存命中率及**累计被 QoS 限流时长**；运维可按需开启 `arcctl trace` 实时抓取慢请求明细。
+* **单进程热/冷舱壁隔离、零断流热升级与崩溃自愈**：本地全闪热路径与远端 S3 冷路径严格隔离（S3 抖动对热读写 0 影响）；正常升级走 K8s DaemonSet `maxSurge: 1` + `SCM_RIGHTS` 句柄移交（**0 断流**），极端 OOM `SIGKILL` 崩溃重启后自动重挂修复死挂载点。
 
 ---
 
-## 快速体验示例（`arcctl` CLI 设计预览）
+## 快速上手预览
+
+### 1. 部署 ArcIO（对接现有全闪 StorageClass 与 S3）
 
 ```bash
-# 1. 创建租户（自动分配 UID 偏移段 1000000..1999999，支持 NFS root 挂载与独立 S3/NVMe 凭证）
-arcctl tenant create tenant-ai --flash-root /mnt/flash/tenants/tenant-ai --nfs-cidr 10.20.0.0/16
+helm install arcio ./charts/arcio -n arcio-system --create-namespace \
+  --set backingPool.storageClass="cephfs-all-flash-rwx" \
+  --set backingPool.size="50Ti" \
+  --set s3.endpoint="https://s3.internal.corp" \
+  --set s3.bucket="arcio-hybrid-cold" \
+  --set s3.secretName="arcio-s3-creds" \
+  --set node.nvmeL2CacheDir="/var/lib/arcio/nvme-cache"   # 可选：启用宿主机闲置本地 NVMe 缓存不可变 S3 冷包
+```
 
-# 2. 对任意子目录设置三元配额（总逻辑容量 100TiB、全闪热水位 15TiB、最大文件数 5 亿）
-arcctl quota set /tenant-ai/datasets \
-  --logical-size 100Ti --flash-size 15Ti --max-inodes 500000000
+### 2. 创建混闪 StorageClass 与业务 PVC
 
-# 3. 对子目录设置 Meta QoS 与 Data QoS（热修改秒级生效，未设 Data 上限的目录自动走内核 Passthrough）
-arcctl qos set /tenant-ai/scratch-jobs \
-  --meta-iops 8000 --data-bw 1500MiB/s --data-iops 20000
+```yaml
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: arcio-hybrid
+provisioner: csi.arcio.io
+allowVolumeExpansion: true
+reclaimPolicy: Delete               # 删除 PVC 时自动转入 .vol_trash 软删保护
+parameters:
+  pathPattern: "${.PVC.namespace}-${.PVC.name}-${.PV.name}" # 底层全闪可读目录命名模板
+  flashRatio: "0.20"                # 默认分配 PVC 请求容量的 20% 作为全闪热驻留水位
+  coolAfter: "72h"                  # 静置超 72h 或超出全闪水位时自动打包下沉 S3
+  pinMaxFileSize: "16Ki"            # < 16KiB 的元数据/索引小文件默认永驻全闪
+  trashDays: "7"                    # 容器内 /.trash 文件回收站保留天数
+  trashMinAge: "5m"                 # 存活不足 5m 或 *.tmp/*.lock 临时文件删除时直接释放不进回收站
+  volTrashDays: "7"                 # PVC 删除后整卷回收站保留天数
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: llm-corpus-pvc
+  namespace: team-ai
+  annotations:
+    arcio.io/flash-quota: "2Ti"         # 可选：显式指定该 PVC 的全闪热驻留水位
+    arcio.io/max-inodes: "50000000"     # 最大 5000 万 Inode（容器内 df -i 可见）
+    arcio.io/meta-iops: "10000"         # 元数据 OPS 上限（支持在线 kubectl annotate 秒级热更）
+    arcio.io/read-bw: "4Gi"             # 读带宽上限（不配置则热读默认走 FUSE Passthrough）
+    arcio.io/write-bw: "1Gi"            # 写带宽上限（不配置且配额余量充足时热写亦走 FUSE Passthrough）
+spec:
+  accessModes:
+    - ReadWriteMany
+  storageClassName: arcio-hybrid
+  resources:
+    requests:
+      storage: 20Ti                     # 总逻辑配额 20TiB（全闪 + S3，容器内 df -h 可见）
+```
 
-# 4. 毫秒级创建十亿文件目录的 O(1) 快照，或从回收站一键恢复误删目录
-arcctl snap create /tenant-ai/datasets --name before-clean-v1
-arcctl trash restore /tenant-ai --match "datasets/imagenet_val/*"
+### 3. 容器内自助交互与集群运维（`arcctl`）
 
-# 5. 创建支持 NVMe/RDMA、原生 QoS 与快照的块存储卷
-arcctl block create tenant-ai/pg-data --size 4Ti --transport rdma --iops 100000 --bw 2GiB/s
+```bash
+# 【业务容器内】原生查看配额、零依赖 cat 查看分层命中率与限流面板、或从 /.trash 秒级恢复误删文件
+df -h /mnt/data && df -i /mnt/data
+cat /mnt/data/.arc_stats
+mv /mnt/data/.trash/2026-12-18-14/checkpoints/step_8000.pt /mnt/data/checkpoints/
 
-# 6. 在线挂载可选混闪 S3 容量层（自动对冷目录开启 64MB .tar 小文件聚合，回收站与历史快照优先下沉）
-arcctl tier attach-s3 --endpoint https://s3-hybrid.internal --bucket arc-cold-pool --pack-size 64MiB
+# 【业务容器内】秒级零拷贝克隆百 TB 冷热混合数据集分支，或标记核心目录永驻全闪
+cp -r --reflink=auto /mnt/data/base_dataset /mnt/data/exp_branch_v2
+setfattr -n user.arc.pin -v "1" /mnt/data/tokenizer/
 
-# 7. 训练前跨节点并发预热冷数据集、钉住核心底座模型，或基于快照毫秒级拉出零拷贝可写实验分支
-arcctl tier warmup /tenant-ai/datasets/multimodal-100tb --mode flash --max-bw 20GiB/s
-arcctl tier pin /tenant-ai/models/deepseek-v3-base --permanent
-arcctl clone create /tenant-ai/datasets@before-clean-v1 /tenant-ai/exp/branch-lora
+# 【平滑迁移与导入】将 200TiB 旧 JuiceFS 冷热分流迁入小容量全闪池，或 10 秒零搬运挂载外部存量 S3 桶
+arcctl migrate --cold-older-than 7d /mnt/old-juicefs team-ai/llm-corpus-pvc
+arcctl import-s3 s3://corp-datalake/openwebtext team-ai/llm-corpus-pvc:/openwebtext
+
+# 【运维排障与兜底】实时抓取 >10ms 慢 I/O 请求、训练前并发预热、整卷恢复误删 PVC 或在线校准配额
+arcctl trace -n team-ai llm-corpus-pvc --slow-ms 10
+arcctl warmup -n team-ai llm-corpus-pvc --path /train_v2 --max-bw 10GiB/s --wait
+arcctl pvc restore --volume-id team-ai-llm-corpus-pvc-pvc-8f91a2c0 --to-pvc team-ai/llm-corpus-recovered
+arcctl quota reconcile -n team-ai llm-corpus-pvc
 ```
 
 ---
@@ -107,11 +152,8 @@ arcctl clone create /tenant-ai/datasets@before-clean-v1 /tenant-ai/exp/branch-lo
 
 | 文档 | 内容摘要 |
 | :--- | :--- |
-| [docs/architecture.md](docs/architecture.md) | 总体设计哲学、必选全闪+可选 S3 物理布局、薄存根（Thin-HSM）架构、同目录 `64MB .tar` 聚合与存量 S3 原样映射、**极致性能优化与 `< 48MiB` / 零空转 CPU 资源控制**及 32KB 无锁槽位协议 |
-| [docs/kubernetes-csi-and-deployment.md](docs/kubernetes-csi-and-deployment.md) | **破局“零新增网关硬件 vs 多租户 `root` 硬隔离”四类算力部署拓扑**，以及原生 **Kubernetes CSI (`csi.arcio.io`)** 本机直通加速（VFS Bind-Mount + `ublk`）、StorageClass/PVC/Snapshot 规范 |
-| [docs/protocols-and-protection.md](docs/protocols-and-protection.md) | NFS v3/v4.2（`knfsd` + NFSoRDMA）、块存储（`SPDK` NVMe/TCP & RDMA + ANA 高可用）、对象存储（S3/TCP + `SMC-R` / `Verbs` 双模 RDMA）协议栈设计，以及三协议快照与回收站完整状态机 |
-| [docs/multitenancy-qos-observability.md](docs/multitenancy-qos-observability.md) | 租户 `root` 挂载安全边界、目录级三元 Quota 跨节点预支算法、自适应双档位 Meta/Data QoS、Prometheus 零扫盘监控指标字典与分阶段研发路线图 |
-| [docs/extended-features-plan.md](docs/extended-features-plan.md) | **常见扩展功能建议与工程实施方案**：主动预热/Pinning/ILM、FUSE `FDSTORE` 无损热升级与自愈对账、细粒度 S3 IAM/STS 与跨协议 ACL 对齐、无锁合规审计、目录级零拷贝可写克隆、WORM 防勒索、`64KiB` 分帧信封加密、Epoch 增量灾备与虚拟 `xattr` 租户自助体验 |
+| [docs/architecture.md](docs/architecture.md) | **核心混闪引擎设计**：全闪 Backing PVC 布局、`st_size > 0` 零 `getxattr` 短路、三态 FUSE I/O 通路（读写双开 `Passthrough` / `splice` 代理 / L1 内存 + 可选 L2 本地 NVMe + 条带化 S3 冷读）、`fuse-over-io-uring`、`noatime` 时间轮布隆冷化、引用日志折叠 GC 与星型 `O_DIRECT` 槽位协议 |
+| [docs/csi-governance-and-operations.md](docs/csi-governance-and-operations.md) | **CSI 治理、迁移与运维设计**：CSI 生命周期与 `pathPattern`、JuiceFS 冷热分流迁移 `migrate` 与 `import-s3`、PVC 三元 Quota & 动态 QoS、双层回收站（自动 FIFO 腾退）、零拷贝克隆 `clone`、`/.arc_stats` 自查与 `trace` 慢请求诊断、热升级与崩溃重挂自愈、Prometheus 指标与 3 阶段路线图 |
 
 ---
 
