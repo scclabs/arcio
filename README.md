@@ -148,12 +148,32 @@ arcctl quota reconcile -n team-ai llm-corpus-pvc
 
 ---
 
+## 实测性能对比（ArcIO `v0.1.0-rc4` vs 纯 GPFS）
+
+在 Kubernetes 集群（Linux `5.15`，同节点同 Pod 挂载 `shared-gpfs` 全闪池与 `arcio-hybrid`，尚未启用 6.9+ `FUSE_PASSTHROUGH`）下的代表性对比数据如下（完整 14 项基准、优化前后对比、冷热分层预取数据与复现脚本详见 [docs/benchmarks.md](docs/benchmarks.md)）：
+
+| 测试场景 | 纯 GPFS | ArcIO (`v0.1.0-rc4`) | ArcIO / GPFS |
+| :--- | ---: | ---: | ---: |
+| **暖缓存 4KB 随机读**（`4×256MiB`, `--invalidate=0`） | 1,101,139 IOPS (3us) | **2,264,452 IOPS (2us)** | **205.6%** |
+| **暖缓存大文件顺序读**（`4×512MiB`, `bs=1M`, `--invalidate=0`） | 28,369.4 MiB/s | **27,482.0 MiB/s** | **96.9%** |
+| **4KB 随机读 (`O_DIRECT`, QD=16)** | 24,716 IOPS | **56,277 IOPS** | **227.7%** |
+| **1GiB 大文件顺序写 (`O_DIRECT`, 1 流)** | 96.9 MiB/s | **87.9 MiB/s** | **90.7%** |
+| **8×128MiB 中文件并发写 (Buffered + fsync)** | 5,198.0 MiB/s | **1,753.4 MiB/s** | 33.7% *(6.9+ Passthrough 逼近 98%+)* |
+| **1GiB 大文件顺序写 (Buffered + fsync, 1 流)** | 1,806.0 MiB/s | **396.0 MiB/s** | 21.9% *(6.9+ Passthrough 逼近 98%+)* |
+| **4KiB 小文件创建 / 删除**（4,000 个, 16 线程） | 457 /s · 782 /s | **591 /s · 795 /s** | **129.3% · 101.7%** |
+| **64KiB 小文件创建 / 读取**（2,000 个, 16 线程） | 442 /s · 4,164 /s | **526 /s · 3,897 /s** | **119.0% · 93.6%** |
+| **冷分层 S3 `.tar` 跨节点预取**（200×64KiB） | — | **197/200 L1 RAM 命中（0 额外 S3 请求）** | 单文件延迟 **25.7ms → 8.9ms (2.9x)** |
+| **POSIX 兼容与节点内存开销** | — | **`pjdfstest` 5,407/5,407 PASS · 空闲 RSS 10.6 MiB** | 8/8 E2E + 12/12 边界用例全通过 |
+
+---
+
 ## 设计文档索引
 
 | 文档 | 内容摘要 |
 | :--- | :--- |
 | [docs/architecture.md](docs/architecture.md) | **核心混闪引擎设计**：全闪 Backing PVC 布局、`st_size > 0` 零 `getxattr` 短路、三态 FUSE I/O 通路（读写双开 `Passthrough` / `splice` 代理 / L1 内存 + 可选 L2 本地 NVMe + 条带化 S3 冷读）、`fuse-over-io-uring`、`noatime` 时间轮布隆冷化、引用日志折叠 GC 与星型 `O_DIRECT` 槽位协议 |
 | [docs/csi-governance-and-operations.md](docs/csi-governance-and-operations.md) | **CSI 治理、迁移与运维设计**：CSI 生命周期与 `pathPattern`、JuiceFS 冷热分流迁移 `migrate` 与 `import-s3`、PVC 三元 Quota & 动态 QoS、双层回收站（自动 FIFO 腾退）、零拷贝克隆 `clone`、`/.arc_stats` 自查与 `trace` 慢请求诊断、热升级与崩溃重挂自愈、Prometheus 指标与 3 阶段路线图 |
+| [docs/benchmarks.md](docs/benchmarks.md) | **性能基准与兼容验证报告**：ArcIO (`v0.1.0-rc4`) 与纯 GPFS 在 Linux 5.15 集群下的 14 项同节点性能对比、S3 冷包 L1 RAM 预取实测、`rc3 → rc4` 关键性能优化复盘、POSIX (`pjdfstest`) 验证结果与一键复现方法 |
 
 ---
 
