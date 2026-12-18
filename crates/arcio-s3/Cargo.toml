@@ -1,0 +1,28 @@
+[package]
+name = "arcio-s3"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+arcio-common = { path = "../arcio-common" }
+bytes.workspace = true
+chrono.workspace = true
+dashmap.workspace = true
+futures.workspace = true
+hex.workspace = true
+hmac.workspace = true
+http.workspace = true
+libc.workspace = true
+parking_lot.workspace = true
+quick-xml.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+urlencoding.workspace = true
+xxhash-rust.workspace = true

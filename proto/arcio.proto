@@ -1,0 +1,48 @@
+syntax = "proto3";
+package arcio.internal.v1;
+
+// Internal Controller <-> Node coordination RPC (zero cross-node file locks)
+service ArcioInternal {
+  // RWX >= 95% quota tightening slice lease (in-memory on controller leader)
+  rpc AllocateQuotaSlice(AllocateQuotaSliceRequest) returns (AllocateQuotaSliceResponse) {}
+  // Heartbeat & Single Tiering Owner lease query for mounted volumes
+  rpc ClaimTieringOwnership(ClaimTieringOwnershipRequest) returns (ClaimTieringOwnershipResponse) {}
+  // Trigger on-demand slow request trace / live stats snapshot on a node
+  rpc TriggerWarmup(TriggerWarmupRequest) returns (TriggerWarmupResponse) {}
+}
+
+message AllocateQuotaSliceRequest {
+  string volume_id = 1;
+  string node_id = 2;
+  int64 requested_bytes = 3;
+  int64 requested_inodes = 4;
+}
+
+message AllocateQuotaSliceResponse {
+  int64 granted_bytes = 1;
+  int64 granted_inodes = 2;
+  int64 global_logical_used = 3;
+  int64 global_inodes_used = 4;
+  bool quota_exhausted = 5;
+}
+
+message ClaimTieringOwnershipRequest {
+  string node_id = 1;
+  repeated string mounted_volume_ids = 2;
+}
+
+message ClaimTieringOwnershipResponse {
+  repeated string owned_volume_ids = 1;
+}
+
+message TriggerWarmupRequest {
+  string volume_id = 1;
+  string subpath = 2;
+  int64 max_bw_bytes_per_sec = 3;
+  bool to_flash = 4;
+}
+
+message TriggerWarmupResponse {
+  bool accepted = 1;
+  string message = 2;
+}
