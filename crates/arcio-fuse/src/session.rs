@@ -1,5 +1,7 @@
 use crate::fs::ArcFs;
-use crate::inode::SerializedInode;
+use crate::inode::{
+    HandoffFdPins, SerializedDirHandle, SerializedFileHandle, SerializedInode, SerializedLockTable,
+};
 use crate::sys;
 use anyhow::{anyhow, Result};
 use arcio_common::{VolumeMeta, VolumePolicy};
@@ -36,6 +38,10 @@ impl Default for FuseMountConfig {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HandoffMountState {
     pub vol_id: String,
@@ -45,14 +51,40 @@ pub struct HandoffMountState {
     #[serde(default)]
     pub sc_params: HashMap<String, String>,
     #[serde(default)]
+    pub published_targets: Vec<PathBuf>,
+    #[serde(default)]
     pub baseline_epoch: u64,
     #[serde(default)]
     pub local_deltas: [i64; 5],
+    #[serde(default)]
+    pub metric_counters: [u64; 8],
+    #[serde(default)]
+    pub master_fd_idx: Option<usize>,
+    #[serde(default)]
+    pub passthrough_enabled: bool,
+    #[serde(default)]
+    pub writeback_enabled: bool,
+    #[serde(default)]
+    pub io_uring_supported: bool,
+    #[serde(default = "default_true")]
+    pub noreplace_supported: bool,
+    #[serde(default)]
+    pub next_fh: u64,
     pub inodes: Vec<SerializedInode>,
+    #[serde(default)]
+    pub files: Vec<SerializedFileHandle>,
+    #[serde(default)]
+    pub dirs: Vec<SerializedDirHandle>,
+    #[serde(default)]
+    pub locks: SerializedLockTable,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HandoffPayload {
+    #[serde(default)]
+    pub protocol_version: u32,
+    #[serde(default)]
+    pub total_fds: usize,
     pub mounts: Vec<HandoffMountState>,
 }
 
@@ -257,10 +289,15 @@ impl FuseSession {
     }
 
     /// Gracefully stop & join ALL workers before SCM_RIGHTS hot upgrade without unmounting or dropping requests.
-    pub fn drain_for_handoff(
+    /// Exports complete session state (master `/dev/fuse` fd, inodes, open file handles, open dir handles,
+    /// POSIX/flock locks, negotiated FUSE_INIT flags, metrics, and published Pod targets).
+    pub fn drain_for_handoff_v2(
         &mut self,
         sc_params: HashMap<String, String>,
-    ) -> (RawFd, HandoffMountState) {
+        published_targets: Vec<PathBuf>,
+        fds_out: &mut Vec<RawFd>,
+        pins: &mut HandoffFdPins,
+    ) -> HandoffMountState {
         self.handed_off.store(true, Ordering::SeqCst);
         self.stop.store(true, Ordering::SeqCst);
         self.fs.master_fuse_fd.store(0, Ordering::Release);
@@ -270,12 +307,24 @@ impl FuseSession {
         // Flush all dirty userspace write-behind buffers before handoff so zero acknowledged writes are lost
         self.fs.flush_all_writebufs();
 
-        let state = HandoffMountState {
+        let master_fd_idx = fds_out.len();
+        fds_out.push(self.master_fd);
+
+        let exported = self.fs.inodes.export_handoff_state(
+            &self.fs.data_root,
+            &self.fs.trash_root,
+            fds_out,
+            pins,
+            true,
+        );
+
+        HandoffMountState {
             vol_id: self.vol_id.clone(),
             mountpoint: self.mountpoint.clone(),
             vol_meta: self.fs.vol_meta.clone(),
             policy: self.fs.policy.read().clone(),
             sc_params,
+            published_targets,
             baseline_epoch: self.fs.quota.baseline_epoch(),
             local_deltas: [
                 self.fs.quota.local_logical_delta.load(Ordering::Acquire),
@@ -284,11 +333,37 @@ impl FuseSession {
                 self.fs.quota.local_trash_delta.load(Ordering::Acquire),
                 self.fs.quota.local_inode_delta.load(Ordering::Acquire),
             ],
-            inodes: self
-                .fs
-                .inodes
-                .export_inodes(&self.fs.data_root, &self.fs.trash_root),
-        };
+            metric_counters: [
+                self.fs.metrics.meta_ops.load(Ordering::Relaxed),
+                self.fs.metrics.read_flash_bytes.load(Ordering::Relaxed),
+                self.fs.metrics.read_ram_bytes.load(Ordering::Relaxed),
+                self.fs.metrics.read_nvme_bytes.load(Ordering::Relaxed),
+                self.fs.metrics.read_s3_bytes.load(Ordering::Relaxed),
+                self.fs.metrics.write_bytes.load(Ordering::Relaxed),
+                self.fs.metrics.throttled_meta_us.load(Ordering::Relaxed),
+                self.fs.metrics.throttled_data_us.load(Ordering::Relaxed),
+            ],
+            master_fd_idx: Some(master_fd_idx),
+            passthrough_enabled: self.fs.passthrough_enabled.load(Ordering::Relaxed),
+            writeback_enabled: self.fs.writeback_enabled.load(Ordering::Relaxed),
+            io_uring_supported: self.fs.io_uring_supported.load(Ordering::Relaxed),
+            noreplace_supported: self.fs.noreplace_supported.load(Ordering::Relaxed),
+            next_fh: exported.next_fh,
+            inodes: exported.inodes,
+            files: exported.files,
+            dirs: exported.dirs,
+            locks: exported.locks,
+        }
+    }
+
+    /// Stop & join ALL workers without unmounting (used for handoff rollback cleanup on receiver side).
+    pub fn drain_for_handoff(
+        &mut self,
+        sc_params: HashMap<String, String>,
+    ) -> (RawFd, HandoffMountState) {
+        let mut fds = Vec::new();
+        let mut pins = HandoffFdPins::default();
+        let state = self.drain_for_handoff_v2(sc_params, Vec::new(), &mut fds, &mut pins);
         (self.master_fd, state)
     }
 

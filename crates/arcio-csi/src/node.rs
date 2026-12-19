@@ -1,6 +1,6 @@
 use crate::arcio_proto::arcio_internal_client::ArcioInternalClient;
 use crate::arcio_proto::{AllocateQuotaSliceRequest, ClaimTieringOwnershipRequest};
-use crate::controller::{ct_eq, ArcioIdentity, INTERNAL_TOKEN_HEADER};
+use crate::controller::{ct_eq, ArcioIdentity, INTERNAL_TOKEN_HEADER, LEADER_ADDR_HEADER};
 use crate::csi_proto::identity_server::IdentityServer;
 use crate::csi_proto::node_server::{Node, NodeServer};
 use crate::csi_proto::*;
@@ -13,7 +13,8 @@ use arcio_common::{
     PvcStatDelta, QuotaSyncUpdate, VolumeMeta, VolumePolicy,
 };
 use arcio_fuse::{
-    sys, ArcFs, FuseMountConfig, FuseSession, HandoffPayload, QuotaLeaseCallback, SlowTraceEntry,
+    sys, ArcFs, FuseMountConfig, FuseSession, HandoffFdPins, HandoffPayload, QuotaLeaseCallback,
+    SlowTraceEntry,
 };
 use arcio_s3::{ColdCache, S3Client};
 use axum::extract::{Path as AxumPath, Query, State as AxumState};
@@ -61,6 +62,7 @@ pub struct NodeConfig {
     pub ram_cache_mb: usize,
     pub nvme_l2_dir: Option<PathBuf>,
     pub nvme_l2_gb: u64,
+    pub writebuf_enabled: bool,
     pub s3: Option<Arc<S3Client>>,
 }
 
@@ -94,6 +96,8 @@ pub struct NodeState {
     active_tiering: DashSet<String>,
     /// Reused HTTP/2 gRPC channel to controller internal endpoint
     ctrl_channel: tokio::sync::Mutex<Option<Channel>>,
+    /// Cached direct Leader Pod `ip:port` learned from `x-arcio-leader` Standby redirect metadata
+    ctrl_leader_addr: Mutex<Option<String>>,
     pub owned_tier_vols: Mutex<HashSet<String>>,
     pub k8s: Option<kube::Client>,
     pub rt: tokio::runtime::Handle,
@@ -137,10 +141,39 @@ impl NodeState {
             active_warmups: DashSet::new(),
             active_tiering: DashSet::new(),
             ctrl_channel: tokio::sync::Mutex::new(None),
+            ctrl_leader_addr: Mutex::new(None),
             owned_tier_vols: Mutex::new(HashSet::new()),
             k8s,
             rt: tokio::runtime::Handle::current(),
         }))
+    }
+
+    fn configured_ctrl_port(&self) -> Option<u16> {
+        let raw = self.cfg.controller_internal_addr.trim();
+        let host_port = raw
+            .strip_prefix("http://")
+            .or_else(|| raw.strip_prefix("https://"))
+            .unwrap_or(raw)
+            .split('/')
+            .next()?;
+        host_port.rsplit_once(':')?.1.parse::<u16>().ok()
+    }
+
+    fn apply_leader_redirect(&self, status: &Status) {
+        if status.code() == tonic::Code::FailedPrecondition {
+            if let Some(val) = status.metadata().get(LEADER_ADDR_HEADER) {
+                if let Ok(s) = val.to_str() {
+                    if let Ok(sock) = s.trim().parse::<std::net::SocketAddr>() {
+                        let expected_port = self.configured_ctrl_port();
+                        if expected_port.is_none() || expected_port == Some(sock.port()) {
+                            *self.ctrl_leader_addr.lock() = Some(sock.to_string());
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        *self.ctrl_leader_addr.lock() = None;
     }
 
     async fn get_ctrl_channel(&self) -> Option<Channel> {
@@ -153,19 +186,28 @@ impl NodeState {
                 return Some(ch.clone());
             }
         }
-        let addr = &self.cfg.controller_internal_addr;
-        let endpoint_url = if addr.starts_with("http://") || addr.starts_with("https://") {
-            addr.clone()
+        let directed = self.ctrl_leader_addr.lock().clone();
+        let target = directed.as_deref().unwrap_or(&self.cfg.controller_internal_addr);
+        let endpoint_url = if target.starts_with("http://") || target.starts_with("https://") {
+            target.to_string()
         } else {
-            format!("http://{}", addr)
+            format!("http://{}", target)
         };
         let ep = Endpoint::from_shared(endpoint_url).ok()?;
-        let ch = ep
+        let ch = match ep
             .connect_timeout(Duration::from_secs(2))
             .timeout(Duration::from_secs(5))
             .connect()
             .await
-            .ok()?;
+        {
+            Ok(ch) => ch,
+            Err(_) => {
+                if directed.is_some() {
+                    *self.ctrl_leader_addr.lock() = None;
+                }
+                return None;
+            }
+        };
         let mut guard = self.ctrl_channel.lock().await;
         *guard = Some(ch.clone());
         Some(ch)
@@ -193,9 +235,13 @@ impl NodeState {
                 let Some(state) = st_weak.upgrade() else {
                     return (0, 0);
                 };
-                // Retry once on FailedPrecondition (hit standby replica) or transient transport errors
-                for attempt in 0..2 {
+                // Retry across brief Controller Leader failover / standby hits with short backoff
+                for &delay_ms in &[50u64, 150, 300, 0] {
                     let Some(ch) = state.get_ctrl_channel().await else {
+                        if delay_ms > 0 {
+                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                            continue;
+                        }
                         return (0, 0);
                     };
                     let mut cli = ArcioInternalClient::new(ch);
@@ -223,8 +269,10 @@ impl NodeState {
                                     | tonic::Code::Unknown
                                     | tonic::Code::DeadlineExceeded
                             ) {
+                                state.apply_leader_redirect(&status);
                                 state.reset_ctrl_channel().await;
-                                if attempt == 0 {
+                                if delay_ms > 0 {
+                                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                                     continue;
                                 }
                             }
@@ -371,8 +419,8 @@ impl NodeState {
         let Ok(mut stream) = std::os::unix::net::UnixStream::connect(sock_path) else {
             return false;
         };
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
         // Verify peer runs as root (UID 0) before accepting handoff descriptors
         if sys::peer_cred_uid(stream.as_raw_fd()).ok() != Some(0) {
@@ -397,8 +445,8 @@ impl NodeState {
             .map(|fd| unsafe { OwnedFd::from_raw_fd(fd) })
             .collect();
 
-        // Support memfd-backed arbitrarily large payload ("MEMFD" marker -> owned_fds[0] is JSON memfd)
-        let payload_bytes = if raw == b"MEMFD" {
+        // Support BOTH V2 multi-batch framed SCM_RIGHTS ("MEMFD_V2") and legacy V1 ("MEMFD" / inline JSON)
+        let (payload, mut all_fds): (HandoffPayload, Vec<Option<OwnedFd>>) = if raw == b"MEMFD_V2" {
             if owned_fds.is_empty() {
                 return false;
             }
@@ -408,38 +456,72 @@ impl NodeState {
             if mf.read_to_end(&mut buf).is_err() {
                 return false;
             }
-            buf
+            let Ok(p) = serde_json::from_slice::<HandoffPayload>(&buf) else {
+                return false;
+            };
+            let Ok(batched_fds) = sys::recv_handoff_fd_batches(stream.as_raw_fd(), p.total_fds)
+            else {
+                tracing::warn!(
+                    expected_fds = p.total_fds,
+                    "failed to receive V2 SCM_RIGHTS FD batches"
+                );
+                return false;
+            };
+            (p, batched_fds.into_iter().map(Some).collect())
         } else {
-            raw
+            let payload_bytes = if raw == b"MEMFD" {
+                if owned_fds.is_empty() {
+                    return false;
+                }
+                let memfd = owned_fds.remove(0);
+                let mut mf = File::from(memfd);
+                let mut buf = Vec::new();
+                if mf.read_to_end(&mut buf).is_err() {
+                    return false;
+                }
+                buf
+            } else {
+                raw
+            };
+            let Ok(p) = serde_json::from_slice::<HandoffPayload>(&payload_bytes) else {
+                return false;
+            };
+            if p.mounts.len() != owned_fds.len() {
+                tracing::warn!(
+                    mounts = p.mounts.len(),
+                    fds = owned_fds.len(),
+                    "legacy SCM_RIGHTS handoff fd count mismatch"
+                );
+                return false;
+            }
+            (p, owned_fds.into_iter().map(Some).collect())
         };
 
-        let Ok(payload) = serde_json::from_slice::<HandoffPayload>(&payload_bytes) else {
-            return false;
-        };
-        if payload.mounts.len() != owned_fds.len() {
-            tracing::warn!(
-                mounts = payload.mounts.len(),
-                fds = owned_fds.len(),
-                "SCM_RIGHTS handoff fd count mismatch"
-            );
-            return false;
-        }
-
-        // Phase 1: rebuild all ArcFs instances BEFORE touching any /dev/fuse fd so a partial failure
-        // leaves the predecessor daemon able to cleanly resume all workers without split-brain.
+        // Phase 1: rebuild all ArcFs instances & restore open FDs/dirs/locks BEFORE touching any
+        // /dev/fuse fd so a partial failure leaves the predecessor able to resume without split-brain.
         let mut prepared = Vec::with_capacity(payload.mounts.len());
         let state_c = self.clone();
-        for (m, fd_owned) in payload.mounts.into_iter().zip(owned_fds.into_iter()) {
+        for (mount_idx, m) in payload.mounts.into_iter().enumerate() {
+            let master_idx = m.master_fd_idx.unwrap_or(mount_idx);
+            let Some(fd_owned) = all_fds.get_mut(master_idx).and_then(|s| s.take()) else {
+                tracing::error!(
+                    vol_id = %m.vol_id,
+                    master_idx,
+                    "aborting SCM_RIGHTS handoff: missing master /dev/fuse fd"
+                );
+                return false;
+            };
+
             let st_w = state_c.clone();
             let warmup_cb = Arc::new(move |vid: String, sub: String| {
                 let _ = st_w.spawn_warmup_trigger(vid, sub, true);
             });
             match ArcFs::new(
                 m.vol_id.clone(),
-                m.vol_meta,
+                m.vol_meta.clone(),
                 self.cfg.node_name.clone(),
                 self.paths.clone(),
-                m.policy,
+                m.policy.clone(),
                 self.cfg.s3.clone(),
                 self.cache.clone(),
                 self.rt.clone(),
@@ -447,9 +529,9 @@ impl NodeState {
                 Some(warmup_cb),
             ) {
                 Ok(fs) => {
-                    let restored_inodes =
-                        fs.inodes
-                            .restore_inodes(&fs.data_root, &fs.trash_root, &m.inodes);
+                    fs.set_writebuf_enabled(self.cfg.writebuf_enabled);
+                    let (restored_inodes, restored_files, restored_dirs) =
+                        fs.restore_from_handoff_state(&m, &mut all_fds);
                     fs.quota.restore_local_deltas(
                         m.baseline_epoch,
                         m.local_deltas[0],
@@ -460,7 +542,17 @@ impl NodeState {
                     );
                     let pd_entry = self.persisted_deltas.lock().get(&fs.vol_meta.vol_uuid).copied();
                     self.seed_summary_on_mount(&fs, pd_entry);
-                    prepared.push((m.vol_id, m.mountpoint, m.sc_params, fs, fd_owned, restored_inodes));
+                    prepared.push((
+                        m.vol_id,
+                        m.mountpoint,
+                        m.sc_params,
+                        m.published_targets,
+                        fs,
+                        fd_owned,
+                        restored_inodes,
+                        restored_files,
+                        restored_dirs,
+                    ));
                 }
                 Err(e) => {
                     tracing::error!(
@@ -474,8 +566,20 @@ impl NodeState {
         }
 
         // Phase 2: spawn worker loops for each handed-off /dev/fuse fd
-        let mut resumed: Vec<(String, Arc<MountedVolume>)> = Vec::with_capacity(prepared.len());
-        for (vol_id, mountpoint, sc_params, fs, fd_owned, restored_inodes) in prepared {
+        let mut resumed: Vec<(String, Arc<MountedVolume>, Vec<PathBuf>)> =
+            Vec::with_capacity(prepared.len());
+        for (
+            vol_id,
+            mountpoint,
+            sc_params,
+            pub_targets,
+            fs,
+            fd_owned,
+            restored_inodes,
+            restored_files,
+            restored_dirs,
+        ) in prepared
+        {
             let raw_fd = fd_owned.into_raw_fd();
             match FuseSession::resume_from_handoff(
                 fs.clone(),
@@ -492,10 +596,13 @@ impl NodeState {
                             staging_path: mountpoint,
                             sc_params,
                         }),
+                        pub_targets,
                     ));
                     tracing::info!(
                         vol_id = %vol_id,
                         restored_inodes,
+                        restored_files,
+                        restored_dirs,
                         "seamlessly resumed FUSE session via authenticated SCM_RIGHTS handoff"
                     );
                 }
@@ -508,7 +615,7 @@ impl NodeState {
                     // Close our dup'd /dev/fuse FD (does NOT unmount; predecessor still holds its FD)
                     unsafe { libc::close(raw_fd) };
                     // Drain any already-started sessions without unmounting and close our dup'd FDs
-                    for (_, mv) in resumed {
+                    for (_, mv, _) in resumed {
                         let (drained_fd, _) =
                             mv.session.lock().drain_for_handoff(mv.sc_params.clone());
                         if drained_fd >= 0 {
@@ -520,7 +627,11 @@ impl NodeState {
             }
         }
 
-        for (vid, mv) in resumed {
+        for (vid, mv, pub_targets) in resumed {
+            if !pub_targets.is_empty() {
+                self.published_targets
+                    .insert(vid.clone(), pub_targets.into_iter().collect());
+            }
             self.mounts.insert(vid, mv);
         }
         let _ = stream.write_all(b"HANDOFF_OK");
@@ -716,6 +827,7 @@ impl Node for ArcioNodeSvc {
             Some(warmup_cb),
         )
         .map_err(|e| Status::internal(format!("ArcFs init failed: {}", e)))?;
+        fs.set_writebuf_enabled(self.state.cfg.writebuf_enabled);
 
         // Restore persisted node deltas + monotonic metric counters + cluster summary totals
         let persisted_entry = self
@@ -1304,31 +1416,33 @@ pub async fn run_node(cfg: NodeConfig) -> Result<()> {
                 let _ho_guard = st_ho.handoff_lock.blocking_write();
                 let mounted: Vec<Arc<MountedVolume>> =
                     st_ho.mounts.iter().map(|e| e.value().clone()).collect();
-                let mut fds: Vec<RawFd> = Vec::with_capacity(mounted.len());
+                let mut fds: Vec<RawFd> = Vec::with_capacity(mounted.len() * 4);
+                let mut pins = HandoffFdPins::default();
                 let mut states = Vec::with_capacity(mounted.len());
                 for mv in &mounted {
+                    let pub_targets: Vec<PathBuf> = st_ho
+                        .published_targets
+                        .get(&mv.fs.vol_id)
+                        .map(|s| s.iter().cloned().collect())
+                        .unwrap_or_default();
                     let mut sess = mv.session.lock();
-                    let (fd, ms) = sess.drain_for_handoff(mv.sc_params.clone());
-                    fds.push(fd);
+                    let ms = sess.drain_for_handoff_v2(
+                        mv.sc_params.clone(),
+                        pub_targets,
+                        &mut fds,
+                        &mut pins,
+                    );
                     states.push(ms);
                 }
-                let payload = HandoffPayload { mounts: states };
+                let total_fds = fds.len();
+                let payload = HandoffPayload {
+                    protocol_version: 2,
+                    total_fds,
+                    mounts: states,
+                };
                 let mut handoff_acked = false;
                 if let Ok(raw) = serde_json::to_vec(&payload) {
-                    // Use memfd when payload is large (> 32 KiB) so 64 KiB recvmsg buffer is NEVER truncated
-                    let send_ok = if raw.len() > 32 * 1024 {
-                        if let Ok(mfd) = sys::memfd_write("arcio_handoff", &raw) {
-                            let mut all_fds = Vec::with_capacity(fds.len() + 1);
-                            all_fds.push(mfd.as_raw_fd());
-                            all_fds.extend_from_slice(&fds);
-                            sys::send_fds(stream.as_raw_fd(), b"MEMFD", &all_fds).is_ok()
-                        } else {
-                            false
-                        }
-                    } else {
-                        sys::send_fds(stream.as_raw_fd(), &raw, &fds).is_ok()
-                    };
-
+                    let send_ok = sys::send_handoff_v2(stream.as_raw_fd(), &raw, &fds).is_ok();
                     if send_ok {
                         let mut ack = [0u8; 16];
                         if let Ok(ack_n) = stream.read(&mut ack) {
@@ -1338,13 +1452,16 @@ pub async fn run_node(cfg: NodeConfig) -> Result<()> {
                         }
                     }
                 }
+                drop(pins);
 
                 if handoff_acked {
                     st_ho.handed_off.store(true, Ordering::Release);
                     st_ho.mounts.clear();
+                    st_ho.published_targets.clear();
                     tracing::info!(
-                        handed_off = fds.len(),
-                        "completed authenticated SCM_RIGHTS handoff to successor arcio-node"
+                        mounts = mounted.len(),
+                        transferred_fds = total_fds,
+                        "completed authenticated V2 SCM_RIGHTS handoff to successor arcio-node"
                     );
                     break;
                 } else {
@@ -1586,8 +1703,12 @@ pub async fn run_node(cfg: NodeConfig) -> Result<()> {
 
             let owned: HashSet<String> = if !st_tier.cfg.controller_internal_addr.is_empty() {
                 let mut claimed_opt: Option<HashSet<String>> = None;
-                for attempt in 0..2 {
+                for &delay_ms in &[50u64, 150, 300, 0] {
                     let Some(ch) = st_tier.get_ctrl_channel().await else {
+                        if delay_ms > 0 {
+                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                            continue;
+                        }
                         break;
                     };
                     let mut cli = ArcioInternalClient::new(ch);
@@ -1613,8 +1734,10 @@ pub async fn run_node(cfg: NodeConfig) -> Result<()> {
                                     | tonic::Code::Unknown
                                     | tonic::Code::DeadlineExceeded
                             ) {
+                                st_tier.apply_leader_redirect(&status);
                                 st_tier.reset_ctrl_channel().await;
-                                if attempt == 0 {
+                                if delay_ms > 0 {
+                                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                                     continue;
                                 }
                             }

@@ -20,9 +20,18 @@ cleanup() {
 }
 trap cleanup EXIT
 
-CTRL_POD=$(kubectl -n "$ARCIO_NS" get pod -l app.kubernetes.io/name=arcio-controller --field-selector=status.phase=Running -o jsonpath='{.items[0].metadata.name}')
+CTRL_POD=""
+for candidate in $(kubectl -n "$ARCIO_NS" get pod -l app.kubernetes.io/name=arcio-controller --field-selector=status.phase=Running -o jsonpath='{.items[*].metadata.name}'); do
+    if kubectl -n "$ARCIO_NS" exec "$candidate" -c arcio-controller -- curl -sf http://127.0.0.1:9108/readyz >/dev/null 2>&1; then
+        CTRL_POD="$candidate"
+        break
+    fi
+done
+if [ -z "$CTRL_POD" ]; then
+    CTRL_POD=$(kubectl -n "$ARCIO_NS" get pod -l app.kubernetes.io/name=arcio-controller --field-selector=status.phase=Running -o jsonpath='{.items[0].metadata.name}')
+fi
 [ -n "$CTRL_POD" ] || fail "arcio-controller pod not found in $ARCIO_NS"
-echo "Using controller pod: $CTRL_POD"
+echo "Using leader controller pod: $CTRL_POD"
 
 step "1. Dynamic CSI Provisioning + pathPattern + Mount"
 cat <<EOF | kubectl -n "$NS" apply -f -

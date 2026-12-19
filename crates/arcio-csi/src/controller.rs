@@ -37,6 +37,8 @@ use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
 pub const INTERNAL_TOKEN_HEADER: &str = "x-arcio-token";
+pub const LEADER_ADDR_HEADER: &str = "x-arcio-leader";
+const LEADER_ADDR_ANNOTATION: &str = "arcio.io/leader-addr";
 const MAX_SLICE_BYTES: i64 = 256 * 1024 * 1024;
 const MAX_SLICE_INODES: i64 = 10_000;
 const LEASE_TTL_MS: u64 = 10_000;
@@ -63,6 +65,8 @@ pub struct ControllerConfig {
     pub flash_root: PathBuf,
     pub namespace: String,
     pub pod_name: String,
+    /// Optional Pod IP:port advertised via Lease annotation so Standby replicas redirect nodes directly to Leader
+    pub advertise_addr: Option<String>,
     pub internal_token: Option<String>,
     pub s3: Option<Arc<S3Client>>,
 }
@@ -85,6 +89,8 @@ pub struct ControllerState {
     pub s3: Option<Arc<S3Client>>,
     pub internal_token: Option<String>,
     pub is_leader: AtomicBool,
+    /// Cached internal gRPC `ip:port` of the current Leader Pod (observed from K8s Lease annotation)
+    pub leader_addr: RwLock<Option<String>>,
     pub summary: RwLock<ClusterSummary>,
     /// Map vol_id -> (namespace, pvc_name, logical_limit, flash_limit, inode_limit)
     pub volume_limits: RwLock<HashMap<String, VolumeLimitInfo>>,
@@ -114,6 +120,7 @@ impl ControllerState {
             s3,
             internal_token: internal_token.filter(|t| !t.is_empty()),
             is_leader: AtomicBool::new(false),
+            leader_addr: RwLock::new(None),
             summary: RwLock::new(initial_summary),
             volume_limits: RwLock::new(HashMap::new()),
             lease_alloc_lock: Mutex::new(()),
@@ -129,6 +136,16 @@ impl ControllerState {
             .entry(vol_id.to_string())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
             .clone()
+    }
+
+    fn not_leader_status(&self) -> Status {
+        let mut status = Status::failed_precondition("controller instance is not leader");
+        if let Some(ref addr) = *self.leader_addr.read() {
+            if let Ok(mv) = addr.parse() {
+                status.metadata_mut().insert(LEADER_ADDR_HEADER, mv);
+            }
+        }
+        status
     }
 
     fn verify_internal_auth<T>(&self, req: &Request<T>) -> Result<(), Status> {
@@ -822,7 +839,7 @@ impl ArcioInternal for ArcioInternalSvc {
     ) -> Result<Response<AllocateQuotaSliceResponse>, Status> {
         self.state.verify_internal_auth(&request)?;
         if !self.state.is_leader.load(Ordering::Acquire) {
-            return Err(Status::failed_precondition("controller instance is not leader"));
+            return Err(self.state.not_leader_status());
         }
         let req = request.into_inner();
         validate_vol_id(&req.volume_id)
@@ -928,7 +945,7 @@ impl ArcioInternal for ArcioInternalSvc {
     ) -> Result<Response<ClaimTieringOwnershipResponse>, Status> {
         self.state.verify_internal_auth(&request)?;
         if !self.state.is_leader.load(Ordering::Acquire) {
-            return Err(Status::failed_precondition("controller instance is not leader"));
+            return Err(self.state.not_leader_status());
         }
         let req = request.into_inner();
         if req.node_id.is_empty() || req.node_id.len() > 253 {
@@ -1051,16 +1068,28 @@ pub async fn run_controller(cfg: ControllerConfig) -> Result<()> {
     let st_k8s = state.clone();
     let ns = cfg.namespace.clone();
     let pod = cfg.pod_name.clone();
+    let adv_addr = cfg.advertise_addr.clone();
     let k8s_lease = k8s_client.clone();
     tokio::spawn(async move {
         let observer = Mutex::new(LeaseObserver::default());
         loop {
+            let mut is_leader = st_k8s.is_leader.load(Ordering::Acquire);
             if let Some(ref c) = k8s_lease {
-                let leader =
-                    try_acquire_k8s_lease(c, &ns, "arcio-controller-leader", &pod, &observer).await;
+                let (leader, observed_leader_addr) = try_acquire_k8s_lease(
+                    c,
+                    &ns,
+                    "arcio-controller-leader",
+                    &pod,
+                    adv_addr.as_deref(),
+                    &observer,
+                )
+                .await;
+                is_leader = leader;
                 st_k8s.is_leader.store(leader, Ordering::Release);
+                *st_k8s.leader_addr.write() = observed_leader_addr;
             }
-            tokio::time::sleep(Duration::from_secs(5)).await;
+            let sleep_secs = if is_leader { 3 } else { 2 };
+            tokio::time::sleep(Duration::from_secs(sleep_secs)).await;
         }
     });
 
@@ -1138,9 +1167,17 @@ pub async fn run_controller(cfg: ControllerConfig) -> Result<()> {
                 get(move || {
                     let s = st_http.clone();
                     async move {
+                        if !s.is_leader.load(Ordering::Acquire) {
+                            return "# TYPE arcio_controller_is_leader gauge\narcio_controller_is_leader 0\n"
+                                .to_string();
+                        }
                         let sum = s.summary.read().clone();
                         let lim = s.volume_limits.read().clone();
-                        render_controller_metrics(&sum, &lim)
+                        let mut out = String::from(
+                            "# TYPE arcio_controller_is_leader gauge\narcio_controller_is_leader 1\n",
+                        );
+                        out.push_str(&render_controller_metrics(&sum, &lim));
+                        out
                     }
                 }),
             );
@@ -1242,6 +1279,9 @@ async fn release_k8s_lease(
                 spec.holder_identity = None;
                 spec.lease_duration_seconds = Some(1);
             }
+            if let Some(ann) = lease.metadata.annotations.as_mut() {
+                ann.remove(LEADER_ADDR_ANNOTATION);
+            }
             let _ = leases
                 .replace(lease_name, &PostParams::default(), &lease)
                 .await;
@@ -1251,19 +1291,21 @@ async fn release_k8s_lease(
 
 /// Safe K8s Lease leader election using optimistic concurrency (`create` / `replace` with `resourceVersion`)
 /// and local monotonic clock expiry tracking (never steals leadership on API errors or clock skew).
+/// Returns `(is_leader, observed_leader_addr)`.
 async fn try_acquire_k8s_lease(
     client: &kube::Client,
     namespace: &str,
     lease_name: &str,
     holder: &str,
+    advertise_addr: Option<&str>,
     observer: &Mutex<LeaseObserver>,
-) -> bool {
+) -> (bool, Option<String>) {
     let leases: Api<Lease> = Api::namespaced(client.clone(), namespace);
     let existing = match leases.get_opt(lease_name).await {
         Ok(opt) => opt,
         Err(e) => {
             tracing::warn!(error = %e, "K8s Lease GET failed; stepping down until APIServer recovers");
-            return false;
+            return (false, None);
         }
     };
 
@@ -1272,10 +1314,21 @@ async fn try_acquire_k8s_lease(
 
     match existing {
         None => {
+            let mut annotations = serde_json::Map::new();
+            if let Some(addr) = advertise_addr.filter(|s| !s.is_empty()) {
+                annotations.insert(
+                    LEADER_ADDR_ANNOTATION.to_string(),
+                    serde_json::Value::String(addr.to_string()),
+                );
+            }
             let new_lease: Lease = match serde_json::from_value(serde_json::json!({
                 "apiVersion": "coordination.k8s.io/v1",
                 "kind": "Lease",
-                "metadata": { "name": lease_name, "namespace": namespace },
+                "metadata": {
+                    "name": lease_name,
+                    "namespace": namespace,
+                    "annotations": annotations,
+                },
                 "spec": {
                     "holderIdentity": holder,
                     "leaseDurationSeconds": lease_dur_secs,
@@ -1283,13 +1336,18 @@ async fn try_acquire_k8s_lease(
                 }
             })) {
                 Ok(l) => l,
-                Err(_) => return false,
+                Err(_) => return (false, None),
             };
             // Atomic create: 409 Conflict guarantees at most one winner
-            leases
+            if leases
                 .create(&PostParams::default(), &new_lease)
                 .await
                 .is_ok()
+            {
+                (true, advertise_addr.map(|s| s.to_string()))
+            } else {
+                (false, None)
+            }
         }
         Some(mut lease) => {
             let cur_holder = lease
@@ -1297,6 +1355,13 @@ async fn try_acquire_k8s_lease(
                 .as_ref()
                 .and_then(|s| s.holder_identity.clone());
             let cur_rv = lease.metadata.resource_version.clone();
+            let observed_addr = lease
+                .metadata
+                .annotations
+                .as_ref()
+                .and_then(|a| a.get(LEADER_ADDR_ANNOTATION))
+                .cloned()
+                .filter(|s| !s.is_empty());
             let dur = lease
                 .spec
                 .as_ref()
@@ -1324,7 +1389,7 @@ async fn try_acquire_k8s_lease(
                 }
             };
             if !can_acquire {
-                return false;
+                return (false, observed_addr);
             }
 
             let renew_micro = k8s_openapi::apimachinery::pkg::apis::meta::v1::MicroTime(now_utc);
@@ -1332,12 +1397,24 @@ async fn try_acquire_k8s_lease(
             spec.holder_identity = Some(holder.to_string());
             spec.lease_duration_seconds = Some(lease_dur_secs);
             spec.renew_time = Some(renew_micro);
+            if let Some(addr) = advertise_addr.filter(|s| !s.is_empty()) {
+                lease
+                    .metadata
+                    .annotations
+                    .get_or_insert_with(Default::default)
+                    .insert(LEADER_ADDR_ANNOTATION.to_string(), addr.to_string());
+            }
 
             // Optimistic concurrency CAS via resourceVersion preserved on `lease.metadata`
-            leases
+            if leases
                 .replace(lease_name, &PostParams::default(), &lease)
                 .await
                 .is_ok()
+            {
+                (true, advertise_addr.map(|s| s.to_string()))
+            } else {
+                (false, observed_addr)
+            }
         }
     }
 }
@@ -1944,6 +2021,53 @@ mod tests {
             .await
             .unwrap();
         assert!(!state.vol_op_locks.contains_key("vol-rwx"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_standby_controller_returns_leader_redirect_header() {
+        let dir = std::env::temp_dir().join(format!("arcio_leader_redir_{}", Uuid::new_v4()));
+        let paths = PoolPaths::new(&dir);
+        let state = ControllerState::new(paths, None, Some("tok".into()));
+        state.is_leader.store(false, Ordering::Release);
+        *state.leader_addr.write() = Some("10.244.1.25:9107".into());
+        let svc = ArcioInternalSvc { state };
+
+        let mut req = Request::new(AllocateQuotaSliceRequest {
+            volume_id: "vol-1".into(),
+            node_id: "node-1".into(),
+            requested_bytes: 1024,
+            requested_inodes: 1,
+        });
+        req.metadata_mut()
+            .insert(INTERNAL_TOKEN_HEADER, "tok".parse().unwrap());
+        let status = svc.allocate_quota_slice(req).await.unwrap_err();
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(
+            status
+                .metadata()
+                .get(LEADER_ADDR_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("10.244.1.25:9107")
+        );
+
+        let mut claim = Request::new(ClaimTieringOwnershipRequest {
+            node_id: "node-1".into(),
+            mounted_volume_ids: vec![],
+        });
+        claim
+            .metadata_mut()
+            .insert(INTERNAL_TOKEN_HEADER, "tok".parse().unwrap());
+        let status2 = svc.claim_tiering_ownership(claim).await.unwrap_err();
+        assert_eq!(status2.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(
+            status2
+                .metadata()
+                .get(LEADER_ADDR_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("10.244.1.25:9107")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

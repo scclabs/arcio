@@ -42,6 +42,7 @@ spec:
             - --handoff-sock=/run/arcio/handoff.sock
             - --fuse-workers={{ .Values.node.fuseWorkers }}
             - --ram-cache-mb={{ .Values.node.ramCacheMb }}
+            - --writebuf-enabled={{ if kindIs "bool" .Values.node.writeBufEnabled }}{{ .Values.node.writeBufEnabled }}{{ else }}true{{ end }}
             {{- if .Values.node.nvmeL2CacheDir }}
             - --nvme-l2-dir=/var/lib/arcio/nvme-cache
             - --nvme-l2-gb={{ .Values.node.nvmeL2CacheGb }}
@@ -138,9 +139,9 @@ spec:
             httpGet:
               path: /healthz
               port: 9809
-            initialDelaySeconds: 10
-            periodSeconds: 5
-            failureThreshold: 3
+            initialDelaySeconds: 5
+            periodSeconds: 2
+            failureThreshold: 2
           volumeMounts:
             - name: plugin-dir
               mountPath: /csi

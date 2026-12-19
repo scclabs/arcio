@@ -704,7 +704,23 @@ pub fn try_ofd_lock(fd: RawFd, lock_type: i16) -> Result<(), i32> {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+pub fn try_ofd_lock(fd: RawFd, lock_type: i16) -> Result<(), i32> {
+    let op = match lock_type as libc::c_short {
+        libc::F_RDLCK => libc::LOCK_SH | libc::LOCK_NB,
+        libc::F_WRLCK => libc::LOCK_EX | libc::LOCK_NB,
+        libc::F_UNLCK => libc::LOCK_UN | libc::LOCK_NB,
+        _ => return Err(libc::EINVAL),
+    };
+    let ret = unsafe { libc::flock(fd, op) };
+    if ret == 0 {
+        Ok(())
+    } else {
+        Err(last_errno())
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn try_ofd_lock(_fd: RawFd, _lock_type: i16) -> Result<(), i32> {
     Ok(())
 }
@@ -1237,8 +1253,11 @@ pub fn peer_cred_uid(sock: RawFd) -> io::Result<u32> {
     }
 }
 
-/// Send data + file descriptors over a Unix domain socket via SCM_RIGHTS (for zero-downtime hot upgrade)
-#[cfg(target_os = "linux")]
+/// Maximum FDs transferred per `sendmsg(SCM_RIGHTS)` batch (safely under Linux `SCM_MAX_FD` = 253).
+pub const HANDOFF_FD_BATCH_SIZE: usize = 200;
+
+/// Send data + file descriptors over a Unix domain socket via SCM_RIGHTS (for zero-downtime hot upgrade).
+#[cfg(unix)]
 pub fn send_fds(sock: RawFd, payload: &[u8], fds: &[RawFd]) -> io::Result<()> {
     let iov = libc::iovec {
         iov_base: payload.as_ptr() as *mut libc::c_void,
@@ -1249,7 +1268,7 @@ pub fn send_fds(sock: RawFd, payload: &[u8], fds: &[RawFd]) -> io::Result<()> {
     let mut cbuf = vec![0u64; cmsg_space.div_ceil(std::mem::size_of::<u64>())];
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = &iov as *const libc::iovec as *mut libc::iovec;
-    msg.msg_iovlen = 1;
+    msg.msg_iovlen = 1 as _;
     if !fds.is_empty() {
         msg.msg_control = cbuf.as_mut_ptr() as *mut libc::c_void;
         msg.msg_controllen = cmsg_space as _;
@@ -1271,8 +1290,13 @@ pub fn send_fds(sock: RawFd, payload: &[u8], fds: &[RawFd]) -> io::Result<()> {
             );
         }
     }
+    #[cfg(target_os = "linux")]
+    let send_flags = libc::MSG_NOSIGNAL;
+    #[cfg(not(target_os = "linux"))]
+    let send_flags = 0;
+
     let n = loop {
-        let r = unsafe { libc::sendmsg(sock, &msg, libc::MSG_NOSIGNAL) };
+        let r = unsafe { libc::sendmsg(sock, &msg, send_flags) };
         if r < 0 && last_errno() == libc::EINTR {
             continue;
         }
@@ -1290,12 +1314,12 @@ pub fn send_fds(sock: RawFd, payload: &[u8], fds: &[RawFd]) -> io::Result<()> {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(unix))]
 pub fn send_fds(_sock: RawFd, _payload: &[u8], _fds: &[RawFd]) -> io::Result<()> {
     Err(io::Error::from_raw_os_error(libc::ENOSYS))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub fn recv_fds(sock: RawFd, max_fds: usize) -> io::Result<(Vec<u8>, Vec<RawFd>)> {
     let mut data = vec![0u8; 65536];
     let mut iov = libc::iovec {
@@ -1308,12 +1332,17 @@ pub fn recv_fds(sock: RawFd, max_fds: usize) -> io::Result<(Vec<u8>, Vec<RawFd>)
     let mut cbuf = vec![0u64; cmsg_space.div_ceil(std::mem::size_of::<u64>())];
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = &mut iov;
-    msg.msg_iovlen = 1;
+    msg.msg_iovlen = 1 as _;
     msg.msg_control = cbuf.as_mut_ptr() as *mut libc::c_void;
     msg.msg_controllen = cmsg_space as _;
 
+    #[cfg(target_os = "linux")]
+    let recv_flags = libc::MSG_CMSG_CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    let recv_flags = 0;
+
     let n = loop {
-        let r = unsafe { libc::recvmsg(sock, &mut msg, libc::MSG_CMSG_CLOEXEC) };
+        let r = unsafe { libc::recvmsg(sock, &mut msg, recv_flags) };
         if r < 0 && last_errno() == libc::EINTR {
             continue;
         }
@@ -1332,7 +1361,12 @@ pub fn recv_fds(sock: RawFd, max_fds: usize) -> io::Result<(Vec<u8>, Vec<RawFd>)
                 let count = len / std::mem::size_of::<RawFd>();
                 let ptr = libc::CMSG_DATA(cmsg) as *const RawFd;
                 for i in 0..count {
-                    fds.push(std::ptr::read_unaligned(ptr.add(i)));
+                    let fd = std::ptr::read_unaligned(ptr.add(i));
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        let _ = libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                    }
+                    fds.push(fd);
                 }
             }
             cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
@@ -1350,9 +1384,135 @@ pub fn recv_fds(sock: RawFd, max_fds: usize) -> io::Result<(Vec<u8>, Vec<RawFd>)
     Ok((data, fds))
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(unix))]
 pub fn recv_fds(_sock: RawFd, _max_fds: usize) -> io::Result<(Vec<u8>, Vec<RawFd>)> {
     Err(io::Error::from_raw_os_error(libc::ENOSYS))
+}
+
+#[cfg(unix)]
+fn write_exact_fd(sock: RawFd, buf: &[u8]) -> io::Result<()> {
+    let mut off = 0;
+    while off < buf.len() {
+        #[cfg(target_os = "linux")]
+        let n = unsafe {
+            libc::send(
+                sock,
+                buf[off..].as_ptr() as *const libc::c_void,
+                buf.len() - off,
+                libc::MSG_NOSIGNAL,
+            )
+        };
+        #[cfg(not(target_os = "linux"))]
+        let n = unsafe {
+            libc::write(
+                sock,
+                buf[off..].as_ptr() as *const libc::c_void,
+                buf.len() - off,
+            )
+        };
+        if n < 0 {
+            let e = last_errno();
+            if e == libc::EINTR {
+                continue;
+            }
+            return Err(io::Error::from_raw_os_error(e));
+        }
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "EOF writing handoff ack",
+            ));
+        }
+        off += n as usize;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn read_exact_fd(sock: RawFd, buf: &mut [u8]) -> io::Result<()> {
+    let mut off = 0;
+    while off < buf.len() {
+        let n = unsafe {
+            libc::read(
+                sock,
+                buf[off..].as_mut_ptr() as *mut libc::c_void,
+                buf.len() - off,
+            )
+        };
+        if n < 0 {
+            let e = last_errno();
+            if e == libc::EINTR {
+                continue;
+            }
+            return Err(io::Error::from_raw_os_error(e));
+        }
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "EOF reading handoff ack",
+            ));
+        }
+        off += n as usize;
+    }
+    Ok(())
+}
+
+/// Framed multi-batch V2 handoff sender: transfers arbitrarily large JSON metadata via memfd
+/// followed by arbitrarily many FDs in `HANDOFF_FD_BATCH_SIZE` SCM_RIGHTS chunks with per-batch ACKs.
+#[cfg(unix)]
+pub fn send_handoff_v2(sock: RawFd, payload_json: &[u8], fds: &[RawFd]) -> io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    let mfd = memfd_write("arcio_handoff", payload_json)?;
+    send_fds(sock, b"MEMFD_V2", &[mfd.as_raw_fd()])?;
+    let mut ack = [0u8; 2];
+    read_exact_fd(sock, &mut ack)?;
+    if &ack != b"OK" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected handoff metadata ack",
+        ));
+    }
+    for chunk in fds.chunks(HANDOFF_FD_BATCH_SIZE) {
+        send_fds(sock, b"FDS", chunk)?;
+        read_exact_fd(sock, &mut ack)?;
+        if &ack != b"OK" {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected handoff fd batch ack",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Receive remaining V2 FD batches after receiving `MEMFD_V2` header frame.
+#[cfg(unix)]
+pub fn recv_handoff_fd_batches(sock: RawFd, total_fds: usize) -> io::Result<Vec<OwnedFd>> {
+    write_exact_fd(sock, b"OK")?;
+    let mut all_fds = Vec::with_capacity(total_fds);
+    while all_fds.len() < total_fds {
+        let want = (total_fds - all_fds.len()).min(HANDOFF_FD_BATCH_SIZE);
+        let (tag, raw_fds) = recv_fds(sock, want.max(1) + 4)?;
+        let owned_batch: Vec<OwnedFd> = raw_fds
+            .into_iter()
+            .map(|fd| unsafe { OwnedFd::from_raw_fd(fd) })
+            .collect();
+        if tag != b"FDS" || owned_batch.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid or empty SCM_RIGHTS fd batch frame",
+            ));
+        }
+        all_fds.extend(owned_batch);
+        if all_fds.len() > total_fds {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "received more FDs than declared in handoff payload",
+            ));
+        }
+        write_exact_fd(sock, b"OK")?;
+    }
+    Ok(all_fds)
 }
 
 #[cfg(target_os = "linux")]
@@ -1364,6 +1524,40 @@ pub fn memfd_write(name: &str, data: &[u8]) -> io::Result<OwnedFd> {
         return Err(io::Error::last_os_error());
     }
     let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    write_all_and_rewind(&owned, data)?;
+    Ok(owned)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+pub fn memfd_write(name: &str, data: &[u8]) -> io::Result<OwnedFd> {
+    use std::os::unix::ffi::OsStrExt;
+    let tmp = std::env::temp_dir().join(format!(
+        "{}_{}_{}",
+        name,
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let cpath = CString::new(tmp.as_os_str().as_bytes())?;
+    let fd = unsafe {
+        libc::open(
+            cpath.as_ptr(),
+            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
+            0o600,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    unsafe { libc::unlink(cpath.as_ptr()) };
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    write_all_and_rewind(&owned, data)?;
+    Ok(owned)
+}
+
+#[cfg(unix)]
+fn write_all_and_rewind(owned: &OwnedFd, data: &[u8]) -> io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    let fd = owned.as_raw_fd();
     let mut off = 0;
     while off < data.len() {
         let n = unsafe {
@@ -1389,10 +1583,10 @@ pub fn memfd_write(name: &str, data: &[u8]) -> io::Result<OwnedFd> {
         off += n as usize;
     }
     unsafe { libc::lseek(fd, 0, libc::SEEK_SET) };
-    Ok(owned)
+    Ok(())
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(unix))]
 pub fn memfd_write(_name: &str, _data: &[u8]) -> io::Result<OwnedFd> {
     Err(io::Error::from_raw_os_error(libc::ENOSYS))
 }

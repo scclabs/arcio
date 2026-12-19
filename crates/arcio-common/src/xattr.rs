@@ -1,5 +1,6 @@
 use crate::paths::validate_relative_subpath;
 use anyhow::{anyhow, bail, Result};
+use serde::{Deserialize, Serialize};
 
 pub const XATTR_TIER: &str = "user.arc.tier";
 pub const XATTR_PIN: &str = "user.arc.pin";
@@ -9,7 +10,7 @@ pub const XATTR_WARMUP: &str = "user.arc.warmup";
 /// Maximum supported logical file size (16 TiB, aligned with ext4/POSIX cap in FUSE setattr)
 const MAX_TIER_FILE_SIZE: u64 = 16u64 << 40;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TierSpec {
     /// Small file packed inside an uncompressed 64MiB .tar object managed by ArcIO
     Pack {
