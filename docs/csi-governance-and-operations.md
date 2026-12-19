@@ -10,7 +10,7 @@ ArcIO 编译为单一轻量 Rust 二进制 `arcd`（辅以运维工具 `arcctl`�
 
 ### 1.1 核心组件职责
 
-1. **`arcio-controller`（Deployment，1~2 副本，原生 K8s `Lease` 选主，零底层文件锁依赖）**：
+1. **`arcio-controller`（Deployment，1\~2 副本，原生 K8s `Lease` 选主，零底层文件锁依赖）**：
    * 集成标准 `csi-provisioner` 与 `csi-resizer` Sidecar，处理 `CreateVolume`、`DeleteVolume` 与 `ControllerExpandVolume`；
    * 每 `2 秒` 读取各节点 `node_*.slot` 生成全局用量快照 `cluster_summary.bin`，并为每个挂载中的 RWX PVC 指派**唯一冷化责任节点（Single Tiering Owner）**；
    * 提供轻量内存 gRPC 额度批领接口（`AllocateQuotaSlice`），供使用率进入 `>= 95%` 最后收紧阶段的 RWX 节点毫秒级申请小块配额（彻底取代易卡死的跨机 NAS `fcntl` 文件锁）；
