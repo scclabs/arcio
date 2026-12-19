@@ -25,7 +25,9 @@ const MAX_INMEM_STRIPED_READ: u64 = 64 * 1024 * 1024;
 const STREAM_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_RETRY_ATTEMPTS: usize = 3;
 const MAX_S3_PARTS: u64 = 9_500;
+const MAX_S3_PART_BYTES: usize = 2 * 1024 * 1024 * 1024; // 2 GiB (covers 16 TiB within 9,500 parts)
 const MAX_VOL_SEM_ENTRIES: usize = 1024;
+const MAX_LIST_PAGES: usize = 100_000;
 
 #[derive(Clone)]
 pub struct S3Config {
@@ -132,6 +134,7 @@ impl S3Client {
         let mut clients = Vec::with_capacity(8);
         for _ in 0..8 {
             let mut builder = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
                 .pool_max_idle_per_host(32)
                 .connect_timeout(Duration::from_secs(5))
                 .timeout(Duration::from_secs(cfg.request_timeout_secs.max(10)))
@@ -239,14 +242,15 @@ impl S3Client {
         query: &str,
     ) -> Result<(String, String, String)> {
         validate_s3_bucket_name(bucket)?;
-        if key.split('/').any(|seg| seg == "..") {
-            bail!("S3 key must not contain '..' segment");
+        if key.split('/').any(|seg| seg == ".." || seg == ".") {
+            bail!("S3 key must not contain '.' or '..' segment");
         }
         let scheme = self.endpoint_url.scheme();
         let host_base = self
             .endpoint_url
             .host_str()
-            .ok_or_else(|| anyhow!("missing host in S3 endpoint"))?;
+            .ok_or_else(|| anyhow!("missing host in S3 endpoint"))?
+            .to_ascii_lowercase();
         let port_str = self
             .endpoint_url
             .port()
@@ -268,7 +272,7 @@ impl S3Client {
             };
             Ok((url, host, uri))
         } else {
-            let host = format!("{}.{}{}", bucket, host_base, port_str);
+            let host = format!("{}.{}{}", bucket.to_ascii_lowercase(), host_base, port_str);
             let uri = format!("/{}", encoded_key);
             let url = if query.is_empty() {
                 format!("{}://{}{}", scheme, host, uri)
@@ -393,7 +397,9 @@ impl S3Client {
         bail!("S3 PUT {} exhausted retries", full_key)
     }
 
-    /// Multipart upload for large cold files (>= 16MiB) with dynamic part sizing and guaranteed abort on any error.
+    /// Multipart upload for large cold files (>= 16MiB) with dynamic part sizing, exact byte-count
+    /// validation, retry on Initiate/UploadPart/Complete/Abort, XML `<Error>` inspection on HTTP 200,
+    /// and guaranteed abort on any error.
     pub async fn put_large_file(
         &self,
         vol_id: &str,
@@ -401,41 +407,80 @@ impl S3Client {
         file_path: &std::path::Path,
         file_size: u64,
     ) -> Result<u64> {
+        use tokio::io::AsyncReadExt;
         let full_key = self.scoped_key(key)?;
         if file_size <= 32 * 1024 * 1024 {
             let meta = tokio::fs::metadata(file_path).await?;
             if meta.len() <= 32 * 1024 * 1024 {
-                let buf = tokio::fs::read(file_path).await?;
+                let f = tokio::fs::File::open(file_path).await?;
+                let mut buf = Vec::with_capacity(file_size as usize);
+                // Cap read at 32 MiB + 1 to prevent unbounded memory if file grows concurrently
+                f.take(32 * 1024 * 1024 + 1).read_to_end(&mut buf).await?;
+                if buf.len() as u64 != file_size {
+                    bail!(
+                        "file size changed during small single-PUT upload (expected {}, read {})",
+                        file_size,
+                        buf.len()
+                    );
+                }
                 let csum = xxhash_rust::xxh3::xxh3_64(&buf);
                 self.put_object(vol_id, &full_key, Bytes::from(buf)).await?;
                 return Ok(csum);
             }
         }
 
+        let max_supported = (MAX_S3_PART_BYTES as u64).saturating_mul(10_000);
+        if file_size > max_supported {
+            bail!(
+                "file size {} exceeds maximum multipart upload capacity {}",
+                file_size,
+                max_supported
+            );
+        }
+
         let _permits = self.acquire_permits(vol_id).await?;
-        // 1. InitiateMultipartUpload
+        // 1. InitiateMultipartUpload with bounded retry
         let query = "uploads=";
         let (url, host, uri) = self.build_url_and_uri(&self.cfg.bucket, &full_key, query)?;
         let empty_hash = hex::encode(Sha256::digest(b""));
-        let headers = self.sign_headers("POST", &host, &uri, query, &empty_hash, &[])?;
-        let resp = self
-            .pick_client()
-            .post(&url)
-            .headers(headers)
-            .send()
-            .await?;
-        if !resp.status().is_success() {
-            let st = resp.status();
-            let txt = resp.text().await.unwrap_or_default();
-            bail!(
-                "S3 InitiateMultipartUpload {} failed: {} {}",
-                full_key,
-                st,
-                txt
-            );
+        let mut init_xml = None;
+        for attempt in 0..MAX_RETRY_ATTEMPTS {
+            let headers = self.sign_headers("POST", &host, &uri, query, &empty_hash, &[])?;
+            match self.pick_client().post(&url).headers(headers).send().await {
+                Ok(resp) if resp.status().is_success() => match resp.text().await {
+                    Ok(xml) => {
+                        init_xml = Some(xml);
+                        break;
+                    }
+                    Err(_) if attempt + 1 < MAX_RETRY_ATTEMPTS => {
+                        retry_backoff(attempt).await;
+                    }
+                    Err(e) => return Err(e.into()),
+                },
+                Ok(resp)
+                    if is_retryable_status(resp.status()) && attempt + 1 < MAX_RETRY_ATTEMPTS =>
+                {
+                    retry_backoff(attempt).await;
+                }
+                Ok(resp) => {
+                    let st = resp.status();
+                    let txt = resp.text().await.unwrap_or_default();
+                    bail!(
+                        "S3 InitiateMultipartUpload {} failed: {} {}",
+                        full_key,
+                        st,
+                        txt
+                    );
+                }
+                Err(_) if attempt + 1 < MAX_RETRY_ATTEMPTS => {
+                    retry_backoff(attempt).await;
+                }
+                Err(e) => return Err(e.into()),
+            }
         }
-        let xml = resp.text().await?;
-        let upload_id = extract_xml_tag(&xml, "UploadId")
+        let xml = init_xml
+            .ok_or_else(|| anyhow!("S3 InitiateMultipartUpload {} exhausted retries", full_key))?;
+        let upload_id = extract_xml_tag_strict(&xml, "UploadId")?
             .ok_or_else(|| anyhow!("missing UploadId in S3 response"))?;
 
         // Run part uploads + completion inside a helper so ANY error aborts the multipart upload cleanly
@@ -443,7 +488,14 @@ impl S3Client {
             .upload_multipart_parts_and_complete(&full_key, &upload_id, file_path, file_size)
             .await;
         if upload_res.is_err() {
-            let _ = self.abort_multipart(&full_key, &upload_id).await;
+            if let Err(abort_err) = self.abort_multipart(&full_key, &upload_id).await {
+                tracing::warn!(
+                    key = %full_key,
+                    upload_id = %upload_id,
+                    error = %abort_err,
+                    "S3 AbortMultipartUpload failed after upload error"
+                );
+            }
         }
         upload_res
     }
@@ -458,16 +510,25 @@ impl S3Client {
         use tokio::io::AsyncReadExt;
         let mut f = tokio::fs::File::open(file_path).await?;
         let actual_size = f.metadata().await?.len().max(file_size);
-        // Scale part size dynamically so files > 150 GiB stay within S3's 10,000-part limit
+        let max_supported = (MAX_S3_PART_BYTES as u64).saturating_mul(10_000);
+        if actual_size > max_supported {
+            bail!(
+                "file size {} exceeds maximum multipart upload capacity {}",
+                actual_size,
+                max_supported
+            );
+        }
+        // Scale part size dynamically so files up to 16 TiB stay within S3's 10,000-part limit
         let part_size: usize = (actual_size.div_ceil(MAX_S3_PARTS) as usize)
-            .clamp(16 * 1024 * 1024, 512 * 1024 * 1024);
+            .clamp(16 * 1024 * 1024, MAX_S3_PART_BYTES);
 
         let mut hasher = xxhash_rust::xxh3::Xxh3::new();
         let mut part_num: u32 = 1;
         let mut etags: Vec<(u32, String)> = Vec::new();
-        let mut buf = vec![0u8; part_size];
+        let mut total_uploaded = 0u64;
 
         loop {
+            let mut buf = vec![0u8; part_size];
             let mut filled = 0;
             while filled < part_size {
                 let n = f.read(&mut buf[filled..]).await?;
@@ -479,11 +540,20 @@ impl S3Client {
             if filled == 0 {
                 break;
             }
+            total_uploaded = total_uploaded.saturating_add(filled as u64);
+            if total_uploaded > file_size {
+                bail!(
+                    "file grew during multipart upload (expected {}, read >= {})",
+                    file_size,
+                    total_uploaded
+                );
+            }
             if part_num > 10_000 {
                 bail!("S3 multipart upload exceeded 10,000 parts");
             }
-            hasher.update(&buf[..filled]);
-            let part_bytes = Bytes::copy_from_slice(&buf[..filled]);
+            buf.truncate(filled);
+            hasher.update(&buf);
+            let part_bytes = Bytes::from(buf);
             let pq = format!(
                 "partNumber={}&uploadId={}",
                 part_num,
@@ -540,8 +610,15 @@ impl S3Client {
         if etags.is_empty() {
             bail!("cannot complete empty multipart upload for {}", full_key);
         }
+        if total_uploaded != file_size {
+            bail!(
+                "file size mismatch during multipart upload (expected {}, uploaded {})",
+                file_size,
+                total_uploaded
+            );
+        }
 
-        // CompleteMultipartUpload with XML-escaped ETags
+        // CompleteMultipartUpload with XML-escaped ETags, bounded retries, and HTTP 200 XML <Error> check
         let mut body = String::from("<CompleteMultipartUpload>");
         for (pn, etag) in &etags {
             body.push_str(&format!(
@@ -554,34 +631,96 @@ impl S3Client {
         let cq = format!("uploadId={}", urlencoding::encode(upload_id));
         let (curl, chost, curi) = self.build_url_and_uri(&self.cfg.bucket, full_key, &cq)?;
         let chash = hex::encode(Sha256::digest(body.as_bytes()));
-        let chdrs = self.sign_headers("POST", &chost, &curi, &cq, &chash, &[])?;
-        let cresp = self
-            .pick_client()
-            .post(&curl)
-            .headers(chdrs)
-            .body(body)
-            .send()
-            .await?;
-        if !cresp.status().is_success() {
-            let st = cresp.status();
-            let txt = cresp.text().await.unwrap_or_default();
-            bail!(
-                "S3 CompleteMultipartUpload {} failed: {} {}",
-                full_key,
-                st,
-                txt
-            );
+
+        for attempt in 0..MAX_RETRY_ATTEMPTS {
+            let chdrs = self.sign_headers("POST", &chost, &curi, &cq, &chash, &[])?;
+            match self
+                .pick_client()
+                .post(&curl)
+                .headers(chdrs)
+                .body(body.clone())
+                .send()
+                .await
+            {
+                Ok(cresp) if cresp.status().is_success() => {
+                    let cxml = match cresp.text().await {
+                        Ok(t) => t,
+                        Err(_) if attempt + 1 < MAX_RETRY_ATTEMPTS => {
+                            retry_backoff(attempt).await;
+                            continue;
+                        }
+                        Err(e) => return Err(e.into()),
+                    };
+                    match verify_complete_multipart_xml(&cxml) {
+                        Ok(()) => return Ok(hasher.digest()),
+                        Err(e) if attempt + 1 < MAX_RETRY_ATTEMPTS => {
+                            tracing::warn!(
+                                key = %full_key,
+                                attempt,
+                                error = %e,
+                                "S3 CompleteMultipartUpload returned error in 200 OK body; retrying"
+                            );
+                            retry_backoff(attempt).await;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(cresp)
+                    if is_retryable_status(cresp.status()) && attempt + 1 < MAX_RETRY_ATTEMPTS =>
+                {
+                    retry_backoff(attempt).await;
+                }
+                Ok(cresp) => {
+                    let st = cresp.status();
+                    let txt = cresp.text().await.unwrap_or_default();
+                    bail!(
+                        "S3 CompleteMultipartUpload {} failed: {} {}",
+                        full_key,
+                        st,
+                        txt
+                    );
+                }
+                Err(_) if attempt + 1 < MAX_RETRY_ATTEMPTS => {
+                    retry_backoff(attempt).await;
+                }
+                Err(e) => return Err(e.into()),
+            }
         }
-        Ok(hasher.digest())
+        bail!(
+            "S3 CompleteMultipartUpload {} exhausted retries",
+            full_key
+        )
     }
 
     async fn abort_multipart(&self, full_key: &str, upload_id: &str) -> Result<()> {
         let q = format!("uploadId={}", urlencoding::encode(upload_id));
         let (url, host, uri) = self.build_url_and_uri(&self.cfg.bucket, full_key, &q)?;
         let empty_hash = hex::encode(Sha256::digest(b""));
-        let hdrs = self.sign_headers("DELETE", &host, &uri, &q, &empty_hash, &[])?;
-        let _ = self.pick_client().delete(&url).headers(hdrs).send().await;
-        Ok(())
+        for attempt in 0..MAX_RETRY_ATTEMPTS {
+            let hdrs = self.sign_headers("DELETE", &host, &uri, &q, &empty_hash, &[])?;
+            match self.pick_client().delete(&url).headers(hdrs).send().await {
+                Ok(resp)
+                    if resp.status().is_success() || resp.status() == StatusCode::NOT_FOUND =>
+                {
+                    return Ok(());
+                }
+                Ok(resp)
+                    if is_retryable_status(resp.status()) && attempt + 1 < MAX_RETRY_ATTEMPTS =>
+                {
+                    retry_backoff(attempt).await;
+                }
+                Ok(resp) => {
+                    let st = resp.status();
+                    let txt = resp.text().await.unwrap_or_default();
+                    bail!("S3 AbortMultipartUpload {} failed: {} {}", full_key, st, txt);
+                }
+                Err(_) if attempt + 1 < MAX_RETRY_ATTEMPTS => {
+                    retry_backoff(attempt).await;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        bail!("S3 AbortMultipartUpload {} exhausted retries", full_key)
     }
 
     pub async fn get_object(&self, vol_id: &str, key: &str) -> Result<Bytes> {
@@ -600,28 +739,55 @@ impl S3Client {
         full_key: &str,
     ) -> Result<Bytes> {
         const STRIPE_BYTES: u64 = 8 * 1024 * 1024;
+        const MAX_INMEM_OBJECT_BYTES: u64 = 256 * 1024 * 1024;
         let (first, total_opt) = self
             .get_range_with_total(vol_id, bucket, full_key, 0, STRIPE_BYTES - 1)
             .await?;
         let first_len = first.len() as u64;
         let Some(total) = total_opt else {
-            return Ok(first);
-        };
-        if total <= first_len || total > 256 * 1024 * 1024 {
-            if total <= first_len {
-                return Ok(first);
-            }
+            // 206 response without parseable Content-Range total: fall back to full un-striped GET
+            // so we NEVER silently truncate a multi-stripe object to 8 MiB!
             return self.get_range_raw(vol_id, bucket, full_key, None).await;
+        };
+        if total > MAX_INMEM_OBJECT_BYTES {
+            bail!(
+                "in-memory S3 get_object {}/{} size {} exceeds {} byte cap",
+                bucket,
+                full_key,
+                total,
+                MAX_INMEM_OBJECT_BYTES
+            );
+        }
+        if total <= first_len {
+            if first_len > total {
+                return Ok(first.slice(..total as usize));
+            }
+            return Ok(first);
         }
         let mut ranges = Vec::new();
         let mut cur = first_len;
         while cur < total {
             let chunk = (total - cur).min(STRIPE_BYTES);
-            ranges.push((cur, cur + chunk - 1));
+            ranges.push((cur, cur + chunk - 1, chunk as usize));
             cur += chunk;
         }
         let mut s = stream::iter(ranges)
-            .map(|(start, end)| self.get_range_raw(vol_id, bucket, full_key, Some((start, end))))
+            .map(|(start, end, exp_len)| async move {
+                let p = self
+                    .get_range_raw(vol_id, bucket, full_key, Some((start, end)))
+                    .await?;
+                if p.len() != exp_len {
+                    bail!(
+                        "S3 striped GET {}/{} short stripe at {}: got {} bytes, expected {}",
+                        bucket,
+                        full_key,
+                        start,
+                        p.len(),
+                        exp_len
+                    );
+                }
+                Ok::<Bytes, anyhow::Error>(p)
+            })
             .buffered(8);
 
         let mut out = Vec::with_capacity(total as usize);
@@ -629,6 +795,15 @@ impl S3Client {
         while let Some(part) = s.next().await {
             let p = part?;
             out.extend_from_slice(&p);
+        }
+        if out.len() as u64 != total {
+            bail!(
+                "S3 striped GET {}/{} length mismatch: got {}, expected {}",
+                bucket,
+                full_key,
+                out.len(),
+                total
+            );
         }
         Ok(Bytes::from(out))
     }
@@ -663,7 +838,14 @@ impl S3Client {
                         .and_then(|v| v.to_str().ok())
                         .and_then(|s| s.rsplit('/').next())
                         .and_then(|t| t.trim().parse::<u64>().ok());
-                    let bytes = resp.bytes().await?;
+                    let bytes = match resp.bytes().await {
+                        Ok(b) => b,
+                        Err(_) if attempt + 1 < MAX_RETRY_ATTEMPTS => {
+                            retry_backoff(attempt).await;
+                            continue;
+                        }
+                        Err(e) => return Err(e.into()),
+                    };
                     if st == StatusCode::OK {
                         let len = bytes.len() as u64;
                         return Ok((bytes, Some(len)));
@@ -762,25 +944,49 @@ impl S3Client {
         let mut cur = start_offset;
         while cur < end_limit {
             let chunk = (end_limit - cur).min(STREAM_CHUNK_BYTES);
-            chunks.push((cur, cur + chunk - 1));
+            chunks.push((cur, cur + chunk - 1, chunk as usize));
             cur += chunk;
         }
 
         // Preserve exact chunk order with bounded concurrency of 4 (<= 16 MiB in flight)
         let mut s = stream::iter(chunks)
-            .map(|(start, end)| {
+            .map(|(start, end, exp_len)| {
                 let b = bucket.clone();
                 let k = full_key.clone();
                 let vid = vol_id.to_string();
-                async move { self.get_range_raw(&vid, &b, &k, Some((start, end))).await }
+                async move {
+                    let bytes = self.get_range_raw(&vid, &b, &k, Some((start, end))).await?;
+                    if bytes.len() != exp_len {
+                        bail!(
+                            "S3 streaming download {}/{} short chunk at {}: got {} bytes, expected {}",
+                            b,
+                            k,
+                            start,
+                            bytes.len(),
+                            exp_len
+                        );
+                    }
+                    Ok::<Bytes, anyhow::Error>(bytes)
+                }
             })
             .buffered(4);
 
         let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+        let mut written_total = 0u64;
         while let Some(res) = s.next().await {
             let bytes = res?;
             hasher.update(&bytes);
             writer.write_all(&bytes)?;
+            written_total = written_total.saturating_add(bytes.len() as u64);
+        }
+        if written_total != total_len {
+            bail!(
+                "S3 streaming download {}/{} length mismatch: got {}, expected {}",
+                bucket,
+                full_key,
+                written_total,
+                total_len
+            );
         }
         Ok(hasher.digest())
     }
@@ -807,17 +1013,41 @@ impl S3Client {
         let mut cur = offset;
         while cur < limit {
             let chunk = (limit - cur).min(STREAM_CHUNK_BYTES);
-            ranges.push((cur, cur + chunk - 1));
+            ranges.push((cur, cur + chunk - 1, chunk as usize));
             cur += chunk;
         }
         let mut s = stream::iter(ranges)
-            .map(|(start, end)| self.get_range_raw(vol_id, bucket, key, Some((start, end))))
+            .map(|(start, end, exp_len)| async move {
+                let p = self
+                    .get_range_raw(vol_id, bucket, key, Some((start, end)))
+                    .await?;
+                if p.len() != exp_len {
+                    bail!(
+                        "S3 striped range GET {}/{} short stripe at {}: got {} bytes, expected {}",
+                        bucket,
+                        key,
+                        start,
+                        p.len(),
+                        exp_len
+                    );
+                }
+                Ok::<Bytes, anyhow::Error>(p)
+            })
             .buffered(4);
 
         let mut out = Vec::with_capacity(len as usize);
         while let Some(part) = s.next().await {
             let p = part?;
             out.extend_from_slice(&p);
+        }
+        if out.len() as u64 != len {
+            bail!(
+                "S3 striped range GET {}/{} length mismatch: got {}, expected {}",
+                bucket,
+                key,
+                out.len(),
+                len
+            );
         }
         Ok(Bytes::from(out))
     }
@@ -858,7 +1088,14 @@ impl S3Client {
                             }
                         }
                     }
-                    let bytes = resp.bytes().await?;
+                    let bytes = match resp.bytes().await {
+                        Ok(b) => b,
+                        Err(_) if attempt + 1 < MAX_RETRY_ATTEMPTS => {
+                            retry_backoff(attempt).await;
+                            continue;
+                        }
+                        Err(e) => return Err(e.into()),
+                    };
                     if let Some(exp) = expected_len {
                         if (bytes.len() as u64) > exp {
                             bail!(
@@ -934,8 +1171,14 @@ impl S3Client {
         validate_s3_bucket_name(bucket)?;
         let mut results = Vec::new();
         let mut token: Option<String> = None;
+        let mut seen_tokens: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut pages = 0usize;
 
         loop {
+            pages += 1;
+            if pages > MAX_LIST_PAGES {
+                bail!("S3 ListObjectsV2 {}/{} exceeded page limit", bucket, prefix);
+            }
             let mut params = vec![
                 ("list-type".to_string(), "2".to_string()),
                 ("max-keys".to_string(), "1000".to_string()),
@@ -959,10 +1202,16 @@ impl S3Client {
             for attempt in 0..MAX_RETRY_ATTEMPTS {
                 let headers = self.sign_headers("GET", &host, &uri, &query, &empty_hash, &[])?;
                 match self.pick_client().get(&url).headers(headers).send().await {
-                    Ok(resp) if resp.status().is_success() => {
-                        xml_opt = Some(resp.text().await?);
-                        break;
-                    }
+                    Ok(resp) if resp.status().is_success() => match resp.text().await {
+                        Ok(txt) => {
+                            xml_opt = Some(txt);
+                            break;
+                        }
+                        Err(_) if attempt + 1 < MAX_RETRY_ATTEMPTS => {
+                            retry_backoff(attempt).await;
+                        }
+                        Err(e) => return Err(e.into()),
+                    },
                     Ok(resp)
                         if is_retryable_status(resp.status())
                             && attempt + 1 < MAX_RETRY_ATTEMPTS =>
@@ -990,7 +1239,16 @@ impl S3Client {
             let (batch, next_token) = parse_list_v2_xml(&xml)?;
             results.extend(batch);
             match next_token {
-                Some(t) if !t.is_empty() => token = Some(t),
+                Some(t) if !t.is_empty() => {
+                    if !seen_tokens.insert(t.clone()) {
+                        bail!(
+                            "S3 ListObjectsV2 {}/{} returned repeated continuation token",
+                            bucket,
+                            prefix
+                        );
+                    }
+                    token = Some(t);
+                }
                 _ => break,
             }
         }
@@ -1046,12 +1304,102 @@ fn encode_s3_key(key: &str) -> String {
         .join("/")
 }
 
-fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
-    let open = format!("<{}>", tag);
-    let close = format!("</{}>", tag);
-    let start = xml.find(&open)? + open.len();
-    let end = xml[start..].find(&close)? + start;
-    Some(xml[start..end].to_string())
+fn extract_xml_tag_strict(xml: &str, tag: &str) -> Result<Option<String>> {
+    let mut reader = Reader::from_str(xml);
+    let mut in_tag = false;
+    let mut buf = String::new();
+    let mut found = false;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                if e.local_name().as_ref() == tag.as_bytes() {
+                    in_tag = true;
+                    found = true;
+                    buf.clear();
+                }
+            }
+            Ok(Event::Text(t)) if in_tag => {
+                let txt = t
+                    .unescape()
+                    .map_err(|e| anyhow!("XML unescape error: {}", e))?;
+                buf.push_str(&txt);
+            }
+            Ok(Event::CData(c)) if in_tag => {
+                buf.push_str(&String::from_utf8_lossy(c.as_ref()));
+            }
+            Ok(Event::End(e)) if in_tag && e.local_name().as_ref() == tag.as_bytes() => {
+                return Ok(Some(buf));
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => bail!("malformed S3 XML: {}", e),
+            _ => {}
+        }
+    }
+    if found {
+        Ok(Some(buf))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Per S3 spec, `CompleteMultipartUpload` may return HTTP 200 OK with an XML `<Error>` payload.
+/// Verify `<CompleteMultipartUploadResult>` is present and `<Error>` is absent.
+fn verify_complete_multipart_xml(xml: &str) -> Result<()> {
+    let mut reader = Reader::from_str(xml);
+    let mut saw_result = false;
+    let mut in_error = false;
+    let mut cur_tag = String::new();
+    let mut err_code = String::new();
+    let mut err_msg = String::new();
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                let name = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
+                if name == "Error" {
+                    in_error = true;
+                } else if name == "CompleteMultipartUploadResult" {
+                    saw_result = true;
+                }
+                cur_tag = name;
+            }
+            Ok(Event::Text(t)) if in_error => {
+                let txt = t
+                    .unescape()
+                    .map_err(|e| anyhow!("XML unescape error: {}", e))?;
+                match cur_tag.as_str() {
+                    "Code" => err_code.push_str(&txt),
+                    "Message" => err_msg.push_str(&txt),
+                    _ => {}
+                }
+            }
+            Ok(Event::CData(c)) if in_error => {
+                let txt = String::from_utf8_lossy(c.as_ref());
+                match cur_tag.as_str() {
+                    "Code" => err_code.push_str(&txt),
+                    "Message" => err_msg.push_str(&txt),
+                    _ => {}
+                }
+            }
+            Ok(Event::End(_)) => {
+                cur_tag.clear();
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => bail!("malformed S3 CompleteMultipartUpload XML: {}", e),
+            _ => {}
+        }
+    }
+    if in_error {
+        bail!(
+            "S3 CompleteMultipartUpload returned 200 OK XML Error: {} {}",
+            err_code.trim(),
+            err_msg.trim()
+        );
+    }
+    if !saw_result {
+        bail!("S3 CompleteMultipartUpload response missing <CompleteMultipartUploadResult>");
+    }
+    Ok(())
 }
 
 fn parse_list_v2_xml(xml: &str) -> Result<(Vec<S3ObjectInfo>, Option<String>)> {
@@ -1059,6 +1407,8 @@ fn parse_list_v2_xml(xml: &str) -> Result<(Vec<S3ObjectInfo>, Option<String>)> {
     let mut objects = Vec::new();
     let mut next_token_buf = String::new();
     let mut has_next_token = false;
+    let mut is_truncated_buf = String::new();
+    let mut has_is_truncated = false;
     let mut in_contents = false;
     let mut cur_tag = String::new();
     let mut key = String::new();
@@ -1068,7 +1418,7 @@ fn parse_list_v2_xml(xml: &str) -> Result<(Vec<S3ObjectInfo>, Option<String>)> {
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
-                let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                let name = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
                 if name == "Contents" {
                     in_contents = true;
                     key.clear();
@@ -1078,6 +1428,9 @@ fn parse_list_v2_xml(xml: &str) -> Result<(Vec<S3ObjectInfo>, Option<String>)> {
                     if name == "NextContinuationToken" {
                         next_token_buf.clear();
                         has_next_token = true;
+                    } else if name == "IsTruncated" {
+                        is_truncated_buf.clear();
+                        has_is_truncated = true;
                     }
                     cur_tag = name;
                 }
@@ -1095,10 +1448,27 @@ fn parse_list_v2_xml(xml: &str) -> Result<(Vec<S3ObjectInfo>, Option<String>)> {
                     }
                 } else if cur_tag == "NextContinuationToken" {
                     next_token_buf.push_str(&txt);
+                } else if cur_tag == "IsTruncated" {
+                    is_truncated_buf.push_str(&txt);
+                }
+            }
+            Ok(Event::CData(c)) => {
+                let txt = String::from_utf8_lossy(c.as_ref());
+                if in_contents {
+                    match cur_tag.as_str() {
+                        "Key" => key.push_str(&txt),
+                        "Size" => size_buf.push_str(&txt),
+                        "ETag" => etag.push_str(txt.trim_matches('"')),
+                        _ => {}
+                    }
+                } else if cur_tag == "NextContinuationToken" {
+                    next_token_buf.push_str(&txt);
+                } else if cur_tag == "IsTruncated" {
+                    is_truncated_buf.push_str(&txt);
                 }
             }
             Ok(Event::End(e)) => {
-                let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                let name = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
                 if name == "Contents" {
                     in_contents = false;
                     if !key.is_empty() {
@@ -1119,7 +1489,8 @@ fn parse_list_v2_xml(xml: &str) -> Result<(Vec<S3ObjectInfo>, Option<String>)> {
             _ => {}
         }
     }
-    let next_token = if has_next_token && !next_token_buf.is_empty() {
+    let truncated_false = has_is_truncated && is_truncated_buf.trim().eq_ignore_ascii_case("false");
+    let next_token = if !truncated_false && has_next_token && !next_token_buf.is_empty() {
         Some(next_token_buf)
     } else {
         None
@@ -1202,5 +1573,32 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("streaming download"));
+    }
+
+    #[test]
+    fn test_complete_multipart_200_xml_error_rejected_and_upload_id_unescaped() {
+        assert!(verify_complete_multipart_xml(
+            "<CompleteMultipartUploadResult><ETag>\"ok\"</ETag></CompleteMultipartUploadResult>"
+        )
+        .is_ok());
+        assert!(verify_complete_multipart_xml(
+            "<?xml version=\"1.0\"?><Error><Code>InternalError</Code><Message>try again</Message></Error>"
+        )
+        .is_err());
+        assert!(verify_complete_multipart_xml("<Unexpected/>").is_err());
+
+        let uid = extract_xml_tag_strict(
+            "<s3:InitiateMultipartUploadResult><s3:UploadId>u1&amp;2</s3:UploadId></s3:InitiateMultipartUploadResult>",
+            "UploadId",
+        )
+        .unwrap();
+        assert_eq!(uid.as_deref(), Some("u1&2"));
+
+        // IsTruncated=false must suppress NextContinuationToken
+        let (_, tok) = parse_list_v2_xml(
+            "<s3:ListBucketResult><s3:IsTruncated>false</s3:IsTruncated><s3:NextContinuationToken>loop</s3:NextContinuationToken></s3:ListBucketResult>",
+        )
+        .unwrap();
+        assert!(tok.is_none());
     }
 }

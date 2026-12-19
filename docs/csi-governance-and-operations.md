@@ -37,15 +37,15 @@ ArcIO 编译为单一轻量 Rust 二进制 `arcd`（辅以运维工具 `arcctl`�
 | `countTrashInQuota` | `"true"` | `/.trash` 文件计入逻辑配额，但当正常写入触及配额上限前会**自动按 FIFO 优先淘汰旧垃圾腾出空间**，绝不阻塞在线业务 |
 | `defaultMaxInodes` | `"20000000"` | 单 PVC 默认最大文件与目录 Inode 上限 |
 
-#### PVC 在线动态注解（支持运行中 `kubectl annotate` 热更新，2 秒内全局生效）
+#### PVC 在线动态注解（支持运行中 `kubectl annotate` 热更新，4 秒内收敛；按安全最小权限原则仅允许向 StorageClass 基线之下收紧，不允许租户借注解突破集群配额或关闭限流）
 
 | PVC Annotation 键名 | 示例值 | 说明 |
 | :--- | :---: | :--- |
-| `arcio.io/flash-quota` | `"2Ti"` | 显式覆盖该 PVC 的全闪物理热驻留水位（优先于 `flashRatio`） |
-| `arcio.io/max-inodes` | `"50000000"` | 覆盖该 PVC 的最大 Inode 配额上限 |
-| `arcio.io/meta-iops` | `"10000"` | 该 PVC 的元数据操作（`open/stat/create/unlink/readdir`）OPS 上限 |
+| `arcio.io/flash-quota` | `"2Ti"` | 在不超过 StorageClass `flashRatio` 对应上限的前提下收紧该 PVC 的全闪热驻留水位 |
+| `arcio.io/max-inodes` | `"10000000"` | 在不超过 StorageClass `defaultMaxInodes` 的前提下收紧该 PVC 的最大 Inode 上限 |
+| `arcio.io/meta-iops` | `"10000"` | 该 PVC 的元数据操作 OPS 上限（如 StorageClass 已设上限，则取两者更严值） |
 | `arcio.io/read-bw` | `"4Gi"` | 该 PVC 的每秒最大读取带宽（未设置且未设 `data-iops` 时，热文件只读自动启用 `FUSE Passthrough`） |
-| `arcio.io/write-bw` | `"1Gi"` | 该 PVC 的每秒最大写入带宽（未设置、未设 `data-iops` 且配额余量 `> 4GiB` 时，热文件写入亦自动启用 `FUSE Passthrough`） |
+| `arcio.io/write-bw` | `"1Gi"` | 该 PVC 的每秒最大写入带宽（未设置、未设 `data-iops` 且配额余量充足时，热文件写入亦自动启用 `FUSE Passthrough`） |
 | `arcio.io/data-iops` | `"30000"` | 该 PVC 的数据读写总 IOPS 上限 |
 | `arcio.io/warmup-paths` | `"/train,/val"` | Pod 挂载就绪时自动触发后台异步并发预热的子目录列表 |
 
@@ -53,11 +53,11 @@ ArcIO 编译为单一轻量 Rust 二进制 `arcd`（辅以运维工具 `arcctl`�
 
 1. **从旧 JuiceFS “冷热分流直迁”（`arcctl migrate` —— 防写爆小容量全闪池）**：
    * 当需要将存量 **200 TiB** 的旧 JuiceFS PVC 迁入仅有 **30 TiB** 全闪底座的新 ArcIO 池时，普通 `rsync` 会因来不及后台冷化而瞬间写爆全闪盘。
-   * 执行 `arcctl migrate --cold-older-than 7d <old_jfs_mount> <arc_pvc>`：近 7 天活跃热文件直写全闪层；**超过 7 天的历史冷文件在迁移内存流中直接打包为 `64MiB .tar` 直传 S3，在全闪层直接落地为 `0` 字节冷存根**，一次性将数百 TB 存量数据平滑装入小容量全闪底座。
+   * 执行 `arcctl migrate --cold-older-than 7d <old_jfs_mount> <vol_id>`：近 7 天活跃热文件直写全闪层；**超过 7 天的历史冷文件在迁移内存流中直接打包为 `64MiB .tar` 直传 S3，在全闪层直接落地为 `0` 字节冷存根**，一次性将数百 TB 存量数据平滑装入小容量全闪底座。
 2. **存量外部 S3 数据湖秒级只读挂载（`arcctl import-s3`）**：
-   * 针对已存放在企业 S3 数据湖中的公开语料或数据集，执行 `arcctl import-s3 s3://lake-bkt/prefix <arc_pvc>:/dataset` 即可并发拉取对象列表，在全闪快速生成 `0` 字节只读 `ext://s3://...` 空壳存根（外部引用不受本地 GC 删除，确保原桶绝对安全）——**零数据搬运 10 秒挂载百 TB 存量 S3 桶**，读取时自动享受 ArcIO 的 L1 内存 + L2 本地 NVMe 缓存加速。
+   * 针对已存放在企业 S3 数据湖中的公开语料或数据集，执行 `arcctl import-s3 <src_bucket> <src_prefix> <vol_id> --target-subpath dataset` 即可并发拉取对象列表，在全闪快速生成 `0` 字节只读 `ext://s3://...` 空壳存根（外部引用不受本地 GC 删除，确保原桶绝对安全）——**零数据搬运 10 秒挂载百 TB 存量 S3 桶**，读取时自动享受 ArcIO 的 L1 内存 + L2 本地 NVMe 缓存加速。
 3. **存量全闪目录零拷贝原位纳管 & 公共大模型库多 Namespace 共享（Static PV / `subPath`）**：
-   * **原位升级**：通过 Static PV `volumeHandle` 绑定底层全闪已有目录并执行一次在线 `arcctl quota reconcile`，零搬运秒级加上 Quota/QoS 并渐进卸载历史冷数据；
+   * **原位升级**：通过 Static PV `volumeHandle` 绑定底层全闪已有目录并执行一次在线 `arcctl quota-reconcile --vol-id <vol_id>`，零搬运秒级加上 Quota/QoS 并渐进卸载历史冷数据；
    * **公共底座权重共享**：平台可将数 TB 开源基础模型（Llama / Qwen / DeepSeek）集中存放在单一公共卷下，通过只读 Static PV `subPath` 分发至数十个团队 Namespace——全集群物理仅占 1 份全闪容量，同节点跨团队 Pod 直接共享同一份内核 Page Cache 与本机预取缓存。
 
 ---
@@ -77,7 +77,7 @@ ArcIO 编译为单一轻量 Rust 二进制 `arcd`（辅以运维工具 `arcctl`�
 * **`ReadWriteMany (RWX)` 多节点并发挂载 PVC**：
   * **常规宽松期（全局已用 `< 95%` 且剩余 `> 4 GiB`）**：各节点在本地内存无锁扣减增量（含活跃可写 `FUSE Passthrough` 句柄每 `200ms` + `close` 时的 `fstat` 采样增量），每 `2 秒` 刷写本机 `node_<name>.slot` 并读取 `cluster_summary.bin` 同步其他节点基线，前台热读写直通内核，`0` 锁等待。
   * **临近满额收紧期（全局已用 `>= 95%` 或剩余 `<= 4 GiB`）**：新打开的可写句柄自动退出可写 `Passthrough` 降级为 `splice()` 逐笔严控模式，同时节点向 `arcio-controller` Leader 发起 **`< 1ms` 纯内存 gRPC 额度批领请求（`AllocateQuotaSlice`）**，每次从全局剩余池预支小块额度（如 `64 MiB` 容量与 `1,000` 个 Inode，Controller 重启或切主时直接从最新 `cluster_summary.bin` 恢复水位）——**彻底零底层跨机文件锁依赖**，同时确保数十个 Pod 并发冲刺满额时的全局误差严格收敛在 MB 级以内。
-* **在线零停机配额对账（`arcctl quota reconcile`）**：若节点遭遇极端内核崩溃导致未刷槽位的微小统计偏差，执行对账命令即可记录起始槽位快照 $S(T_0)$、后台并发统计该 PVC 真实用量 $R$、叠加扫描期间新增槽位差值 $\Delta S(T_1 - T_0)$ 后原子更新 `baseline.slot`，**全程无需暂停任何业务 Pod 读写**。
+* **在线零停机配额对账（`arcctl quota-reconcile --vol-id <vol_id>`）**：若节点遭遇极端内核崩溃导致未刷槽位的微小统计偏差，执行对账命令即可后台遍历统计该 PVC 真实用量并单调递增 `baseline_epoch` 原子更新 `baseline.slot`，Controller 与节点在下一个 2 秒周期自动无缝对齐，**全程无需暂停任何业务 Pod 读写**。
 
 ---
 
@@ -103,15 +103,15 @@ ArcIO 编译为单一轻量 Rust 二进制 `arcd`（辅以运维工具 `arcctl`�
    * **满额自动 FIFO 腾退（Trash Auto-Eviction）**：当高频保存/删除百 GB Checkpoint 导致 PVC 逼近 `logical_quota` 满额时，若 `/.trash` 内占用有空间，`arcio-node` 自动按最早删除顺序（FIFO）提前物理清理旧垃圾释放配额，**确保回收站永远不会引发在线训练任务 `-EDQUOT` 报错中断**。
    * **容器内零门槛恢复**：业务容器挂载根目录下直接呈现 `/.trash` 目录，研发人员在 Pod 内直接执行标准 `mv /.trash/... ./` 即可秒级原位恢复（在 `/.trash` 内再次执行 `rm` 则立即物理清除）。
 2. **整卷级防误删兜底（`.vol_trash`）**：
-   * 当用户在 K8s 误执行 `kubectl delete pvc` 触发 CSI `DeleteVolume` 时，`arcio-controller` 不会立即销毁数据，而是将 `/mnt/flash/volumes/<vol_id>` 原子重命名至 `/mnt/flash/.vol_trash/<vol_id>_<deleted_ts>`。
-   * 在 `volTrashDays`（默认 7 天）保留期内，管理员随时可通过 `arcctl pvc restore --volume-id <vol_id> --to-pvc <ns>/<new_pvc>` 在 1 秒内无损找回整块 PVC 的全部热文件与冷 S3 引用。
+   * 当用户在 K8s 误执行 `kubectl delete pvc` 触发 CSI `DeleteVolume` 时，`arcio-controller` 不会立即销毁数据，而是将 `/mnt/flash/volumes/<vol_id>` 原子重命名至 `/mnt/flash/.vol_trash/<vol_id>_<deleted_ts>_<uuid6>`。
+   * 在 `volTrashDays`（默认 7 天）保留期内，管理员随时可通过 `arcctl pvc-restore --vol-id <vol_id> [--new-vol-id <new_id>]` 在 1 秒内无损找回整块 PVC 的全部热文件与冷 S3 引用（跨新卷名恢复时 `.meta.json` 自动保留原 `storage_id`，确保冷存根持续可读）。
 3. **10 分钟高优下沉 S3**：所有进入 `/.trash` 与 `.vol_trash` 的热文件均由 `Tiering Worker` 标记为最高冷化优先级，静置满 `10 分钟` 即自动打包为 `64MiB .tar` 卸载至 S3 并调用 `ftruncate(0)` 清空全闪物理块，实现**近乎零全闪成本的长周期防误删保护**。
 
-### 4.2 数据集并发预热（`warmup`）、热钉住（`pin`）与秒级零拷贝克隆（`clone`）
+### 4.2 数据集并发预热（`warmup`）、热钉住（`pin`）与秒级零拷贝克隆
 
-* **训练前并发预热与 `initContainer` 阻塞就绪范式**：在大规模分布式训练启动前，支持通过 PVC 注解 `arcio.io/warmup-paths`、`arcctl warmup --wait` 或在无 GPU 的轻量 `initContainer` 中触发 `setfattr -n user.arc.warmup -v "1" ./dataset` 并轮询 `cat /.arc_stats` 等待 `warmup_progress == 100%` 后再拉起昂贵的多卡 GPU 主容器，避免 GPU 空转等待 S3 下载。
+* **训练前并发预热与 `initContainer` 阻塞就绪范式**：在大规模分布式训练启动前，支持通过 PVC 注解 `arcio.io/warmup-paths`、`arcctl warmup --vol-id <vol_id> --subpath <dir> --to-flash true` 或在无 GPU 的轻量 `initContainer` 中触发 `setfattr -n user.arc.warmup -v "1" ./dataset` 并轮询 `cat /.arc_stats` 等待 `warmup_progress == 100%` 后再拉起昂贵的多卡 GPU 主容器，避免 GPU 空转等待 S3 下载。
 * **核心目录热钉住**：对高频随机访问的 Tokenizer、小样本索引或底座模型目录执行 `setfattr -n user.arc.pin -v "1" <dir>`（叠加 StorageClass `pinMaxFileSize: "16Ki"` 自动保护），即可免疫一切水位淘汰永驻全闪。
-* **目录/文件秒级零拷贝克隆（对标 `juicefs clone`）**：研发人员在容器内直接执行标准 `cp -r --reflink=auto base_dataset exp_branch`（或 `arcctl clone`），热文件走底层 Reflink/服务端拷贝，冷存根文件仅复制 `0` 字节空壳 Inode 并递增 S3 包引用计数，**百 TB 数据集秒级拉出独立可写实验副本且零 S3 传输**。
+* **目录/文件秒级零拷贝克隆**：研发人员在容器内直接执行标准 `cp -r --reflink=auto base_dataset exp_branch`，热文件走底层 Reflink/服务端拷贝，冷存根文件仅复制 `0` 字节空壳 Inode 并递增 S3 包引用计数，**百 TB 数据集秒级拉出独立可写实验副本且零 S3 传输**。
 
 ### 4.3 DaemonSet 零断流滚动热升级与极端崩溃自动重挂自愈
 
@@ -140,10 +140,10 @@ sequenceDiagram
 
 ## 5. PVC 级可观测性、容器内 `/.arc_stats` 自查与慢请求实时追踪
 
-### 5.1 容器内零依赖自查面板与 `arcctl top / trace` 在线排障（对标 `juicefs stats / profile`）
+### 5.1 容器内零依赖自查面板与 `arcctl trace` 在线排障（对标 `juicefs stats / profile`）
 
 * **容器内 `cat /.arc_stats` 免工具透视**：无需在精简训练镜像中安装 `getfattr` 或请求管理员查监控，业务用户在容器内直接 `cat /mnt/data/.arc_stats` 即可查看当前 PVC 的三元配额余量、各存储层（`flash / ram_pack / nvme_l2 / s3`）实时命中率、当前生效的 QoS 限额与**累计被限流等待秒数**，以及后台 `warmup` 实时进度百分比。
-* **按需开启的零开销慢请求抓包（`arcctl top / trace`）**：日常运行时采样开关关闭（`0` 性能开销）；当需要定位训练 DataLoader 卡顿时，执行 `arcctl trace -n <ns> <pvc> --slow-ms 10` 即可动态开启内存环形采样，实时输出该 PVC 上耗时超过阈值的慢请求明细（含 `[耗时] UID PID 操作类型 相对路径 命中存储层`）及高频 `ENOENT` 异常探测热点。
+* **按需开启的零开销慢请求抓包（`arcctl trace`）**：日常运行时采样开关关闭（`0` 性能开销）；当需要定位训练 DataLoader 卡顿时，在对应节点容器内执行 `arcctl trace --vol-id <vol_id> --slow-ms 10`（或使用 `--query` 只读抓取快照、`--disable` 关闭）即可动态开启内存环形采样，实时输出该 PVC 上耗时超过阈值的慢请求明细。
 
 ### 5.2 Prometheus 实时监控指标字典
 
@@ -156,13 +156,15 @@ sequenceDiagram
 | `arcio_pvc_s3_bytes` | `namespace`, `pvc`, `volume_id` | Gauge | PVC 已卸载至 **S3 对象存储的冷数据容量**（可直观计算全闪节省率） |
 | `arcio_pvc_trash_bytes` | `namespace`, `pvc`, `volume_id` | Gauge | PVC `/.trash` 回收站当前占用的逻辑容量 |
 | `arcio_pvc_inodes_used` | `namespace`, `pvc`, `volume_id` | Gauge | PVC 当前已用文件与目录 Inode 总数 |
-| `arcio_pvc_quota_limit` | `namespace`, `pvc`, `kind` (`logical\|flash\|inodes`) | Gauge | PVC 当前生效的三元配额上限，便于配置水位告警 |
-| `arcio_pvc_meta_ops_total` | `namespace`, `pvc`, `op` (`lookup\|open\|create\|unlink\|readdir`) | Counter | PVC 实时元数据吞吐 OPS |
-| `arcio_pvc_meta_latency_seconds` | `namespace`, `pvc`, `op` | Histogram | PVC 元数据操作 P50 / P95 / P99 延迟分布 |
-| `arcio_pvc_data_bytes_total` | `namespace`, `pvc`, `rw` (`read\|write`), `tier` (`flash\|ram_pack\|nvme_l2\|s3`) | Counter | **按命中层级拆分**的数据读写流量（直观评估全闪、L1 内存池与 L2 本地 NVMe 缓存命中率） |
-| `arcio_pvc_qos_throttled_seconds_total` | `namespace`, `pvc`, `type` (`meta\|read\|write\|iops`) | Counter | **核心排障指标**：该 PVC 因触达 QoS 上限被平滑限流等待的累计秒数 |
+| `arcio_pvc_quota_limit` | `namespace`, `pvc`, `volume_id`, `kind` (`logical\|flash\|inodes`) | Gauge | PVC 当前生效的三元配额上限，便于配置水位告警 |
+| `arcio_pvc_meta_ops_total` | `namespace`, `pvc`, `volume_id` | Counter | PVC 实时元数据操作累计次数 |
+| `arcio_pvc_data_bytes_total` | `namespace`, `pvc`, `volume_id`, `rw` (`read\|write`), `tier` (`flash\|ram_pack\|nvme_l2\|s3`) | Counter | **按命中层级拆分**的数据读写流量（直观评估全闪、L1 内存池与 L2 本地 NVMe 缓存命中率） |
+| `arcio_pvc_qos_throttled_seconds_total` | `namespace`, `pvc`, `volume_id`, `type` (`meta\|data`) | Counter | **核心排障指标**：该 PVC 因触达 Meta / Data QoS 上限被平滑限流等待的累计秒数 |
 | `arcio_node_ram_pack_cache_bytes` | `node` | Gauge | 宿主机当前驻留的 `.tar` L1 弹性内存预取池实际物理字节数 |
 | `arcio_node_nvme_l2_cache_bytes` | `node` | Gauge | 宿主机可选本地 NVMe L2 不可变冷对象环形缓存已用字节数 |
+| `arcio_node_mounted_volumes` | `node` | Gauge | 当前节点上挂载的 ArcIO PVC 总数 |
+| `arcio_node_pvc_logical_bytes` / `flash_bytes` / `s3_bytes` | `node`, `namespace`, `pvc`, `volume_id` | Gauge | 单节点视角下各挂载 PVC 的实时逻辑/全闪/S3 用量 |
+| `arcio_node_pvc_meta_ops_total` | `node`, `namespace`, `pvc`, `volume_id` | Counter | 单节点视角下各挂载 PVC 的元数据操作累计次数 |
 
 ---
 

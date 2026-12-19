@@ -175,7 +175,7 @@ impl PageArena {
                 return Err(());
             }
             let Some(new_slab) = pool.alloc_slab() else {
-                pool.release_dirty_bytes(SLAB_SIZE);
+                pool.release_dirty_bytes(SLAB_SIZE, false);
                 return Err(());
             };
             self.reserved_pool_bytes += SLAB_SIZE;
@@ -208,13 +208,24 @@ impl PageArena {
             res = flush_sorted_arena_pwritev(fd, &self.slabs, &entries);
         }
         let reserved = self.reserved_pool_bytes;
+        self.reserved_pool_bytes = 0;
         for slab in self.slabs.drain(..) {
             pool.recycle_slab(slab);
         }
         if reserved > 0 {
-            pool.release_dirty_bytes(reserved);
+            pool.release_dirty_bytes(reserved, false);
         }
         res
+    }
+}
+
+impl Drop for PageArena {
+    fn drop(&mut self) {
+        if self.reserved_pool_bytes > 0 {
+            let reserved = self.reserved_pool_bytes;
+            self.reserved_pool_bytes = 0;
+            GlobalWritePool::get().release_dirty_bytes(reserved, false);
+        }
     }
 }
 
@@ -229,7 +240,7 @@ enum InodeJob {
     Arena {
         fd: Arc<OwnedFd>,
         arena: PageArena,
-        logical_bytes: usize,
+        charged_inode_bytes: usize,
     },
 }
 
@@ -299,7 +310,10 @@ impl InodeFlushQueue {
 
 struct GlobalQueueState {
     ready_inodes: VecDeque<Arc<InodeFlushQueue>>,
+    /// Total reserved bytes across both idle arenas and queued flusher jobs.
     dirty_bytes: usize,
+    /// Bytes currently queued/in-flight on background flusher threads (i.e. guaranteed to drain on their own).
+    queued_inflight_bytes: usize,
 }
 
 struct GlobalWritePool {
@@ -329,6 +343,7 @@ impl GlobalWritePool {
                 queue: Mutex::new(GlobalQueueState {
                     ready_inodes: VecDeque::with_capacity(64),
                     dirty_bytes: 0,
+                    queued_inflight_bytes: 0,
                 }),
                 work_cv: Condvar::new(),
                 space_cv: Condvar::new(),
@@ -401,33 +416,50 @@ impl GlobalWritePool {
         }
     }
 
-    fn reserve_dirty_bytes_blocking(&self, bytes: usize) {
+    /// Reserve dirty bytes for a queued background slab job, waiting ONLY while background flushers
+    /// actually have in-flight work (`queued_inflight_bytes > 0`). If the entire budget is held by
+    /// un-dispatched `PageArena`s on other open files (`queued_inflight_bytes == 0`), returns `false`
+    /// so the caller falls back to synchronous `pwrite_all` instead of deadlocking forever!
+    fn try_reserve_for_queued_job(&self, bytes: usize) -> bool {
         let mut g = self.queue.lock();
-        while g.dirty_bytes > 0 && g.dirty_bytes + bytes > self.limit_bytes {
+        while g.dirty_bytes + bytes > self.limit_bytes && g.queued_inflight_bytes > 0 {
             self.space_cv.wait(&mut g);
         }
-        g.dirty_bytes += bytes;
+        if g.dirty_bytes + bytes <= self.limit_bytes {
+            g.dirty_bytes += bytes;
+            g.queued_inflight_bytes += bytes;
+            true
+        } else {
+            false
+        }
     }
 
-    fn release_dirty_bytes(&self, bytes: usize) {
+    fn note_arena_queued(&self, reserved_bytes: usize) {
+        if reserved_bytes == 0 {
+            return;
+        }
+        let mut g = self.queue.lock();
+        g.queued_inflight_bytes = g.queued_inflight_bytes.saturating_add(reserved_bytes);
+    }
+
+    fn release_dirty_bytes(&self, bytes: usize, was_queued: bool) {
         if bytes == 0 {
             return;
         }
         let mut g = self.queue.lock();
         g.dirty_bytes = g.dirty_bytes.saturating_sub(bytes);
+        if was_queued {
+            g.queued_inflight_bytes = g.queued_inflight_bytes.saturating_sub(bytes);
+        }
         self.space_cv.notify_all();
     }
 
-    fn enqueue_inode_job(
+    fn enqueue_inode_job_pre_reserved(
         &self,
         iq: &Arc<InodeFlushQueue>,
         job: InodeJob,
         inode_charge_bytes: usize,
-        pool_reserve_bytes: usize,
     ) {
-        if pool_reserve_bytes > 0 {
-            self.reserve_dirty_bytes_blocking(pool_reserve_bytes);
-        }
         let schedule_now = {
             let mut ig = iq.state.lock();
             while ig.inflight_bytes > 0
@@ -492,18 +524,25 @@ impl GlobalWritePool {
                             iq.record_error(e);
                         }
                         self.recycle_slab(slab);
-                        self.release_dirty_bytes(reserved_pool_bytes);
+                        self.release_dirty_bytes(reserved_pool_bytes, true);
                         len
                     }
                     InodeJob::Arena {
                         fd,
                         arena,
-                        logical_bytes,
+                        charged_inode_bytes,
                     } => {
+                        let queued_reserved = arena.reserved_pool_bytes;
                         if let Err(e) = arena.flush_to_fd_and_recycle(fd.as_raw_fd(), self) {
                             iq.record_error(e);
                         }
-                        logical_bytes
+                        if queued_reserved > 0 {
+                            let mut g = self.queue.lock();
+                            g.queued_inflight_bytes =
+                                g.queued_inflight_bytes.saturating_sub(queued_reserved);
+                            self.space_cv.notify_all();
+                        }
+                        charged_inode_bytes
                     }
                 };
 
@@ -639,16 +678,18 @@ impl InodeWriteBuf {
         }
         let arena = std::mem::replace(&mut self.arena, PageArena::new());
         let logical_bytes = arena.len() * PAGE_SIZE;
-        // Note: `arena.reserved_pool_bytes` was already reserved incrementally when slabs were added!
-        pool.enqueue_inode_job(
+        let charged_inode_bytes = logical_bytes.min(MAX_INODE_INFLIGHT_BYTES / 2);
+        // Note: `arena.reserved_pool_bytes` was already reserved incrementally when slabs were added;
+        // mark those bytes as actively queued so waiting slab jobs know background flushers are draining.
+        pool.note_arena_queued(arena.reserved_pool_bytes);
+        pool.enqueue_inode_job_pre_reserved(
             &self.iq,
             InodeJob::Arena {
                 fd: self.fd.clone(),
                 arena,
-                logical_bytes,
+                charged_inode_bytes,
             },
-            logical_bytes.min(MAX_INODE_INFLIGHT_BYTES / 2),
-            0,
+            charged_inode_bytes,
         );
     }
 
@@ -664,14 +705,15 @@ impl InodeWriteBuf {
             pool.recycle_slab(act.slab);
             return Ok(());
         }
-        if force_sync_small && act.len < 256 * 1024 {
-            self.iq.wait_all();
-            let res = pwrite_all(self.fd.as_raw_fd(), act.slab.as_slice(act.len), act.offset);
-            pool.recycle_slab(act.slab);
-            return res;
-        }
         let len = act.len;
-        pool.enqueue_inode_job(
+        if (force_sync_small && len < 256 * 1024) || !pool.try_reserve_for_queued_job(len) {
+            self.iq.wait_all();
+            let prev_err = self.iq.take_error();
+            let res = pwrite_all(self.fd.as_raw_fd(), act.slab.as_slice(len), act.offset);
+            pool.recycle_slab(act.slab);
+            return prev_err.and(res);
+        }
+        pool.enqueue_inode_job_pre_reserved(
             &self.iq,
             InodeJob::Slab {
                 fd: self.fd.clone(),
@@ -680,7 +722,6 @@ impl InodeWriteBuf {
                 len,
                 reserved_pool_bytes: len,
             },
-            len,
             len,
         );
         Ok(())

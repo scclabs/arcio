@@ -1,9 +1,10 @@
-use crate::paths::{sanitize_name, set_path_mode, validate_relative_subpath};
+use crate::paths::{apply_control_perms, sanitize_name, validate_relative_subpath};
 use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use uuid::Uuid;
 use xxhash_rust::xxh3::xxh3_64;
@@ -23,6 +24,10 @@ pub struct VolumeMeta {
     pub vol_trash_days: u64,
     #[serde(default)]
     pub s3_prefix: String,
+    /// Immutable backing storage identifier for S3 keys and `.arc_ctrl/blobs/<id>`.
+    /// Preserves cold stub S3 references even if the volume is restored under `--new-vol-id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_id: Option<String>,
 }
 
 impl VolumeMeta {
@@ -39,6 +44,7 @@ impl VolumeMeta {
             .unwrap_or_default()
             .as_millis() as u64;
         Self {
+            storage_id: Some(vol_id.clone()),
             vol_id,
             vol_uuid: *Uuid::new_v4().as_bytes(),
             namespace,
@@ -48,6 +54,11 @@ impl VolumeMeta {
             vol_trash_days: vol_trash_days.min(MAX_TRASH_DAYS),
             s3_prefix,
         }
+    }
+
+    /// Authoritative identifier used for S3 object prefixes and `.arc_ctrl/blobs/<id>`.
+    pub fn storage_id(&self) -> &str {
+        self.storage_id.as_deref().unwrap_or(&self.vol_id)
     }
 
     pub fn load(path: &Path) -> Result<Self> {
@@ -65,13 +76,23 @@ impl VolumeMeta {
             .unwrap_or(".meta.json");
         let tmp = parent.join(format!("{}.tmp.{}", fname, Uuid::new_v4().simple()));
         let data = serde_json::to_string_pretty(self)?;
-        {
-            let mut f = File::create(&tmp)?;
-            let _ = set_path_mode(&tmp, 0o600);
+        let write_res: Result<()> = (|| {
+            let mut f = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o660)
+                .open(&tmp)?;
+            apply_control_perms(&tmp, false);
             f.write_all(data.as_bytes())?;
             f.sync_all()?;
+            drop(f);
+            std::fs::rename(&tmp, path)?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
         }
-        std::fs::rename(&tmp, path)?;
         if let Ok(dir_f) = File::open(parent) {
             let _ = dir_f.sync_all();
         }
@@ -79,7 +100,7 @@ impl VolumeMeta {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VolumePolicy {
     pub logical_quota: i64,
     pub flash_quota: i64,
@@ -270,7 +291,7 @@ impl VolumePolicy {
         }
         if let Some(v) = ann.get("arcio.io/trash-days") {
             if let Ok(d) = v.parse::<u64>() {
-                self.trash_days = d.min(self.trash_days.max(MAX_TRASH_DAYS).min(self.trash_days));
+                self.trash_days = d.min(self.trash_days).min(MAX_TRASH_DAYS);
             }
         }
         if let Some(v) = ann.get("arcio.io/trash-min-age") {
@@ -397,7 +418,8 @@ pub fn parse_k8s_quantity(input: &str) -> Result<u64> {
                 bail!("non-finite or negative quantity: {}", s);
             }
             let prod = (v * (*mult as f64)).round();
-            if !prod.is_finite() || prod > (i64::MAX as f64) {
+            // Reject >= 2^63 (note: i64::MAX as f64 rounds UP to 2^63 = 9223372036854775808.0)
+            if !prod.is_finite() || prod >= 9_223_372_036_854_775_808.0 {
                 bail!("quantity overflow: {}", s);
             }
             return Ok(prod as u64);
@@ -456,6 +478,7 @@ mod tests {
         assert!(parse_k8s_quantity("infGi").is_err());
         assert!(parse_k8s_quantity("-10Gi").is_err());
         assert!(parse_k8s_quantity("99999999Pi").is_err());
+        assert!(parse_k8s_quantity("8192Pi").is_err());
         assert!(parse_duration_secs("9999999999999999999d").is_err());
     }
 

@@ -54,6 +54,40 @@ pub fn set_path_mode(path: &Path, mode: u32) -> std::io::Result<()> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
 }
 
+/// Optional shared group GID (from `ARCIO_CONTROL_GID`) so UID 0 `arcio-node` and non-root
+/// `arcio-controller` (`fsGroup`) share read/write access to `.arc_ctrl` and `.vol_trash` with `o=---`.
+pub fn control_gid() -> Option<u32> {
+    static CACHED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        std::env::var("ARCIO_CONTROL_GID")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|&g| g > 0)
+    })
+}
+
+/// Apply shared control-plane group ownership (if `ARCIO_CONTROL_GID` is set) and mode bits (`0o770`/`0o2770` or `0o660`).
+pub fn apply_control_perms(path: &Path, is_dir: bool) {
+    if let Some(gid) = control_gid() {
+        use std::os::unix::ffi::OsStrExt;
+        if let Ok(cpath) = std::ffi::CString::new(path.as_os_str().as_bytes()) {
+            unsafe {
+                let _ = libc::lchown(cpath.as_ptr(), u32::MAX, gid);
+            }
+        }
+    }
+    let mode = if is_dir {
+        if control_gid().is_some() {
+            0o2770
+        } else {
+            0o770
+        }
+    } else {
+        0o660
+    };
+    let _ = set_path_mode(path, mode);
+}
+
 #[derive(Debug, Clone)]
 pub struct PoolPaths {
     pub root: PathBuf,
@@ -164,11 +198,11 @@ impl PoolPaths {
         std::fs::create_dir_all(&vols)?;
         std::fs::create_dir_all(&vtrash)?;
 
-        // Enforce least-privilege directory modes on control plane paths
-        let _ = set_path_mode(&ctrl, 0o700);
-        let _ = set_path_mode(&stats, 0o700);
-        let _ = set_path_mode(&blobs, 0o700);
-        let _ = set_path_mode(&vtrash, 0o700);
+        // Enforce least-privilege directory modes (owner+group only, zero world access)
+        apply_control_perms(&ctrl, true);
+        apply_control_perms(&stats, true);
+        apply_control_perms(&blobs, true);
+        apply_control_perms(&vtrash, true);
         let _ = set_path_mode(&vols, 0o755);
         Ok(())
     }

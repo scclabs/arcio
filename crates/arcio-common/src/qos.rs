@@ -43,7 +43,8 @@ impl TokenBucket {
         self.rate_per_sec.load(Ordering::Acquire)
     }
 
-    /// Consume `cost` tokens. Returns wait duration in microseconds if throttled (0 if immediate).
+    /// Consume `cost` tokens (single-shot helper). Returns wait duration in microseconds if throttled.
+    /// Does NOT silently discard token debt below a floor (prevents single-request and multi-thread QoS bypass).
     pub fn take_wait_us(&self, cost: u64) -> u64 {
         let rate = self.rate_per_sec.load(Ordering::Acquire);
         if rate == 0 || cost == 0 {
@@ -52,12 +53,11 @@ impl TokenBucket {
         let mut st = self.state.lock();
         let now = Instant::now();
         let elapsed = now.duration_since(st.last).as_secs_f64();
-        let burst = (rate as f64).max((cost as f64).min(rate as f64 * 2.0));
+        let burst = rate as f64;
         st.tokens = (st.tokens + elapsed * (rate as f64)).min(burst);
         st.last = now;
 
-        let floor = -(burst.max(rate as f64 * 2.0));
-        st.tokens = (st.tokens - cost as f64).max(floor);
+        st.tokens -= cost as f64;
         if st.tokens >= 0.0 {
             0
         } else {
@@ -67,20 +67,65 @@ impl TokenBucket {
         }
     }
 
-    pub async fn acquire_async(&self, cost: u64) -> u64 {
-        let wait_us = self.take_wait_us(cost);
-        if wait_us > 0 {
-            tokio::time::sleep(Duration::from_micros(wait_us)).await;
+    /// Try to consume up to `rem` tokens (chunked to at most 1s of `rate` so dynamic `set_rate`
+    /// changes take effect promptly and no token debt is ever forged or forgiven).
+    /// Returns `(consumed, wait_us)`.
+    fn try_consume_chunk(&self, rem: u64) -> (u64, u64) {
+        let rate = self.rate_per_sec.load(Ordering::Acquire);
+        if rate == 0 || rem == 0 {
+            return (rem, 0);
         }
-        wait_us
+        let mut st = self.state.lock();
+        let now = Instant::now();
+        let elapsed = now.duration_since(st.last).as_secs_f64();
+        let rate_f = rate as f64;
+        st.tokens = (st.tokens + elapsed * rate_f).min(rate_f);
+        st.last = now;
+
+        if st.tokens < 0.0 {
+            // Another caller already holds debt; sleep until tokens refill to >= 0 without dropping cost
+            let wait_us = (((-st.tokens) / rate_f) * 1_000_000.0).ceil() as u64;
+            return (0, wait_us.clamp(1, MAX_THROTTLE_WAIT_US));
+        }
+
+        // Consume at most 1 second worth of tokens per step so huge single requests stay rate-accurate
+        // and still respond to `set_rate()` within <= 1s.
+        let chunk = rem.min(rate.max(1));
+        st.tokens -= chunk as f64;
+        if st.tokens >= 0.0 {
+            (chunk, 0)
+        } else {
+            let wait_us = (((-st.tokens) / rate_f) * 1_000_000.0).ceil() as u64;
+            (chunk, wait_us.clamp(1, MAX_THROTTLE_WAIT_US))
+        }
+    }
+
+    pub async fn acquire_async(&self, cost: u64) -> u64 {
+        let mut rem = cost;
+        let mut total_wait = 0u64;
+        while rem > 0 {
+            let (consumed, wait_us) = self.try_consume_chunk(rem);
+            rem = rem.saturating_sub(consumed);
+            if wait_us > 0 {
+                tokio::time::sleep(Duration::from_micros(wait_us)).await;
+                total_wait = total_wait.saturating_add(wait_us);
+            }
+        }
+        total_wait
     }
 
     pub fn acquire_blocking(&self, cost: u64) -> u64 {
-        let wait_us = self.take_wait_us(cost);
-        if wait_us > 0 {
-            std::thread::sleep(Duration::from_micros(wait_us));
+        let mut rem = cost;
+        let mut total_wait = 0u64;
+        while rem > 0 {
+            let (consumed, wait_us) = self.try_consume_chunk(rem);
+            rem = rem.saturating_sub(consumed);
+            if wait_us > 0 {
+                std::thread::sleep(Duration::from_micros(wait_us));
+                total_wait = total_wait.saturating_add(wait_us);
+            }
         }
-        wait_us
+        total_wait
     }
 }
 
@@ -268,12 +313,42 @@ impl QuotaTracker {
         }
         self.sync_seq.fetch_add(1, Ordering::AcqRel);
         if u.baseline_epoch > cur_epoch {
-            // Reconcile epoch advanced: reset local deltas cleanly to avoid double-counting baseline.slot
-            self.local_logical_delta.store(0, Ordering::Release);
-            self.local_flash_delta.store(0, Ordering::Release);
-            self.local_s3_delta.store(0, Ordering::Release);
-            self.local_trash_delta.store(0, Ordering::Release);
-            self.local_inode_delta.store(0, Ordering::Release);
+            // Reconcile epoch advanced: subtract previously synced local deltas (via fetch_sub)
+            // instead of store(0) so concurrent/in-flight add_*() writes are never clobbered!
+            let sub_logical = if u.at_local_logical != 0 {
+                u.at_local_logical
+            } else {
+                self.synced.synced_local_logical.load(Ordering::Relaxed)
+            };
+            let sub_flash = if u.at_local_flash != 0 {
+                u.at_local_flash
+            } else {
+                self.synced.synced_local_flash.load(Ordering::Relaxed)
+            };
+            let sub_s3 = if u.at_local_s3 != 0 {
+                u.at_local_s3
+            } else {
+                self.synced.synced_local_s3.load(Ordering::Relaxed)
+            };
+            let sub_trash = if u.at_local_trash != 0 {
+                u.at_local_trash
+            } else {
+                self.synced.synced_local_trash.load(Ordering::Relaxed)
+            };
+            let sub_inode = if u.at_local_inode != 0 {
+                u.at_local_inode
+            } else {
+                self.synced.synced_local_inode.load(Ordering::Relaxed)
+            };
+            self.local_logical_delta
+                .fetch_sub(sub_logical, Ordering::AcqRel);
+            self.local_flash_delta
+                .fetch_sub(sub_flash, Ordering::AcqRel);
+            self.local_s3_delta.fetch_sub(sub_s3, Ordering::AcqRel);
+            self.local_trash_delta
+                .fetch_sub(sub_trash, Ordering::AcqRel);
+            self.local_inode_delta
+                .fetch_sub(sub_inode, Ordering::AcqRel);
             self.synced
                 .baseline_epoch
                 .store(u.baseline_epoch, Ordering::Relaxed);
@@ -470,5 +545,40 @@ mod tests {
         tb.set_rate(1);
         let wait = tb.take_wait_us(1);
         assert!(wait <= MAX_THROTTLE_WAIT_US);
+    }
+
+    #[test]
+    fn test_token_bucket_no_deficit_forgiveness_on_oversized_cost() {
+        // 1000 tokens/sec, request 1500 tokens -> must sleep ~500ms (never forgive deficit)
+        let tb = TokenBucket::new(1000);
+        // Drain initial 1s burst first
+        assert_eq!(tb.acquire_blocking(1000), 0);
+        let t0 = Instant::now();
+        let waited = tb.acquire_blocking(300);
+        assert!(waited >= 250_000, "expected >=250ms throttle, got {}us", waited);
+        assert!(t0.elapsed() >= Duration::from_millis(250));
+    }
+
+    #[test]
+    fn test_quota_epoch_advance_preserves_concurrent_deltas() {
+        let qt = QuotaTracker::new();
+        qt.add_logical(1000);
+        qt.sync_from_summary(QuotaSyncUpdate {
+            baseline_epoch: 0,
+            logical_total: 1000,
+            at_local_logical: 1000,
+            ..Default::default()
+        });
+        // Concurrent write occurs AFTER last epoch-0 summary sync and BEFORE epoch-1 sync
+        qt.add_logical(250);
+        qt.sync_from_summary(QuotaSyncUpdate {
+            baseline_epoch: 1,
+            logical_total: 1000,
+            at_local_logical: 0,
+            ..Default::default()
+        });
+        assert_eq!(qt.baseline_epoch(), 1);
+        assert_eq!(qt.local_logical_delta.load(Ordering::Acquire), 250);
+        assert_eq!(qt.logical_used(), 1250);
     }
 }

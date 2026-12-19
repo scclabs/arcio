@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::ffi::CString;
 use std::os::unix::io::RawFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -61,8 +61,9 @@ pub struct FuseSession {
     pub mountpoint: PathBuf,
     pub fs: Arc<ArcFs>,
     pub master_fd: RawFd,
+    worker_threads: usize,
     stop: Arc<AtomicBool>,
-    worker_tids: Arc<Vec<AtomicUsize>>,
+    worker_tids: Arc<Vec<parking_lot::Mutex<Option<usize>>>>,
     workers: Vec<JoinHandle<()>>,
     handed_off: AtomicBool,
 }
@@ -91,7 +92,20 @@ impl FuseSession {
         }
         fs.master_fuse_fd.store(master_fd as u64, Ordering::Release);
 
-        let sess = Self::spawn_workers(fs, cfg.mountpoint.clone(), master_fd, cfg.worker_threads);
+        let sess = match Self::spawn_workers(
+            fs.clone(),
+            cfg.mountpoint.clone(),
+            master_fd,
+            cfg.worker_threads,
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                fs.master_fuse_fd.store(0, Ordering::Release);
+                let _ = sys::umount_lazy(&cfg.mountpoint);
+                unsafe { libc::close(master_fd) };
+                return Err(e);
+            }
+        };
         // Must tune BDI params AFTER worker threads are reading /dev/fuse, because stat() triggers FUSE_INIT!
         let mp_for_bdi = cfg.mountpoint.clone();
         let ra_kb = cfg.readahead_kb;
@@ -107,29 +121,23 @@ impl FuseSession {
         mountpoint: PathBuf,
         master_fd: RawFd,
         worker_threads: usize,
-    ) -> Self {
+    ) -> Result<Self> {
         fs.master_fuse_fd.store(master_fd as u64, Ordering::Release);
         let mp_for_bdi = mountpoint.clone();
-        let sess = Self::spawn_workers(fs, mountpoint, master_fd, worker_threads);
+        let sess = Self::spawn_workers(fs, mountpoint, master_fd, worker_threads)?;
         std::thread::spawn(move || {
             sys::tune_bdi_params(&mp_for_bdi, 16384, 95);
         });
-        sess
+        Ok(sess)
     }
 
-    fn spawn_workers(
-        fs: Arc<ArcFs>,
-        mountpoint: PathBuf,
+    fn spawn_worker_threads(
+        fs: &Arc<ArcFs>,
         master_fd: RawFd,
         worker_threads: usize,
-    ) -> Self {
-        sys::install_fuse_wake_signal_handler();
-        let stop = Arc::new(AtomicBool::new(false));
-        let worker_tids = Arc::new(
-            (0..worker_threads)
-                .map(|_| AtomicUsize::new(0))
-                .collect::<Vec<_>>(),
-        );
+        stop: &Arc<AtomicBool>,
+        worker_tids: &Arc<Vec<parking_lot::Mutex<Option<usize>>>>,
+    ) -> Result<Vec<JoinHandle<()>>> {
         let mut workers = Vec::with_capacity(worker_threads);
         let safe_prefix: String = fs
             .vol_id
@@ -150,40 +158,102 @@ impl FuseSession {
             let fs_c = fs.clone();
             let stop_c = stop.clone();
             let tids_c = worker_tids.clone();
-            let handle = std::thread::Builder::new()
+            let res = std::thread::Builder::new()
                 .name(format!("fuse-{}-w{}", safe_prefix, idx))
                 .stack_size(FUSE_WORKER_STACK_BYTES)
                 .spawn(move || {
-                    tids_c[idx].store(sys::current_pthread_id(), Ordering::Release);
+                    {
+                        let mut slot = tids_c[idx].lock();
+                        *slot = Some(sys::current_pthread_id());
+                    }
                     fuse_worker_loop(fd, fs_c, stop_c);
-                    tids_c[idx].store(0, Ordering::Release);
+                    {
+                        let mut slot = tids_c[idx].lock();
+                        *slot = None;
+                    }
                     if owns_fd {
                         unsafe { libc::close(fd) };
                     }
-                })
-                .expect("failed to spawn fuse worker thread");
-            workers.push(handle);
+                });
+            match res {
+                Ok(handle) => workers.push(handle),
+                Err(e) => {
+                    if owns_fd {
+                        unsafe { libc::close(fd) };
+                    }
+                    stop.store(true, Ordering::SeqCst);
+                    Self::wake_and_join(worker_tids, &mut workers);
+                    return Err(anyhow!("failed to spawn fuse worker thread {}: {}", idx, e));
+                }
+            }
         }
+        Ok(workers)
+    }
 
-        Self {
+    fn spawn_workers(
+        fs: Arc<ArcFs>,
+        mountpoint: PathBuf,
+        master_fd: RawFd,
+        worker_threads: usize,
+    ) -> Result<Self> {
+        sys::install_fuse_wake_signal_handler();
+        let worker_threads = worker_threads.max(1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_tids = Arc::new(
+            (0..worker_threads)
+                .map(|_| parking_lot::Mutex::new(None))
+                .collect::<Vec<_>>(),
+        );
+        let workers =
+            Self::spawn_worker_threads(&fs, master_fd, worker_threads, &stop, &worker_tids)?;
+
+        Ok(Self {
             vol_id: fs.vol_id.clone(),
             mountpoint,
             fs,
             master_fd,
+            worker_threads,
             stop,
             worker_tids,
             workers,
             handed_off: AtomicBool::new(false),
-        }
+        })
     }
 
-    fn interrupt_blocking_workers(&self) {
-        for slot in self.worker_tids.iter() {
-            let tid = slot.load(Ordering::Acquire);
-            if tid != 0 {
+    /// Synchronized periodic SIGUSR1 waker + join loop.
+    /// Holds each worker's slot mutex while calling `pthread_kill`, preventing musl `pthread_t` UAF (`SIGSEGV`).
+    fn wake_and_join(
+        worker_tids: &Arc<Vec<parking_lot::Mutex<Option<usize>>>>,
+        workers: &mut Vec<JoinHandle<()>>,
+    ) {
+        if workers.is_empty() {
+            return;
+        }
+        let tids_waker = worker_tids.clone();
+        let waker_done = Arc::new(AtomicBool::new(false));
+        let waker_done_c = waker_done.clone();
+        let waker = std::thread::spawn(move || {
+            while !waker_done_c.load(Ordering::Acquire) {
+                for slot in tids_waker.iter() {
+                    let g = slot.lock();
+                    if let Some(tid) = *g {
+                        sys::wake_pthread_sigusr1(tid);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+        for slot in worker_tids.iter() {
+            let g = slot.lock();
+            if let Some(tid) = *g {
                 sys::wake_pthread_sigusr1(tid);
             }
         }
+        for w in workers.drain(..) {
+            let _ = w.join();
+        }
+        waker_done.store(true, Ordering::Release);
+        let _ = waker.join();
     }
 
     /// Gracefully stop & join ALL workers before SCM_RIGHTS hot upgrade without unmounting or dropping requests.
@@ -193,36 +263,12 @@ impl FuseSession {
     ) -> (RawFd, HandoffMountState) {
         self.handed_off.store(true, Ordering::SeqCst);
         self.stop.store(true, Ordering::SeqCst);
+        self.fs.master_fuse_fd.store(0, Ordering::Release);
         self.fs.inodes.locks.wake_for_shutdown();
 
-        // Repeatedly nudge any worker entering/sleeping in blocking `read(/dev/fuse)` via SIGUSR1 (`EINTR`)
-        let tids_waker = self.worker_tids.clone();
-        let waker_done = Arc::new(AtomicBool::new(false));
-        let waker_done_c = waker_done.clone();
-        let waker = std::thread::spawn(move || {
-            while !waker_done_c.load(Ordering::Acquire) {
-                let mut any_alive = false;
-                for slot in tids_waker.iter() {
-                    let tid = slot.load(Ordering::Acquire);
-                    if tid != 0 {
-                        any_alive = true;
-                        sys::wake_pthread_sigusr1(tid);
-                    }
-                }
-                if !any_alive {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(2));
-            }
-        });
-        self.interrupt_blocking_workers();
-
-        // Join every worker so all in-flight replies finish, cloned fds close, and zero requests are lost
-        for w in self.workers.drain(..) {
-            let _ = w.join();
-        }
-        waker_done.store(true, Ordering::Release);
-        let _ = waker.join();
+        Self::wake_and_join(&self.worker_tids, &mut self.workers);
+        // Flush all dirty userspace write-behind buffers before handoff so zero acknowledged writes are lost
+        self.fs.flush_all_writebufs();
 
         let state = HandoffMountState {
             vol_id: self.vol_id.clone(),
@@ -246,20 +292,41 @@ impl FuseSession {
         (self.master_fd, state)
     }
 
+    /// Respawn FUSE workers on `master_fd` if an attempted SCM_RIGHTS handoff failed before transfer completed.
+    pub fn resume_workers_after_failed_handoff(&mut self) -> Result<()> {
+        if self.master_fd < 0 || !self.workers.is_empty() {
+            return Ok(());
+        }
+        self.handed_off.store(false, Ordering::SeqCst);
+        self.stop.store(false, Ordering::SeqCst);
+        self.fs.inodes.locks.reset_shutdown();
+        self.fs
+            .master_fuse_fd
+            .store(self.master_fd as u64, Ordering::Release);
+        self.workers = Self::spawn_worker_threads(
+            &self.fs,
+            self.master_fd,
+            self.worker_threads,
+            &self.stop,
+            &self.worker_tids,
+        )?;
+        Ok(())
+    }
+
     /// Stop workers and unmount cleanly (usable via `&mut self` even while other Arcs exist).
     pub fn unmount_in_place(&mut self) -> Result<()> {
+        self.fs.flush_all_writebufs();
         self.stop.store(true, Ordering::SeqCst);
+        self.fs.master_fuse_fd.store(0, Ordering::Release);
         self.fs.inodes.locks.wake_for_shutdown();
-        sys::umount_lazy(&self.mountpoint)?;
+        let umount_res = sys::umount_lazy(&self.mountpoint);
+        // MUST join all worker threads BEFORE closing master_fd (eliminates FD reuse / cross-FD corruption!)
+        Self::wake_and_join(&self.worker_tids, &mut self.workers);
         if self.master_fd >= 0 {
             unsafe { libc::close(self.master_fd) };
             self.master_fd = -1;
-            self.fs.master_fuse_fd.store(0, Ordering::Release);
         }
-        self.interrupt_blocking_workers();
-        for w in self.workers.drain(..) {
-            let _ = w.join();
-        }
+        umount_res?;
         Ok(())
     }
 
@@ -270,18 +337,17 @@ impl FuseSession {
 
 impl Drop for FuseSession {
     fn drop(&mut self) {
+        self.fs.flush_all_writebufs();
         self.stop.store(true, Ordering::SeqCst);
+        self.fs.master_fuse_fd.store(0, Ordering::Release);
         self.fs.inodes.locks.wake_for_shutdown();
         if !self.handed_off.load(Ordering::SeqCst) {
             let _ = sys::umount_lazy(&self.mountpoint);
-            if self.master_fd >= 0 {
-                unsafe { libc::close(self.master_fd) };
-                self.master_fd = -1;
-            }
         }
-        self.interrupt_blocking_workers();
-        for w in self.workers.drain(..) {
-            let _ = w.join();
+        Self::wake_and_join(&self.worker_tids, &mut self.workers);
+        if !self.handed_off.load(Ordering::SeqCst) && self.master_fd >= 0 {
+            unsafe { libc::close(self.master_fd) };
+            self.master_fd = -1;
         }
     }
 }
@@ -302,7 +368,7 @@ fn fuse_worker_loop(fd: RawFd, fs: Arc<ArcFs>, stop: Arc<AtomicBool>) {
     // In Linux `fs/fuse/dev.c` (`fuse_dev_do_read`), blocking `read()` waits via
     // `wait_event_interruptible_exclusive(fiq->waitq)` (`WQ_FLAG_EXCLUSIVE`), waking ONLY ONE worker
     // thread per request in 1 syscall with zero 32-thread thundering herd!
-    while !stop.load(Ordering::Acquire) {
+    while !stop.load(Ordering::SeqCst) {
         let n = unsafe { libc::read(fd, in_buf.as_mut_ptr() as *mut libc::c_void, in_buf.len()) };
         if n < 0 {
             let err = sys::last_errno();
@@ -349,16 +415,25 @@ fn fuse_worker_loop(fd: RawFd, fs: Arc<ArcFs>, stop: Arc<AtomicBool>) {
             }
         };
         if let Some(reply_len) = reply_len_opt {
-            let w = unsafe { libc::write(fd, out_buf.as_ptr() as *const libc::c_void, reply_len) };
-            if w < 0 {
+            // Retry reply write on EINTR (SIGUSR1) so an already-read kernel request is NEVER left unreplied!
+            loop {
+                let w =
+                    unsafe { libc::write(fd, out_buf.as_ptr() as *const libc::c_void, reply_len) };
+                if w >= 0 {
+                    break;
+                }
                 let err = sys::last_errno();
-                if err != libc::ENOENT && err != libc::EINTR {
+                if err == libc::EINTR {
+                    continue;
+                }
+                if err != libc::ENOENT {
                     tracing::debug!(
                         vol_id = %fs.vol_id,
                         errno = err,
                         "write reply to /dev/fuse failed"
                     );
                 }
+                break;
             }
         }
     }

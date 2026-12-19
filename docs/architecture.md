@@ -38,25 +38,25 @@
 │   │   └── node_<node_name>.slot               # 每台宿主机每 2s O_DIRECT 独占覆写的 PVC 增量统计槽
 │   └── blobs/
 │       └── <vol_id>/                           # 按 PVC 严格物理隔离的 S3 冷对象（.tar 包与冷大文件）引用账本
-│           ├── inflight.log                    # 该卷唯一冷化责任节点上传前预登记（防节点断电残留孤儿对象）
-│           ├── meta/<blob_id>.meta             # 64B 定长对象元数据（total_bytes, created_at）
-│           └── ref_deltas_<node_name>.log      # 各节点无锁顺序追加的引用增减记录（克隆 +len / 删改释放 -len）
+│           ├── inflight/<blob_id>.inflight     # 上传前按对象预登记的独立标记（防节点断电残留孤儿对象，兼容旧版 inflight.log）
+│           ├── meta/<blob_id>.meta             # JSON 对象元数据（blob_id, s3_key, kind, total_bytes, created_at_secs, member_paths）
+│           └── ref_deltas_<node>_YYYYMMDD.log  # 各节点按日轮转无锁追加的引用增减记录（克隆 +len / 删改释放 -len）
 │
 ├── volumes/                                    # 活跃业务 PVC 数据区（vol_id 直接采用 ${ns}-${pvc}-${pv} 可读命名）
 │   └── <vol_id>/                               # FUSE 会话通过 openat2(RESOLVE_IN_ROOT) 严格锁死此边界
-│       ├── .meta.json                          # 静态卷标识（记录 16B vol_uuid 与原 ns/pvc，供统计槽与整卷恢复使用）
+│       ├── .meta.json                          # 静态卷标识（记录 16B vol_uuid、原 ns/pvc 及跨重命名恢复的 storage_id）
 │       ├── data/                               # 暴露给业务 Pod 的根目录 "/"（内置虚拟只读面板 "/.arc_stats"）
 │       └── .trash/                             # 暴露给业务 Pod 的 "/.trash" 文件级自助回收站
 │
 └── .vol_trash/                                 # PVC 整卷软删除回收站（防误执行 kubectl delete pvc）
-    └── <vol_id>_<deleted_unix_ts>/
+    └── <vol_id>_<deleted_unix_ts>_<uuid6>/
 ```
 
 ### 2.2 后端对象存储（S3）键空间布局
 
-所有下沉至 S3 的对象统一按 `vol_id` 前缀严格分区：
-* **小文件聚合包（`< 16 MiB` 同目录聚合）**：`s3://<bucket>/volumes/<vol_id>/packs/<yyyy-mm>/<pack_uuid>.tar`
-* **冷大文件（`>= 16 MiB` 独立对象）**：`s3://<bucket>/volumes/<vol_id>/large/<inode_hex>_<gen>`
+所有下沉至 S3 的对象统一按配置前缀 `<prefix>`（默认 `arcio/`）与 `storage_id`（默认即 `vol_id`）严格分区：
+* **小文件聚合包（`< 16 MiB` 同目录聚合）**：`s3://<bucket>/<prefix>volumes/<storage_id>/packs/<yyyy-mm>/p_<uuid12>.tar`
+* **冷大文件（`>= 16 MiB` 独立对象）**：`s3://<bucket>/<prefix>volumes/<storage_id>/large/l_<uuid12>`
 
 > **前缀隔离核心收益**：当某个已删除 PVC 在 `.vol_trash` 度过保留期需要彻底物理销毁时，只需按 `volumes/<vol_id>/` 前缀批量删除 S3 对象并移除本地目录即可，**0 跨 PVC 引用耦合、0 孤儿对象泄漏**。
 
@@ -89,7 +89,7 @@ flowchart LR
     CAN_PT -->|"否 (已配 Data QoS 或 剩余配额不超 4GiB)"| PATH2["通路二：FUSE 页缓存 + splice() 严控代理<br/>逐笔精确扣减 PVC Quota 与 QoS 令牌桶<br/>禁开 DIRECT_IO，100% 兼容 mmap"]
 
     IS_COLD -->|"是 (S3 冷存根)"| IS_WRITE{"写模式打开<br/>(O_WRONLY / O_RDWR / TRUNC)?"}
-    IS_WRITE -->|"否 (只读访问)"| PATH3A["通路三(读)：L1 内存池 / 可选 L2 本地 NVMe / S3 条带化流式读<br/>不回刷共享全闪 · 连续命中 3 个以上小文件触发 64MiB .tar 预取<br/>拦截 FUSE_LSEEK 防稀疏洞误判"]
+    IS_WRITE -->|"否 (只读访问)"| PATH3A["通路三(读)：L1 内存池 / 可选 L2 本地 NVMe / S3 条带化流式读<br/>不回刷共享全闪 · 连续命中 2 个以上小文件触发 64MiB .tar 预取<br/>拦截 FUSE_LSEEK 防稀疏洞误判"]
     IS_WRITE -->|"是 (改写冷文件)"| PATH3B["通路三(写)：无锁崩溃安全写时转热<br/>O_TRUNC 直接删存根；局部写拉回同目录临时文件后原子 rename<br/>转热后按条件进入通路一或通路二"]
 ```
 
@@ -107,9 +107,9 @@ flowchart LR
 * **全通路系统调用与拷贝卸载加速**：
   * **`FOPEN_NOFLUSH` 零阻塞关闭**：`FUSE_OPEN` 统一置位 `FOPEN_NOFLUSH`，砍掉业务进程每次 `close(fd)` 触发的同步阻塞 `FUSE_FLUSH` 陷入（刷盘与配额结算由内核直通/`fsync` 与异步 `FUSE_RELEASE` 完成），海量小文件连续开闭吞吐提升 25%~40%。
   * **`1 MiB` 大帧与预读窗口**：FUSE 挂载协商 `max_pages = 256`（单次请求上限从默认 `128 KiB` 提升至 `1 MiB`），并将挂载点内核 `bdi/read_ahead_kb` 自动调优至 `4~16 MiB`。
-  * **`FUSE_COPY_FILE_RANGE` / `FICLONE` 服务端拷贝与秒级零拷贝克隆（`cp --reflink` / `arcctl clone`）**：
+  * **`FUSE_COPY_FILE_RANGE` / `FICLONE` 服务端拷贝与秒级零拷贝克隆（`cp --reflink`）**：
     * **热文件克隆**：直接下推底层 `/mnt/flash` 的 `ioctl(FICLONE)`（支持 Reflink 的全闪瞬时零空间克隆）或服务端 `copy_file_range`（零宿主机网卡流量）；
-    * **冷存根文件零拷贝克隆（无需快照状态机）**：克隆已下沉的冷文件（含 `pack://` 小文件与 `large://` 大对象）或百 TB 冷数据集目录时，**0 S3 下载、0 S3 拷贝**——仅在本地新建 `0` 字节空壳 Inode 复制原文件的 `user.arc.tier` 属性，同步累加该 PVC 的 `logical_used` 与 `inodes_used`（防无限克隆配额放大，而 `flash_used` 与物理 S3 增量为 `0`），并向 `blobs/<vol_id>/ref_deltas_<node>.log` 顺序追加一条引用增量 `<blob_id> +<len>`（任一克隆副本后续被删或写时转热仅扣减 `-<len>`，直至对象净存活字节归零才删除 S3 对象），容器内执行 `cp -r --reflink=auto src_dir exp_dir` 即可秒级拉出独立可写实验副本。
+    * **冷存根文件零拷贝克隆（无需快照状态机）**：克隆已下沉的冷文件（含 `pack://` 小文件与 `large://` 大对象）或百 TB 冷数据集目录时，**0 S3 下载、0 S3 拷贝**——仅在本地新建 `0` 字节空壳 Inode 复制原文件的 `user.arc.tier` 属性，同步累加该 PVC 的 `logical_used`、`s3_used` 与 `inodes_used`（防无限克隆配额放大，而 `flash_used` 与物理 S3 增量为 `0`），并向 `blobs/<storage_id>/ref_deltas_<node>_YYYYMMDD.log` 顺序追加一条引用增量 `<blob_id> +<len>`（任一克隆副本后续被删或写时转热仅扣减 `-<len>`，直至对象净存活字节归零才删除 S3 对象），容器内执行 `cp -r --reflink=auto src_dir exp_dir` 即可秒级拉出独立可写实验副本。
 
 ### 3.2 通路二：限流与满额收紧期受控代理（`splice` + 零双缓存 + `mmap` 兼容）
 
@@ -122,13 +122,13 @@ flowchart LR
 
 1. **冷读零全闪写放大 + 条带化并发预读**：
    * 读取冷存根文件时数据直返应用缓冲区，**不回写共享 `/mnt/flash`、不加跨机锁**，冷扫描不会挤占昂贵的全闪热配额。
-   * **多 IP 负载均衡与大文件条带预取**：S3 客户端内置 DNS A 记录轮询连接池（绕过 K8s Service 单 VIP 长连接哈希偏斜，均匀打散至多个后端 S3 网关）；对冷大文件顺序读取自动启用 **`4 x 4MiB` 滑动窗口并发 `Range GET`**，单文件冷读即可打满宿主机 25G/100G 网卡。
+   * **多 IP 负载均衡与大文件条带预取**：S3 客户端内置多连接 HTTP/2 并发池；对冷大文件顺序读取自动启用 **`8 MiB` 分块与最多 `14` 块（`112 MiB`）滑动窗口并发 `Range GET` 预取**，单文件冷读即可打满宿主机 25G/100G 网卡。
 2. **根除稀疏空洞全零损坏陷阱（`FUSE_LSEEK` + 虚拟 `st_blocks`）**：
    * 冷存根在底层全闪被 `ftruncate(0)` 后实际物理块为 0，而 `getattr` 返回原逻辑大小 `st_size = sz`。
    * 若不加处理，标准工具（`cp`、`tar`、`rsync`）检测到 `st_blocks == 0 && st_size > 0` 会调用 `lseek(fd, 0, SEEK_DATA)` 探测数据区，底层空文件返回 `-ENXIO` 会使工具误判整文件为全零稀疏空洞，从而跳过 `read()` 直接生成全零坏文件。
    * **ArcIO 修复机制**：`getattr` 对冷存根统一按 `(sz + 511) / 512` 虚拟上报 `st_blocks`（真实全闪占用通过监控与 `user.arc.stat` 暴露），并**显式拦截 `FUSE_LSEEK`**，对冷存根始终报告 `[0, sz)` 区间为 `SEEK_DATA`。
 3. **同目录 `.tar` 自适应 L1 内存整包预取 + 可选 L2 本地 NVMe 只读缓存**：
-   * **顺序度检测器（Sequential Detector）**：某父目录下的前 `1~2` 次孤立冷小文件读取仅发送精准字节区间 `Range: bytes=off-(off+len-1)`；一旦滑动窗口内同一父目录连续命中 `>= 3` 个冷小文件，立即异步用 **1 次 S3 GET** 将整个 `64MiB .tar` 拉入本机 **L1 弹性内存预取池**，后续数千相邻小文件（打包时已按目录序排列）**100% 在本机内存以 `0.01ms` 顺序命中返回**。
+   * **顺序度检测器（Sequential Detector）**：某父目录下的首次孤立冷小文件读取仅发送精准字节区间 `Range: bytes=off-(off+len-1)`；一旦 `5s` 滑动窗口内同一父目录连续命中 `>= 2` 个冷小文件，立即异步用 **1 次 S3 GET** 将整个 `64MiB .tar` 拉入本机 **L1 弹性内存预取池**，后续数千相邻小文件（打包时已按目录序排列）**100% 在本机内存以 `0.01ms` 顺序命中返回**。
    * **可选宿主机本地 NVMe L2 不可变缓存（零一致性代价）**：由于下沉至 S3 的 `.tar` 包与冷大对象均以唯一 UUID / 代次命名、**内容 100% 永久不可变（Content-Immutable）**，当 GPU/计算节点配置了本地闲置 NVMe 缓存目录时，从 L1 内存池淘汰的冷包/冷块通过 `io_uring` 异步落入本地 NVMe 定长环形缓存文件——**无需任何跨节点缓存失效协议、宕机随时丢弃无损、不占一分共享全闪 `flash_quota`**，使百 GB~数 TB 冷数据集从第 2 个训练 Epoch 起直接跑出本机 PCIe NVMe `10~20 GiB/s` 吞吐。
 4. **无锁崩溃安全写时转热（Crash-Atomic CoW Hydration）**：
    * 若以 `O_TRUNC` 打开覆写：直接移除 `user.arc.tier` 属性并登记旧包失效墓碑，瞬间转为普通全闪热文件（`0` S3 下载）；
@@ -153,12 +153,12 @@ sequenceDiagram
     participant F as /mnt/flash (全闪底座 PVC · noatime)
     participant S3 as S3 对象存储
 
-    W->>F: 1. 预追加 blobs/{vol_id}/inflight.log 记录待上传 s3_key
+    W->>F: 1. 预写入 blobs/{storage_id}/inflight/{blob_id}.inflight 标记待上传 s3_key
     W->>F: 2. 按目录序读取同父目录 16MiB 以下冷小文件，拼装 64MiB 未压缩 .tar 并计算 XXH3-64 (大文件直传 large/)
     Note over W,S3: .tar 内每文件数据区天然 512B 对齐，记录 {off, len, sz, xxh3}
-    W->>S3: 3. PUT s3://{bucket}/volumes/{vol_id}/packs/{pack_id}.tar
-    W->>F: 4. 写出 64B blobs/{vol_id}/meta/{blob_id}.meta 并清理 inflight 记录
-    W->>F: 5. 尝试非阻塞 F_OFD_SETLK 写锁，仅核对 (mtime, size) 未变 (显式忽略 chmod/chown 引起的 ctime 变更)
+    W->>S3: 3. PUT s3://{bucket}/{prefix}volumes/{storage_id}/packs/{pack_id}.tar
+    W->>F: 4. 原子提交 blobs/{storage_id}/meta/{blob_id}.meta 并校验删除 .inflight 标记
+    W->>F: 5. 尝试非阻塞 F_OFD_SETLK 写锁，严格核对 (dev, ino, size, mtime, ctime) 未变
     W->>F: 6. 写入 user.arc.tier="pack://..." 后调用 ftruncate(fd, 0) 瞬间释放 100% 全闪块
     Note over W,F: 若步骤 5 发现文件正被打开或上传期间内容被改写，自动跳过掏空并将该片段记入 ref_deltas 扣减
 ```
@@ -186,12 +186,13 @@ sequenceDiagram
      ```c
      struct NodeSlotFrameHeader {
          uint32_t magic;          // 0x41524353 ("ARCS")
-         uint32_t version;        // 1
+         uint32_t version;        // 2
          uint64_t seq_no;         // 单调递增帧序号
          uint64_t timestamp_ms;   // 节点活跃心跳时间戳
          uint32_t volume_count;   // 本节点活跃或累计变更 PVC 条目数
+         uint32_t reserved;       // 0
      };
-     // 紧跟 volume_count 个 PvcStatDelta { vol_uuid[16] (取自 .meta.json), logical_delta, flash_delta, s3_delta, inode_delta, io_counters... }
+     // 紧跟 volume_count 个 PvcStatDelta { vol_uuid[16], baseline_epoch, logical_delta, flash_delta, s3_delta, trash_delta, inode_delta, io_counters... }
      struct NodeSlotFrameFooter {
          uint64_t seq_no_mirror;  // 必须严格等于 Header.seq_no
          uint64_t xxh3_checksum;  // Header + Payload 的 XXH3-64 摘要

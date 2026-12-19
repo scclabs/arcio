@@ -34,7 +34,18 @@ impl TarPackBuilder {
     }
 
     pub fn add_file(&mut self, rel_path: &str, data: &[u8], mode: u32, mtime: u64) -> PackEntryMeta {
-        let clean = rel_path.trim_start_matches('/');
+        // Sanitize path against Tar Slip (`..`, NUL, leading `/`, empty path)
+        let sanitized: Vec<&str> = rel_path
+            .trim_start_matches('/')
+            .split('/')
+            .filter(|seg| !seg.is_empty() && *seg != "." && *seg != ".." && !seg.contains('\0'))
+            .collect();
+        let clean_owned = if sanitized.is_empty() {
+            format!("unnamed_{}", self.entries.len())
+        } else {
+            sanitized.join("/")
+        };
+        let clean = clean_owned.as_str();
         // If path > 100 bytes, emit GNU LongName ('L') header first so `tar -xf` preserves full path
         if clean.len() > 100 {
             let mut long_bytes = clean.as_bytes().to_vec();
@@ -131,12 +142,13 @@ fn write_numeric(dst: &mut [u8], val: u64) {
         dst[width] = 0;
     } else {
         dst.fill(0);
-        dst[0] = 0x80;
         let be = val.to_be_bytes();
         let dst_len = dst.len();
         let start = dst_len.saturating_sub(be.len());
         let copy_n = dst_len - start;
         dst[start..].copy_from_slice(&be[be.len() - copy_n..]);
+        // Set base-256 marker bit AFTER copying so 8-byte fields never overwrite 0x80
+        dst[0] |= 0x80;
     }
 }
 
@@ -184,5 +196,19 @@ mod tests {
         assert_eq!(field[0], 0x80);
         let decoded = u64::from_be_bytes(field[4..12].try_into().unwrap());
         assert_eq!(decoded, huge);
+
+        // 8-byte field base-256 must preserve high 0x80 marker bit
+        let mut field8 = [0u8; 8];
+        write_numeric(&mut field8, 3_000_000);
+        assert_eq!(field8[0] & 0x80, 0x80);
+        field8[0] &= 0x7f;
+        assert_eq!(u64::from_be_bytes(field8), 3_000_000);
+    }
+
+    #[test]
+    fn test_tar_pack_sanitizes_traversal_paths() {
+        let mut b = TarPackBuilder::with_capacity(4096);
+        let e = b.add_file("/../../etc/./passwd", b"x", 0o644, 1700000000);
+        assert_eq!(e.rel_path, "etc/passwd");
     }
 }

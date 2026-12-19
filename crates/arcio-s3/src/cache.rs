@@ -2,7 +2,7 @@ use crate::client::S3Client;
 use anyhow::Result;
 use arcio_common::set_path_mode;
 use bytes::Bytes;
-use dashmap::DashMap;
+use dashmap::{DashMap, DashSet};
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
@@ -115,9 +115,9 @@ impl Drop for MmapBlock {
     }
 }
 
-/// Sliding-window sequential detector per (vol_id, parent_ino) with bounded memory
+/// Sliding-window sequential detector per (vol_id, parent_ino) with strictly O(1) per-dir memory
 pub struct SequentialDetector {
-    windows: DashMap<(String, u64), VecDeque<Instant>>,
+    windows: DashMap<(String, u64), Instant>,
 }
 
 impl Default for SequentialDetector {
@@ -141,24 +141,35 @@ impl SequentialDetector {
     /// (preserves isolated single-file fault-injection semantics while triggering immediately on multi-file reads!).
     pub fn record_hit(&self, vol_id: &str, parent_ino: u64) -> bool {
         let now = Instant::now();
-        let cutoff = now - Duration::from_secs(10);
-        if self.windows.len() > MAX_SEQ_DETECTOR_ENTRIES {
-            self.windows
-                .retain(|_, q| q.back().map(|&t| t >= cutoff).unwrap_or(false));
+        let cutoff_opt = now.checked_sub(Duration::from_secs(10));
+        let key = (vol_id.to_string(), parent_ino);
+
+        if let Some(mut existing) = self.windows.get_mut(&key) {
+            let prev = *existing;
+            *existing = now;
+            return cutoff_opt.map(|c| prev >= c).unwrap_or(true);
         }
-        let mut entry = self
-            .windows
-            .entry((vol_id.to_string(), parent_ino))
-            .or_default();
-        while let Some(&front) = entry.front() {
-            if front < cutoff {
-                entry.pop_front();
-            } else {
-                break;
+
+        if self.windows.len() >= MAX_SEQ_DETECTOR_ENTRIES {
+            if let Some(cutoff) = cutoff_opt {
+                self.windows.retain(|_, &mut t| t >= cutoff);
+            }
+            if self.windows.len() >= MAX_SEQ_DETECTOR_ENTRIES {
+                // Hard cap prevents O(N^2) rescan storms during broad multi-thousand-dir scans
+                self.windows.clear();
             }
         }
-        entry.push_back(now);
-        entry.len() >= 2
+        match self.windows.entry(key) {
+            dashmap::mapref::entry::Entry::Occupied(mut occ) => {
+                let prev = *occ.get();
+                *occ.get_mut() = now;
+                cutoff_opt.map(|c| prev >= c).unwrap_or(true)
+            }
+            dashmap::mapref::entry::Entry::Vacant(vac) => {
+                vac.insert(now);
+                false
+            }
+        }
     }
 }
 
@@ -189,6 +200,7 @@ pub struct ColdCache {
     nvme_limit_bytes: u64,
     nvme_bytes: AtomicU64,
     nvme_lru: Mutex<VecDeque<(PathBuf, u64)>>,
+    nvme_paths: DashSet<PathBuf>,
     pub seq_detector: SequentialDetector,
 }
 
@@ -201,6 +213,7 @@ impl ColdCache {
     ) -> Self {
         let mut initial_nvme_lru = VecDeque::new();
         let mut initial_nvme_bytes = 0u64;
+        let initial_nvme_paths = DashSet::new();
 
         if let Some(ref d) = nvme_dir {
             let _ = std::fs::create_dir_all(d);
@@ -224,11 +237,13 @@ impl ColdCache {
             }
             existing.sort_by_key(|(mt, _, _)| *mt);
             for (_, p, sz) in existing {
+                initial_nvme_paths.insert(p.clone());
                 initial_nvme_lru.push_back((p, sz));
                 initial_nvme_bytes = initial_nvme_bytes.saturating_add(sz);
             }
             while initial_nvme_bytes > nvme_limit_bytes {
                 if let Some((old_p, old_sz)) = initial_nvme_lru.pop_front() {
+                    initial_nvme_paths.remove(&old_p);
                     let _ = std::fs::remove_file(old_p);
                     initial_nvme_bytes = initial_nvme_bytes.saturating_sub(old_sz);
                 } else {
@@ -239,7 +254,7 @@ impl ColdCache {
 
         Self {
             origin: Instant::now(),
-            ram_limit_bytes: ram_limit_bytes.max(64 * 1024 * 1024),
+            ram_limit_bytes: ram_limit_bytes.max(4096),
             idle_reclaim_secs: idle_reclaim_secs.max(5),
             ram_map: DashMap::with_shard_amount(64),
             ram_order: Mutex::new(VecDeque::new()),
@@ -249,6 +264,7 @@ impl ColdCache {
             nvme_limit_bytes,
             nvme_bytes: AtomicU64::new(initial_nvme_bytes),
             nvme_lru: Mutex::new(initial_nvme_lru),
+            nvme_paths: initial_nvme_paths,
             seq_detector: SequentialDetector::new(),
         }
     }
@@ -274,10 +290,46 @@ impl ColdCache {
             .unwrap_or(false)
     }
 
+    #[inline]
+    pub fn is_cached_on_nvme(&self, key: &str) -> bool {
+        if let Some(ref dir) = self.nvme_dir {
+            self.nvme_paths.contains(&nvme_key_path(dir, key))
+        } else {
+            false
+        }
+    }
+
+    /// Evict a key from BOTH L1 RAM and L2 NVMe cache (e.g. on XXH3 corruption detection).
     pub fn evict_key(&self, cache_key: &str) {
-        if let Some((_, blk)) = self.ram_map.remove(cache_key) {
-            if blk.reclaim() {
-                self.ram_bytes.fetch_sub(blk.len, Ordering::Relaxed);
+        {
+            let mut order = self.ram_order.lock();
+            if let Some((_, blk)) = self.ram_map.remove(cache_key) {
+                if blk.reclaim() {
+                    self.ram_bytes.fetch_sub(blk.len, Ordering::Relaxed);
+                }
+            }
+            order.retain(|k| k != cache_key);
+        }
+        if let Some(ref dir) = self.nvme_dir {
+            let p = nvme_key_path(dir, cache_key);
+            let mut q = self.nvme_lru.lock();
+            self.nvme_paths.remove(&p);
+            let _ = std::fs::remove_file(&p);
+            let mut removed_bytes = 0u64;
+            q.retain(|(ep, sz)| {
+                if *ep == p {
+                    removed_bytes = removed_bytes.saturating_add(*sz);
+                    false
+                } else {
+                    true
+                }
+            });
+            if removed_bytes > 0 {
+                let _ = self
+                    .nvme_bytes
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                        Some(cur.saturating_sub(removed_bytes))
+                    });
             }
         }
     }
@@ -330,8 +382,14 @@ impl ColdCache {
             let p = nvme_key_path(dir, cache_key);
             if let Ok(f) = std::fs::File::open(&p) {
                 if let Some(payload_start) = verify_nvme_header(&f, cache_key) {
+                    let file_len = f.metadata().ok()?.len();
                     let read_off = payload_start.checked_add(off)?;
-                    let mut buf = vec![0u8; len as usize];
+                    if read_off >= file_len {
+                        return None;
+                    }
+                    let capped_len = (file_len - read_off).min(len);
+                    let alloc_len = usize::try_from(capped_len).ok()?;
+                    let mut buf = vec![0u8; alloc_len];
                     let got = read_all_at(&f, &mut buf, read_off).ok()?;
                     if got > 0 {
                         buf.truncate(got);
@@ -343,42 +401,54 @@ impl ColdCache {
         None
     }
 
-    pub fn insert_pack(&self, cache_key: String, data: Bytes) {
+    fn insert_ram_only(&self, cache_key: &str, data: &Bytes) -> Vec<(String, Bytes)> {
         let sz = data.len();
         let now_ms = self.now_ms();
         let mut evicted_for_nvme: Vec<(String, Bytes)> = Vec::new();
-
-        if sz <= self.ram_limit_bytes {
-            if let Ok(blk) = MmapBlock::from_bytes(&data, now_ms) {
-                let blk_arc = Arc::new(blk);
-                let mut order = self.ram_order.lock();
-                if let Some((_, old)) = self.ram_map.remove(&cache_key) {
-                    if old.reclaim() {
-                        self.ram_bytes.fetch_sub(old.len, Ordering::Relaxed);
-                    }
+        if sz == 0 || sz > self.ram_limit_bytes {
+            return evicted_for_nvme;
+        }
+        if let Ok(blk) = MmapBlock::from_bytes(data, now_ms) {
+            let blk_arc = Arc::new(blk);
+            let mut order = self.ram_order.lock();
+            if let Some((_, old)) = self.ram_map.remove(cache_key) {
+                if old.reclaim() {
+                    self.ram_bytes.fetch_sub(old.len, Ordering::Relaxed);
                 }
-                while self.ram_bytes.load(Ordering::Relaxed) + sz > self.ram_limit_bytes {
-                    let Some(cand_key) = order.pop_front() else {
-                        break;
-                    };
-                    if let Some((_, evicted)) = self.ram_map.remove(&cand_key) {
-                        if !evicted.reclaimed.load(Ordering::Acquire) {
-                            if self.nvme_dir.is_some() {
+                order.retain(|k| k != cache_key);
+            }
+            while self.ram_bytes.load(Ordering::Relaxed) + sz > self.ram_limit_bytes {
+                let Some(cand_key) = order.pop_front() else {
+                    break;
+                };
+                if let Some((_, evicted)) = self.ram_map.remove(&cand_key) {
+                    if !evicted.reclaimed.load(Ordering::Acquire) {
+                        if let Some(ref dir) = self.nvme_dir {
+                            if !self.nvme_paths.contains(&nvme_key_path(dir, &cand_key)) {
                                 if let Some(raw) = evicted.slice(0, evicted.len, now_ms) {
                                     evicted_for_nvme.push((cand_key, raw));
                                 }
                             }
-                            if evicted.reclaim() {
-                                self.ram_bytes.fetch_sub(evicted.len, Ordering::Relaxed);
-                            }
+                        }
+                        if evicted.reclaim() {
+                            self.ram_bytes.fetch_sub(evicted.len, Ordering::Relaxed);
                         }
                     }
                 }
-                self.ram_map.insert(cache_key.clone(), blk_arc);
-                order.push_back(cache_key.clone());
-                self.ram_bytes.fetch_add(sz, Ordering::Relaxed);
             }
+            // Increment ram_bytes BEFORE publishing to ram_map to prevent transient underflow on concurrent evict
+            self.ram_bytes.fetch_add(sz, Ordering::Relaxed);
+            self.ram_map.insert(cache_key.to_string(), blk_arc);
+            order.push_back(cache_key.to_string());
         }
+        evicted_for_nvme
+    }
+
+    pub fn insert_pack(&self, cache_key: String, data: Bytes) {
+        if data.is_empty() {
+            return;
+        }
+        let evicted_for_nvme = self.insert_ram_only(&cache_key, &data);
 
         // Perform all disk I/O strictly OUTSIDE the RAM order mutex
         if let Some(ref dir) = self.nvme_dir {
@@ -389,12 +459,32 @@ impl ColdCache {
         }
     }
 
+    /// Async-safe variant that inserts into L1 RAM immediately and offloads L2 NVMe spill to `spawn_blocking`.
+    pub async fn insert_pack_async(self: &Arc<Self>, cache_key: String, data: Bytes) {
+        if data.is_empty() {
+            return;
+        }
+        let evicted_for_nvme = self.insert_ram_only(&cache_key, &data);
+        if self.nvme_dir.is_some() {
+            let cache = self.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Some(ref dir) = cache.nvme_dir {
+                    for (k, raw) in evicted_for_nvme {
+                        cache.spill_to_nvme(dir, &k, &raw);
+                    }
+                    cache.spill_to_nvme(dir, &cache_key, &data);
+                }
+            })
+            .await;
+        }
+    }
+
     fn spill_to_nvme(&self, dir: &Path, cache_key: &str, data: &[u8]) {
-        if self.nvme_limit_bytes == 0 {
+        if self.nvme_limit_bytes == 0 || data.is_empty() {
             return;
         }
         let p = nvme_key_path(dir, cache_key);
-        if p.exists() {
+        if self.nvme_paths.contains(&p) && p.exists() {
             return;
         }
         let key_bytes = cache_key.as_bytes();
@@ -427,18 +517,49 @@ impl ColdCache {
             Ok(())
         })();
 
-        if write_ok.is_ok() && std::fs::rename(&tmp, &p).is_ok() {
+        if write_ok.is_ok() {
             let mut q = self.nvme_lru.lock();
-            q.push_back((p, total_sz));
-            let mut total = self.nvme_bytes.fetch_add(total_sz, Ordering::Relaxed) + total_sz;
-            while total > self.nvme_limit_bytes {
-                if let Some((old_p, old_sz)) = q.pop_front() {
-                    let _ = std::fs::remove_file(old_p);
-                    self.nvme_bytes.fetch_sub(old_sz, Ordering::Relaxed);
-                    total = total.saturating_sub(old_sz);
-                } else {
-                    break;
+            if self.nvme_paths.contains(&p) && p.exists() {
+                let _ = std::fs::remove_file(&tmp);
+                return;
+            }
+            if std::fs::rename(&tmp, &p).is_ok() {
+                // Deduplicate any stale entry for `p` before pushing
+                let mut old_dup_sz = 0u64;
+                q.retain(|(ep, sz)| {
+                    if *ep == p {
+                        old_dup_sz = old_dup_sz.saturating_add(*sz);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if old_dup_sz > 0 {
+                    let _ = self.nvme_bytes.fetch_update(
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                        |cur| Some(cur.saturating_sub(old_dup_sz)),
+                    );
                 }
+                self.nvme_paths.insert(p.clone());
+                q.push_back((p, total_sz));
+                let mut total = self.nvme_bytes.fetch_add(total_sz, Ordering::Relaxed) + total_sz;
+                while total > self.nvme_limit_bytes {
+                    if let Some((old_p, old_sz)) = q.pop_front() {
+                        self.nvme_paths.remove(&old_p);
+                        let _ = std::fs::remove_file(old_p);
+                        let _ = self.nvme_bytes.fetch_update(
+                            Ordering::Relaxed,
+                            Ordering::Relaxed,
+                            |cur| Some(cur.saturating_sub(old_sz)),
+                        );
+                        total = total.saturating_sub(old_sz);
+                    } else {
+                        break;
+                    }
+                }
+            } else {
+                let _ = std::fs::remove_file(&tmp);
             }
         } else {
             let _ = std::fs::remove_file(&tmp);
@@ -507,7 +628,7 @@ impl ColdCache {
                                 bytes = data.len(),
                                 "prefetched cold .tar pack into L1 RAM"
                             );
-                            cache.insert_pack(s3_pack_key, data);
+                            cache.insert_pack_async(s3_pack_key, data).await;
                         }
                         Err(e) => {
                             tracing::warn!(
@@ -545,13 +666,20 @@ impl ColdCache {
         };
         let mut notified = std::pin::pin!(n.notified());
         notified.as_mut().enable();
-        if self.is_cached_in_ram(cache_key) {
+        // Re-check BOTH RAM cache and whether the exact same inflight leader is still registered
+        // (eliminates Notify::notify_waiters lost-wakeup hang on leader error/eviction!)
+        let still_inflight = self
+            .inflight_prefetch
+            .get(cache_key)
+            .map(|e| Arc::ptr_eq(e.value(), &n))
+            .unwrap_or(false);
+        if !still_inflight || self.is_cached_in_ram(cache_key) {
             return;
         }
         let _ = tokio::time::timeout(timeout, notified).await;
     }
 
-    /// Single-flight fetch of one `4 MiB` chunk (`{s3_key}#c{chunk_idx}`) of a large cold S3 object.
+    /// Single-flight fetch of one `8 MiB` chunk (`{s3_key}#c{chunk_idx}`) of a large cold S3 object.
     pub async fn get_or_fetch_large_chunk(
         self: &Arc<Self>,
         s3: &Arc<S3Client>,
@@ -560,18 +688,26 @@ impl ColdCache {
         chunk_idx: u64,
         total_size: u64,
     ) -> Result<(String, ColdReadSource)> {
-        let chunk_start = chunk_idx * LARGE_COLD_CHUNK_BYTES;
+        let chunk_start = chunk_idx
+            .checked_mul(LARGE_COLD_CHUNK_BYTES)
+            .ok_or_else(|| anyhow::anyhow!("large chunk offset overflow"))?;
         let chunk_len = (total_size.saturating_sub(chunk_start)).min(LARGE_COLD_CHUNK_BYTES);
         let chunk_key = format!("{}#c{}", s3_key, chunk_idx);
 
         if self.is_cached_in_ram(&chunk_key) {
             return Ok((chunk_key, ColdReadSource::RamPack));
         }
+        if self.is_cached_on_nvme(&chunk_key) {
+            return Ok((chunk_key, ColdReadSource::NvmeL2));
+        }
 
-        // Coalesce concurrent readers hitting the exact same 4 MiB chunk
+        // Coalesce concurrent readers hitting the exact same 8 MiB chunk
         loop {
             if self.is_cached_in_ram(&chunk_key) {
                 return Ok((chunk_key, ColdReadSource::RamPack));
+            }
+            if self.is_cached_on_nvme(&chunk_key) {
+                return Ok((chunk_key, ColdReadSource::NvmeL2));
             }
             let wait_existing = match self.inflight_prefetch.entry(chunk_key.clone()) {
                 dashmap::mapref::entry::Entry::Occupied(occ) => Err(occ.get().clone()),
@@ -589,6 +725,17 @@ impl ColdCache {
                     if self.is_cached_in_ram(&chunk_key) {
                         return Ok((chunk_key, ColdReadSource::RamPack));
                     }
+                    if self.is_cached_on_nvme(&chunk_key) {
+                        return Ok((chunk_key, ColdReadSource::NvmeL2));
+                    }
+                    let still_same_leader = self
+                        .inflight_prefetch
+                        .get(&chunk_key)
+                        .map(|e| Arc::ptr_eq(e.value(), &n))
+                        .unwrap_or(false);
+                    if !still_same_leader {
+                        continue;
+                    }
                     let _ = tokio::time::timeout(Duration::from_secs(10), waiter).await;
                     continue;
                 }
@@ -600,12 +747,12 @@ impl ColdCache {
                 notify: leader_notify,
             };
             let data = s3.get_range(vol_id, s3_key, chunk_start, chunk_len).await?;
-            self.insert_pack(chunk_key.clone(), data);
+            self.insert_pack_async(chunk_key.clone(), data).await;
             return Ok((chunk_key, ColdReadSource::S3));
         }
     }
 
-    /// Spawn sliding-window async prefetch of upcoming `4 MiB` chunks (`start_chunk .. start_chunk + window`).
+    /// Spawn sliding-window async prefetch of upcoming `8 MiB` chunks (`start_chunk .. start_chunk + window`).
     #[allow(clippy::too_many_arguments)]
     pub fn spawn_large_window_prefetch(
         self: &Arc<Self>,
@@ -618,10 +765,15 @@ impl ColdCache {
         total_size: u64,
     ) {
         let total_chunks = total_size.div_ceil(LARGE_COLD_CHUNK_BYTES);
-        let end_chunk = (start_chunk + window_chunks).min(total_chunks);
+        let end_chunk = start_chunk.saturating_add(window_chunks).min(total_chunks);
         for cidx in start_chunk..end_chunk {
+            let Some(c_start) = cidx.checked_mul(LARGE_COLD_CHUNK_BYTES) else {
+                break;
+            };
             let chunk_key = format!("{}#c{}", s3_key, cidx);
-            if self.is_cached_in_ram(&chunk_key) || self.inflight_prefetch.contains_key(&chunk_key)
+            if self.is_cached_in_ram(&chunk_key)
+                || self.is_cached_on_nvme(&chunk_key)
+                || self.inflight_prefetch.contains_key(&chunk_key)
             {
                 continue;
             }
@@ -634,7 +786,6 @@ impl ColdCache {
                 let s3_c = s3.clone();
                 let vid = vol_id.to_string();
                 let skey = s3_key.to_string();
-                let c_start = cidx * LARGE_COLD_CHUNK_BYTES;
                 let c_len = (total_size.saturating_sub(c_start)).min(LARGE_COLD_CHUNK_BYTES);
                 let guard = InflightNotifyGuard {
                     map: self.inflight_prefetch.clone(),
@@ -644,7 +795,7 @@ impl ColdCache {
                 rt.spawn(async move {
                     let _guard = guard;
                     if let Ok(data) = s3_c.get_range(&vid, &skey, c_start, c_len).await {
-                        cache.insert_pack(chunk_key, data);
+                        cache.insert_pack_async(chunk_key, data).await;
                     }
                 });
             }
@@ -722,6 +873,12 @@ mod tests {
             assert_eq!(src, ColdReadSource::NvmeL2);
             // Wrong key must never match
             assert!(c2.get_slice("vol-b/packs/p1.tar", 0, 4).is_none());
+            // evict_key must purge BOTH RAM and NVMe L2
+            assert!(c2.is_cached_on_nvme("vol-a/packs/p1.tar"));
+            c2.evict_key("vol-a/packs/p1.tar");
+            assert!(!c2.is_cached_on_nvme("vol-a/packs/p1.tar"));
+            assert_eq!(c2.nvme_used_bytes(), 0);
+            assert!(c2.get_slice("vol-a/packs/p1.tar", 0, 4).is_none());
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

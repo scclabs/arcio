@@ -58,12 +58,12 @@ flowchart TB
   * **热读写双直通**：未设对应方向限速且剩余逻辑配额充足（如 `> 4GiB` 安全窗口）的热文件，**读写均自动激活 Linux `FUSE Passthrough` 内核直通**（可写直通句柄通过后台 `200ms` 轻量 `fstat()` 采样与 `close` 结算同步配额），大块读写、4KB 随机写与 `mmap` 均达 **98%+ 原生全闪性能**；
   * **临近满额与限流精准代理**：当 PVC 配置了带宽/IOPS QoS 或剩余配额进入 `< 4GiB`（或 `>= 95%`）收紧窗口时，自动切换至 FUSE 页缓存 + `splice()` 管道转发（完整兼容 PyTorch `safetensors` 等 `mmap` 场景），实现字节级精确配额拦截与令牌桶整形；
   * **`fuse-over-io-uring` 与零冗余元数据快路径**：Linux 6.12+ 自动启用 Per-CPU `io_uring` 无锁共享内存队列；利用底层 `st_size > 0` 短路跳过 99% 的 `getxattr` RPC，底层底座强制 `noatime` 配合内存时间轮布隆过滤器消除读触发的全闪元数据写风暴，并启用 `FOPEN_NOFLUSH`（零阻塞 `close`）、`FUSE_COPY_FILE_RANGE` 服务端零网卡拷贝及 RWO/Pin 目录自适应长效 Dcache TTL；
-  * **冷读零刷盘 + L1 内存预取 / 可选 L2 本地 NVMe 不可变缓存**：读取 S3 冷大文件采用多 IP 条带化并发 `Range GET` 直返（不回写污染共享全闪）；同一目录连续读取 `>= 3` 个冷小文件自动整包拉取 `64MiB .tar` 至本机 L1 弹性内存池（空闲通过 `MADV_DONTNEED` 归还内存），并支持利用 GPU 节点本地闲置 NVMe 作为零一致性开销的 **L2 不可变冷包环形缓存**，多 Epoch 冷数据训练直享本机 PCIe 极速。
+  * **冷读零刷盘 + L1 内存预取 / 可选 L2 本地 NVMe 不可变缓存**：读取 S3 冷大文件采用多 IP 条带化并发 `Range GET` 直返（不回写污染共享全闪）；同一目录连续读取 `>= 2` 个冷小文件自动整包拉取 `64MiB .tar` 至本机 L1 弹性内存池（空闲通过 `MADV_DONTNEED` 归还内存），并支持利用 GPU 节点本地闲置 NVMe 作为零一致性开销的 **L2 不可变冷包环形缓存**，多 Epoch 冷数据训练直享本机 PCIe 极速。
 * **双层零闪存负担回收站（防垃圾撑爆配额）**：
   * **文件级 `/.trash`**：容器内 `rm / rmdir` 自动 `O(1)` 原子重命名至挂载点 `/.trash/YYYY-MM-DD-HH/`（自动过滤 `< 5m` 短命文件与 `*.tmp / *.lock` 临时垃圾；当正常写入逼近配额满额时**自动按 FIFO 淘汰旧垃圾腾出空间**，绝不卡死在线训练），用户可在容器内直接 `mv` 秒级自助恢复；
   * **整卷级 `.vol_trash`**：误执行 `kubectl delete pvc` 时整卷软删除保留 N 天，支持一键恢复；进入两级回收站的数据在 **10 分钟内高优打包下沉至 S3 并释放全闪块**。
 * **零拷贝克隆、预热钉住与自查排障（看齐 JuiceFS 招牌体验）**：
-  * **秒级零拷贝克隆（`cp -r --reflink=auto` / `arcctl clone`）**：热文件下推底层 Reflink/服务端拷贝，冷存根仅复制空壳 Inode 并累加 S3 包引用计数，百 TB 数据集秒级拉出独立可写实验分支；
+  * **秒级零拷贝克隆（`cp -r --reflink=auto`）**：热文件下推底层 Reflink/服务端拷贝，冷存根仅复制空壳 Inode 并累加 S3 包引用计数，百 TB 数据集秒级拉出独立可写实验分支；
   * **阻塞式预热与热钉住（`warmup` & `pin`）**：支持在无 GPU `initContainer` 中触发并发预热并轮询就绪后再启动 GPU 主容器，支持核心权重/索引目录永驻全闪；
   * **免工具 `cat /.arc_stats` 与慢请求抓包 `arcctl trace`**：精简容器内无需安装 `getfattr`，直接 `cat /.arc_stats` 即可查看配额、各层缓存命中率及**累计被 QoS 限流时长**；运维可按需开启 `arcctl trace` 实时抓取慢请求明细。
 * **单进程热/冷舱壁隔离、零断流热升级与崩溃自愈**：本地全闪热路径与远端 S3 冷路径严格隔离（S3 抖动对热读写 0 影响）；正常升级走 K8s DaemonSet `maxSurge: 1` + `SCM_RIGHTS` 句柄移交（**0 断流**），极端 OOM `SIGKILL` 崩溃重启后自动重挂修复死挂载点。
@@ -75,11 +75,21 @@ flowchart TB
 ### 1. 部署 ArcIO（对接现有全闪 StorageClass 与 S3）
 
 ```bash
-helm install arcio ./charts/arcio -n arcio-system --create-namespace \
+kubectl create namespace arcio-system
+
+# 1. 创建 S3 凭证 Secret（如使用自定义 CA，可额外附带 --from-file=ca.crt=... 并设置 s3.caCertSecretKey=ca.crt）
+kubectl create secret generic arcio-s3-creds -n arcio-system \
+  --from-literal=endpoint="https://s3.internal.corp" \
+  --from-literal=bucket="arcio-hybrid-cold" \
+  --from-literal=prefix="arcio/" \
+  --from-literal=region="us-east-1" \
+  --from-literal=access-key="<ACCESS_KEY>" \
+  --from-literal=secret-key="<SECRET_KEY>"
+
+# 2. 使用 Helm 安装 ArcIO（如需复用已有全闪底座 PVC，可传 --set backingPool.existingClaim=<pvc-name>）
+helm install arcio ./charts/arcio -n arcio-system \
   --set backingPool.storageClass="cephfs-all-flash-rwx" \
   --set backingPool.size="50Ti" \
-  --set s3.endpoint="https://s3.internal.corp" \
-  --set s3.bucket="arcio-hybrid-cold" \
   --set s3.secretName="arcio-s3-creds" \
   --set node.nvmeL2CacheDir="/var/lib/arcio/nvme-cache"   # 可选：启用宿主机闲置本地 NVMe 缓存不可变 S3 冷包
 ```
@@ -136,14 +146,15 @@ cp -r --reflink=auto /mnt/data/base_dataset /mnt/data/exp_branch_v2
 setfattr -n user.arc.pin -v "1" /mnt/data/tokenizer/
 
 # 【平滑迁移与导入】将 200TiB 旧 JuiceFS 冷热分流迁入小容量全闪池，或 10 秒零搬运挂载外部存量 S3 桶
-arcctl migrate --cold-older-than 7d /mnt/old-juicefs team-ai/llm-corpus-pvc
-arcctl import-s3 s3://corp-datalake/openwebtext team-ai/llm-corpus-pvc:/openwebtext
+# （在已挂载 /mnt/flash 的 arcio-controller / arcio-node 容器中执行，并配置 ARCIO_S3_* 环境变量）
+arcctl migrate --cold-older-than 7d /mnt/old-juicefs team-ai-llm-corpus-pvc-pvc-8f91a2c0
+arcctl import-s3 corp-datalake openwebtext team-ai-llm-corpus-pvc-pvc-8f91a2c0 --target-subpath openwebtext
 
 # 【运维排障与兜底】实时抓取 >10ms 慢 I/O 请求、训练前并发预热、整卷恢复误删 PVC 或在线校准配额
-arcctl trace -n team-ai llm-corpus-pvc --slow-ms 10
-arcctl warmup -n team-ai llm-corpus-pvc --path /train_v2 --max-bw 10GiB/s --wait
-arcctl pvc restore --volume-id team-ai-llm-corpus-pvc-pvc-8f91a2c0 --to-pvc team-ai/llm-corpus-recovered
-arcctl quota reconcile -n team-ai llm-corpus-pvc
+arcctl trace --vol-id team-ai-llm-corpus-pvc-pvc-8f91a2c0 --slow-ms 10
+arcctl warmup --vol-id team-ai-llm-corpus-pvc-pvc-8f91a2c0 --subpath train_v2 --to-flash true
+arcctl pvc-restore --vol-id team-ai-llm-corpus-pvc-pvc-8f91a2c0 --new-vol-id team-ai-llm-corpus-recovered
+arcctl quota-reconcile --vol-id team-ai-llm-corpus-pvc-pvc-8f91a2c0
 ```
 
 ---

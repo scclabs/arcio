@@ -1,5 +1,6 @@
 IMAGE ?= ghcr.io/scclabs/arcio:dev
 TARGET ?= x86_64-unknown-linux-musl
+DOCKER_PLATFORM ?= $(if $(findstring aarch64,$(TARGET)),linux/arm64,linux/amd64)
 
 .PHONY: test build-linux image-push
 
@@ -13,4 +14,4 @@ build-linux:
 	cp target/$(TARGET)/release/arcctl dist/arcctl
 
 image-push: build-linux
-	docker buildx build --platform linux/amd64 -t $(IMAGE) --push .
+	docker buildx build --platform $(DOCKER_PLATFORM) -t $(IMAGE) --push .

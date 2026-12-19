@@ -8,9 +8,14 @@ imagePullSecrets: []
 internalAuth:
   create: true
   secretName: "arcio-internal-auth"
+  # Optional explicit tokens for deterministic GitOps / helm template rendering (auto-generated if empty)
+  internalToken: ""
+  handoffToken: ""
 
 networkPolicy:
   enabled: true
+  prometheusPodLabels:
+    app.kubernetes.io/name: prometheus
 
 sidecars:
   provisioner: registry.k8s.io/sig-storage/csi-provisioner:v5.3.0
@@ -58,7 +63,7 @@ node:
       memory: 64Mi
     limits:
       cpu: 8
-      memory: 2Gi
+      memory: 4Gi
 
 storageClass:
   create: true

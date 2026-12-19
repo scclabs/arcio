@@ -1,0 +1,7 @@
+# Exclude Rust build artifacts and repo metadata from Docker build context
+target/
+.git/
+docs/
+tests/
+charts/
+*.md
