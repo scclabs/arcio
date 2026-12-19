@@ -1,4 +1,4 @@
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -111,22 +111,24 @@ pub struct QuotaSyncUpdate {
     pub at_local_inode: i64,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-struct SyncedSnapshot {
-    baseline_epoch: u64,
-    remote_logical_base: i64,
-    remote_flash_base: i64,
-    remote_s3_base: i64,
-    remote_trash_base: i64,
-    remote_inode_base: i64,
-    synced_local_logical: i64,
-    synced_local_flash: i64,
-    synced_local_s3: i64,
-    synced_local_trash: i64,
-    synced_local_inode: i64,
+/// Lock-free SeqLock-protected synced baseline fields (readers perform zero atomic RMW writes,
+/// keeping the cache line in MESI Shared state across all FUSE worker cores).
+#[derive(Default)]
+struct AtomicSyncedSnapshot {
+    baseline_epoch: AtomicU64,
+    remote_logical_base: AtomicI64,
+    remote_flash_base: AtomicI64,
+    remote_s3_base: AtomicI64,
+    remote_trash_base: AtomicI64,
+    remote_inode_base: AtomicI64,
+    synced_local_logical: AtomicI64,
+    synced_local_flash: AtomicI64,
+    synced_local_s3: AtomicI64,
+    synced_local_trash: AtomicI64,
+    synced_local_inode: AtomicI64,
 }
 
-/// Per-PVC 3-dimensional Quota Tracker (logical, flash, inodes) with atomic cluster summary sync
+/// Per-PVC 3-dimensional Quota Tracker (logical, flash, inodes) with lock-free SeqLock cluster summary sync
 pub struct QuotaTracker {
     /// Local cumulative deltas for current `baseline_epoch` (reported to node_<name>.slot)
     pub local_logical_delta: AtomicI64,
@@ -135,8 +137,10 @@ pub struct QuotaTracker {
     pub local_trash_delta: AtomicI64,
     pub local_inode_delta: AtomicI64,
 
-    /// Atomic snapshot of cluster_summary totals + local baselines (prevents multi-field tearing)
-    synced: RwLock<SyncedSnapshot>,
+    /// SeqLock counter (even = stable, odd = writer updating) + writer mutex for rare 2s sync updates
+    sync_seq: AtomicU64,
+    sync_write_lock: Mutex<()>,
+    synced: AtomicSyncedSnapshot,
 
     /// Granted slice balance from controller AllocateQuotaSlice when >= 95%
     pub lease_bytes_remaining: AtomicI64,
@@ -157,54 +161,82 @@ impl QuotaTracker {
             local_s3_delta: AtomicI64::new(0),
             local_trash_delta: AtomicI64::new(0),
             local_inode_delta: AtomicI64::new(0),
-            synced: RwLock::new(SyncedSnapshot::default()),
+            sync_seq: AtomicU64::new(0),
+            sync_write_lock: Mutex::new(()),
+            synced: AtomicSyncedSnapshot::default(),
             lease_bytes_remaining: AtomicI64::new(0),
             lease_inodes_remaining: AtomicI64::new(0),
         }
     }
 
+    #[inline]
+    fn read_seqlock<T>(&self, f: impl Fn() -> T) -> T {
+        loop {
+            let s1 = self.sync_seq.load(Ordering::Acquire);
+            if (s1 & 1) != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let val = f();
+            std::sync::atomic::fence(Ordering::Acquire);
+            if self.sync_seq.load(Ordering::Relaxed) == s1 {
+                return val;
+            }
+        }
+    }
+
     pub fn baseline_epoch(&self) -> u64 {
-        self.synced.read().baseline_epoch
+        self.read_seqlock(|| self.synced.baseline_epoch.load(Ordering::Relaxed))
     }
 
+    #[inline]
     pub fn logical_used(&self) -> i64 {
-        let s = self.synced.read();
-        let cur = self.local_logical_delta.load(Ordering::Acquire);
-        s.remote_logical_base
-            .saturating_add(cur.saturating_sub(s.synced_local_logical))
-            .max(0)
+        self.read_seqlock(|| {
+            let base = self.synced.remote_logical_base.load(Ordering::Relaxed);
+            let synced_local = self.synced.synced_local_logical.load(Ordering::Relaxed);
+            let cur = self.local_logical_delta.load(Ordering::Relaxed);
+            base.saturating_add(cur.saturating_sub(synced_local)).max(0)
+        })
     }
 
+    #[inline]
     pub fn flash_used(&self) -> i64 {
-        let s = self.synced.read();
-        let cur = self.local_flash_delta.load(Ordering::Acquire);
-        s.remote_flash_base
-            .saturating_add(cur.saturating_sub(s.synced_local_flash))
-            .max(0)
+        self.read_seqlock(|| {
+            let base = self.synced.remote_flash_base.load(Ordering::Relaxed);
+            let synced_local = self.synced.synced_local_flash.load(Ordering::Relaxed);
+            let cur = self.local_flash_delta.load(Ordering::Relaxed);
+            base.saturating_add(cur.saturating_sub(synced_local)).max(0)
+        })
     }
 
+    #[inline]
     pub fn s3_used(&self) -> i64 {
-        let s = self.synced.read();
-        let cur = self.local_s3_delta.load(Ordering::Acquire);
-        s.remote_s3_base
-            .saturating_add(cur.saturating_sub(s.synced_local_s3))
-            .max(0)
+        self.read_seqlock(|| {
+            let base = self.synced.remote_s3_base.load(Ordering::Relaxed);
+            let synced_local = self.synced.synced_local_s3.load(Ordering::Relaxed);
+            let cur = self.local_s3_delta.load(Ordering::Relaxed);
+            base.saturating_add(cur.saturating_sub(synced_local)).max(0)
+        })
     }
 
+    #[inline]
     pub fn trash_used(&self) -> i64 {
-        let s = self.synced.read();
-        let cur = self.local_trash_delta.load(Ordering::Acquire);
-        s.remote_trash_base
-            .saturating_add(cur.saturating_sub(s.synced_local_trash))
-            .max(0)
+        self.read_seqlock(|| {
+            let base = self.synced.remote_trash_base.load(Ordering::Relaxed);
+            let synced_local = self.synced.synced_local_trash.load(Ordering::Relaxed);
+            let cur = self.local_trash_delta.load(Ordering::Relaxed);
+            base.saturating_add(cur.saturating_sub(synced_local)).max(0)
+        })
     }
 
+    #[inline]
     pub fn inodes_used(&self) -> i64 {
-        let s = self.synced.read();
-        let cur = self.local_inode_delta.load(Ordering::Acquire);
-        s.remote_inode_base
-            .saturating_add(cur.saturating_sub(s.synced_local_inode))
-            .max(0)
+        self.read_seqlock(|| {
+            let base = self.synced.remote_inode_base.load(Ordering::Relaxed);
+            let synced_local = self.synced.synced_local_inode.load(Ordering::Relaxed);
+            let cur = self.local_inode_delta.load(Ordering::Relaxed);
+            base.saturating_add(cur.saturating_sub(synced_local)).max(0)
+        })
     }
 
     /// Restore persisted local deltas across node restarts so accumulated usage is never lost.
@@ -217,50 +249,88 @@ impl QuotaTracker {
         trash: i64,
         inodes: i64,
     ) {
-        let mut s = self.synced.write();
-        s.baseline_epoch = epoch;
+        let _g = self.sync_write_lock.lock();
+        self.sync_seq.fetch_add(1, Ordering::AcqRel);
+        self.synced.baseline_epoch.store(epoch, Ordering::Relaxed);
         self.local_logical_delta.store(logical, Ordering::Release);
         self.local_flash_delta.store(flash, Ordering::Release);
         self.local_s3_delta.store(s3, Ordering::Release);
         self.local_trash_delta.store(trash, Ordering::Release);
         self.local_inode_delta.store(inodes, Ordering::Release);
+        self.sync_seq.fetch_add(1, Ordering::Release);
     }
 
     pub fn sync_from_summary(&self, u: QuotaSyncUpdate) {
-        let mut s = self.synced.write();
-        if u.baseline_epoch > s.baseline_epoch {
+        let _g = self.sync_write_lock.lock();
+        let cur_epoch = self.synced.baseline_epoch.load(Ordering::Relaxed);
+        if u.baseline_epoch < cur_epoch {
+            return;
+        }
+        self.sync_seq.fetch_add(1, Ordering::AcqRel);
+        if u.baseline_epoch > cur_epoch {
             // Reconcile epoch advanced: reset local deltas cleanly to avoid double-counting baseline.slot
             self.local_logical_delta.store(0, Ordering::Release);
             self.local_flash_delta.store(0, Ordering::Release);
             self.local_s3_delta.store(0, Ordering::Release);
             self.local_trash_delta.store(0, Ordering::Release);
             self.local_inode_delta.store(0, Ordering::Release);
-            s.baseline_epoch = u.baseline_epoch;
-            s.remote_logical_base = u.logical_total;
-            s.remote_flash_base = u.flash_total;
-            s.remote_s3_base = u.s3_total;
-            s.remote_trash_base = u.trash_total;
-            s.remote_inode_base = u.inodes_total;
-            s.synced_local_logical = 0;
-            s.synced_local_flash = 0;
-            s.synced_local_s3 = 0;
-            s.synced_local_trash = 0;
-            s.synced_local_inode = 0;
+            self.synced
+                .baseline_epoch
+                .store(u.baseline_epoch, Ordering::Relaxed);
+            self.synced
+                .remote_logical_base
+                .store(u.logical_total, Ordering::Relaxed);
+            self.synced
+                .remote_flash_base
+                .store(u.flash_total, Ordering::Relaxed);
+            self.synced
+                .remote_s3_base
+                .store(u.s3_total, Ordering::Relaxed);
+            self.synced
+                .remote_trash_base
+                .store(u.trash_total, Ordering::Relaxed);
+            self.synced
+                .remote_inode_base
+                .store(u.inodes_total, Ordering::Relaxed);
+            self.synced.synced_local_logical.store(0, Ordering::Relaxed);
+            self.synced.synced_local_flash.store(0, Ordering::Relaxed);
+            self.synced.synced_local_s3.store(0, Ordering::Relaxed);
+            self.synced.synced_local_trash.store(0, Ordering::Relaxed);
+            self.synced.synced_local_inode.store(0, Ordering::Relaxed);
+            self.sync_seq.fetch_add(1, Ordering::Release);
             return;
         }
-        if u.baseline_epoch < s.baseline_epoch {
-            return;
-        }
-        s.remote_logical_base = u.logical_total;
-        s.remote_flash_base = u.flash_total;
-        s.remote_s3_base = u.s3_total;
-        s.remote_trash_base = u.trash_total;
-        s.remote_inode_base = u.inodes_total;
-        s.synced_local_logical = u.at_local_logical;
-        s.synced_local_flash = u.at_local_flash;
-        s.synced_local_s3 = u.at_local_s3;
-        s.synced_local_trash = u.at_local_trash;
-        s.synced_local_inode = u.at_local_inode;
+        self.synced
+            .remote_logical_base
+            .store(u.logical_total, Ordering::Relaxed);
+        self.synced
+            .remote_flash_base
+            .store(u.flash_total, Ordering::Relaxed);
+        self.synced
+            .remote_s3_base
+            .store(u.s3_total, Ordering::Relaxed);
+        self.synced
+            .remote_trash_base
+            .store(u.trash_total, Ordering::Relaxed);
+        self.synced
+            .remote_inode_base
+            .store(u.inodes_total, Ordering::Relaxed);
+        self.synced
+            .synced_local_logical
+            .store(u.at_local_logical, Ordering::Relaxed);
+        self.synced
+            .synced_local_flash
+            .store(u.at_local_flash, Ordering::Relaxed);
+        self.synced
+            .synced_local_s3
+            .store(u.at_local_s3, Ordering::Relaxed);
+        self.synced
+            .synced_local_trash
+            .store(u.at_local_trash, Ordering::Relaxed);
+        self.synced
+            .synced_local_inode
+            .store(u.at_local_inode, Ordering::Relaxed);
+        self.sync_seq.fetch_add(1, Ordering::Release);
     }
 
     pub fn seed_initial(
@@ -272,18 +342,43 @@ impl QuotaTracker {
         trash: i64,
         inodes: i64,
     ) {
-        let mut s = self.synced.write();
-        s.baseline_epoch = epoch;
-        s.remote_logical_base = logical;
-        s.remote_flash_base = flash;
-        s.remote_s3_base = s3;
-        s.remote_trash_base = trash;
-        s.remote_inode_base = inodes;
-        s.synced_local_logical = self.local_logical_delta.load(Ordering::Acquire);
-        s.synced_local_flash = self.local_flash_delta.load(Ordering::Acquire);
-        s.synced_local_s3 = self.local_s3_delta.load(Ordering::Acquire);
-        s.synced_local_trash = self.local_trash_delta.load(Ordering::Acquire);
-        s.synced_local_inode = self.local_inode_delta.load(Ordering::Acquire);
+        let _g = self.sync_write_lock.lock();
+        self.sync_seq.fetch_add(1, Ordering::AcqRel);
+        self.synced.baseline_epoch.store(epoch, Ordering::Relaxed);
+        self.synced
+            .remote_logical_base
+            .store(logical, Ordering::Relaxed);
+        self.synced
+            .remote_flash_base
+            .store(flash, Ordering::Relaxed);
+        self.synced.remote_s3_base.store(s3, Ordering::Relaxed);
+        self.synced
+            .remote_trash_base
+            .store(trash, Ordering::Relaxed);
+        self.synced
+            .remote_inode_base
+            .store(inodes, Ordering::Relaxed);
+        self.synced.synced_local_logical.store(
+            self.local_logical_delta.load(Ordering::Acquire),
+            Ordering::Relaxed,
+        );
+        self.synced.synced_local_flash.store(
+            self.local_flash_delta.load(Ordering::Acquire),
+            Ordering::Relaxed,
+        );
+        self.synced.synced_local_s3.store(
+            self.local_s3_delta.load(Ordering::Acquire),
+            Ordering::Relaxed,
+        );
+        self.synced.synced_local_trash.store(
+            self.local_trash_delta.load(Ordering::Acquire),
+            Ordering::Relaxed,
+        );
+        self.synced.synced_local_inode.store(
+            self.local_inode_delta.load(Ordering::Acquire),
+            Ordering::Relaxed,
+        );
+        self.sync_seq.fetch_add(1, Ordering::Release);
     }
 
     pub fn add_logical(&self, delta: i64) {

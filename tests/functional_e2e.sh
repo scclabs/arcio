@@ -284,11 +284,18 @@ kubectl -n "$NS" delete pod e2e-worker-a e2e-worker-b --wait=true
 kubectl -n "$NS" delete pvc e2e-pvc --wait=true
 # Some clusters mutate PV reclaimPolicy to Retain; ensure Delete triggers CSI DeleteVolume -> .vol_trash
 kubectl patch pv "$PV_NAME" -p '{"spec":{"persistentVolumeReclaimPolicy":"Delete"}}' >/dev/null 2>&1 || true
-sleep 4
-TRASH_LIST=$(kubectl -n "$ARCIO_NS" exec "$CTRL_POD" -c arcio-controller -- arcctl --flash-root /mnt/flash pvc-trash-list)
+TRASH_LIST=""
+TRASH_VOL=""
+for _ in $(seq 1 30); do
+    TRASH_LIST=$(kubectl -n "$ARCIO_NS" exec "$CTRL_POD" -c arcio-controller -- arcctl --flash-root /mnt/flash pvc-trash-list)
+    TRASH_VOL=$(echo "$TRASH_LIST" | grep "${PV_NAME}" | head -n 1 || true)
+    if [ -n "$TRASH_VOL" ]; then
+        break
+    fi
+    sleep 2
+done
 echo "Volume trash list:"
 echo "$TRASH_LIST"
-TRASH_VOL=$(echo "$TRASH_LIST" | grep "${PV_NAME}" | head -n 1 || true)
 [ -n "$TRASH_VOL" ] || fail "Deleted PVC did not move to .vol_trash!"
 kubectl -n "$ARCIO_NS" exec "$CTRL_POD" -c arcio-controller -- arcctl --flash-root /mnt/flash pvc-restore --vol-id "${EXPECTED_DIR}" --new-vol-id "restored-${PV_NAME}"
 kubectl -n "$ARCIO_NS" exec "$CTRL_POD" -c arcio-controller -- test -f "/mnt/flash/volumes/restored-${PV_NAME}/data/important_restored.txt" \

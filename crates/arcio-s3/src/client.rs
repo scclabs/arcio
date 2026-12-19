@@ -1,6 +1,6 @@
 use anyhow::{anyhow, bail, Result};
-use arcio_common::xattr::validate_s3_bucket_name;
 use arcio_common::validate_vol_id;
+use arcio_common::xattr::validate_s3_bucket_name;
 use bytes::Bytes;
 use chrono::Utc;
 use dashmap::DashMap;
@@ -73,8 +73,8 @@ impl Default for S3Config {
             secret_key: String::new(),
             force_path_style: true,
             ca_cert_pem: None,
-            max_global_concurrency: 64,
-            max_per_vol_concurrency: 16,
+            max_global_concurrency: 128,
+            max_per_vol_concurrency: 64,
             request_timeout_secs: 60,
         }
     }
@@ -118,8 +118,9 @@ impl S3Client {
         let custom_certs: Vec<reqwest::Certificate> = if let Some(ref pem) = cfg.ca_cert_pem {
             let trimmed = pem.trim();
             if !trimmed.is_empty() {
-                reqwest::Certificate::from_pem_bundle(trimmed.as_bytes())
-                    .or_else(|_| reqwest::Certificate::from_pem(trimmed.as_bytes()).map(|c| vec![c]))?
+                reqwest::Certificate::from_pem_bundle(trimmed.as_bytes()).or_else(|_| {
+                    reqwest::Certificate::from_pem(trimmed.as_bytes()).map(|c| vec![c])
+                })?
             } else {
                 Vec::new()
             }
@@ -127,11 +128,11 @@ impl S3Client {
             Vec::new()
         };
 
-        // Build a small pool of HTTP clients to spread connections across backend S3 gateways / IPs
-        let mut clients = Vec::with_capacity(4);
-        for _ in 0..4 {
+        // Build a pool of 8 HTTP clients to spread connections across backend S3 gateways / IPs
+        let mut clients = Vec::with_capacity(8);
+        for _ in 0..8 {
             let mut builder = reqwest::Client::builder()
-                .pool_max_idle_per_host(16)
+                .pool_max_idle_per_host(32)
                 .connect_timeout(Duration::from_secs(5))
                 .timeout(Duration::from_secs(cfg.request_timeout_secs.max(10)))
                 .tcp_nodelay(true);
@@ -178,7 +179,11 @@ impl S3Client {
             format!("{}{}", self.cfg.prefix, rel)
         };
         if !full.starts_with(&self.cfg.prefix) {
-            bail!("S3 key '{}' escapes configured prefix '{}'", full, self.cfg.prefix);
+            bail!(
+                "S3 key '{}' escapes configured prefix '{}'",
+                full,
+                self.cfg.prefix
+            );
         }
         Ok(full)
     }
@@ -218,10 +223,12 @@ impl S3Client {
         let vp = tokio::time::timeout(Duration::from_secs(15), vol_sem.acquire_owned())
             .await
             .map_err(|_| anyhow!("S3 bulkhead timeout for volume {}", vol_id))??;
-        let gp =
-            tokio::time::timeout(Duration::from_secs(15), self.global_sem.clone().acquire_owned())
-                .await
-                .map_err(|_| anyhow!("S3 global bulkhead timeout"))??;
+        let gp = tokio::time::timeout(
+            Duration::from_secs(15),
+            self.global_sem.clone().acquire_owned(),
+        )
+        .await
+        .map_err(|_| anyhow!("S3 global bulkhead timeout"))??;
         Ok((vp, gp))
     }
 
@@ -287,10 +294,7 @@ impl S3Client {
 
         let mut hdrs: Vec<(String, String)> = vec![
             ("host".to_string(), host.to_string()),
-            (
-                "x-amz-content-sha256".to_string(),
-                payload_hash.to_string(),
-            ),
+            ("x-amz-content-sha256".to_string(), payload_hash.to_string()),
             ("x-amz-date".to_string(), amz_date.clone()),
         ];
         for (k, v) in extra_headers {
@@ -370,7 +374,9 @@ impl S3Client {
                 .await
             {
                 Ok(resp) if resp.status().is_success() => return Ok(()),
-                Ok(resp) if is_retryable_status(resp.status()) && attempt + 1 < MAX_RETRY_ATTEMPTS => {
+                Ok(resp)
+                    if is_retryable_status(resp.status()) && attempt + 1 < MAX_RETRY_ATTEMPTS =>
+                {
                     retry_backoff(attempt).await;
                 }
                 Ok(resp) => {
@@ -525,7 +531,8 @@ impl S3Client {
                     Err(e) => return Err(e.into()),
                 }
             }
-            let etag = part_etag.ok_or_else(|| anyhow!("UploadPart {} exhausted retries", part_num))?;
+            let etag =
+                part_etag.ok_or_else(|| anyhow!("UploadPart {} exhausted retries", part_num))?;
             etags.push((part_num, etag));
             part_num += 1;
         }
@@ -579,17 +586,113 @@ impl S3Client {
 
     pub async fn get_object(&self, vol_id: &str, key: &str) -> Result<Bytes> {
         let full_key = self.scoped_key(key)?;
-        self.get_range_raw(vol_id, &self.cfg.bucket, &full_key, None)
+        self.get_object_striped_auto(vol_id, &self.cfg.bucket, &full_key)
             .await
     }
 
-    pub async fn get_range(
+    /// Fetch an entire S3 object (such as a 64 MiB `.tar` cold pack) with automatic 8 MiB parallel striping:
+    /// Probe chunk 0 (`0..8MiB-1`): if the whole object fits in `<= 8 MiB`, returns in 1 single HTTP request;
+    /// otherwise parses total size from `Content-Range` and downloads remaining `8 MiB` stripes 8-way concurrently!
+    async fn get_object_striped_auto(
         &self,
         vol_id: &str,
-        key: &str,
-        offset: u64,
-        len: u64,
+        bucket: &str,
+        full_key: &str,
     ) -> Result<Bytes> {
+        const STRIPE_BYTES: u64 = 8 * 1024 * 1024;
+        let (first, total_opt) = self
+            .get_range_with_total(vol_id, bucket, full_key, 0, STRIPE_BYTES - 1)
+            .await?;
+        let first_len = first.len() as u64;
+        let Some(total) = total_opt else {
+            return Ok(first);
+        };
+        if total <= first_len || total > 256 * 1024 * 1024 {
+            if total <= first_len {
+                return Ok(first);
+            }
+            return self.get_range_raw(vol_id, bucket, full_key, None).await;
+        }
+        let mut ranges = Vec::new();
+        let mut cur = first_len;
+        while cur < total {
+            let chunk = (total - cur).min(STRIPE_BYTES);
+            ranges.push((cur, cur + chunk - 1));
+            cur += chunk;
+        }
+        let mut s = stream::iter(ranges)
+            .map(|(start, end)| self.get_range_raw(vol_id, bucket, full_key, Some((start, end))))
+            .buffered(8);
+
+        let mut out = Vec::with_capacity(total as usize);
+        out.extend_from_slice(&first);
+        while let Some(part) = s.next().await {
+            let p = part?;
+            out.extend_from_slice(&p);
+        }
+        Ok(Bytes::from(out))
+    }
+
+    async fn get_range_with_total(
+        &self,
+        vol_id: &str,
+        bucket: &str,
+        full_key: &str,
+        start: u64,
+        end: u64,
+    ) -> Result<(Bytes, Option<u64>)> {
+        let _permits = self.acquire_permits(vol_id).await?;
+        let (url, host, uri) = self.build_url_and_uri(bucket, full_key, "")?;
+        let empty_hash = hex::encode(Sha256::digest(b""));
+
+        for attempt in 0..MAX_RETRY_ATTEMPTS {
+            let mut headers = self.sign_headers("GET", &host, &uri, "", &empty_hash, &[])?;
+            headers.insert(
+                RANGE,
+                HeaderValue::from_str(&format!("bytes={}-{}", start, end))?,
+            );
+            match self.pick_client().get(&url).headers(headers).send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    let st = resp.status();
+                    if st == StatusCode::RANGE_NOT_SATISFIABLE {
+                        return Ok((Bytes::new(), Some(0)));
+                    }
+                    let total_from_cr = resp
+                        .headers()
+                        .get(reqwest::header::CONTENT_RANGE)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.rsplit('/').next())
+                        .and_then(|t| t.trim().parse::<u64>().ok());
+                    let bytes = resp.bytes().await?;
+                    if st == StatusCode::OK {
+                        let len = bytes.len() as u64;
+                        return Ok((bytes, Some(len)));
+                    }
+                    return Ok((bytes, total_from_cr));
+                }
+                Ok(resp) if resp.status() == StatusCode::RANGE_NOT_SATISFIABLE => {
+                    return Ok((Bytes::new(), Some(0)));
+                }
+                Ok(resp)
+                    if is_retryable_status(resp.status()) && attempt + 1 < MAX_RETRY_ATTEMPTS =>
+                {
+                    retry_backoff(attempt).await;
+                }
+                Ok(resp) => {
+                    let st = resp.status();
+                    let txt = resp.text().await.unwrap_or_default();
+                    bail!("S3 GET {}/{} failed: {} {}", bucket, full_key, st, txt);
+                }
+                Err(_) if attempt + 1 < MAX_RETRY_ATTEMPTS => {
+                    retry_backoff(attempt).await;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        bail!("S3 GET {}/{} exhausted retries", bucket, full_key)
+    }
+
+    pub async fn get_range(&self, vol_id: &str, key: &str, offset: u64, len: u64) -> Result<Bytes> {
         let full_key = self.scoped_key(key)?;
         if len == 0 {
             return Ok(Bytes::new());
@@ -910,9 +1013,7 @@ impl S3Client {
 }
 
 fn is_retryable_status(st: StatusCode) -> bool {
-    st == StatusCode::TOO_MANY_REQUESTS
-        || st == StatusCode::REQUEST_TIMEOUT
-        || st.is_server_error()
+    st == StatusCode::TOO_MANY_REQUESTS || st == StatusCode::REQUEST_TIMEOUT || st.is_server_error()
 }
 
 async fn retry_backoff(attempt: usize) {
@@ -982,7 +1083,9 @@ fn parse_list_v2_xml(xml: &str) -> Result<(Vec<S3ObjectInfo>, Option<String>)> {
                 }
             }
             Ok(Event::Text(t)) => {
-                let txt = t.unescape().map_err(|e| anyhow!("XML unescape error: {}", e))?;
+                let txt = t
+                    .unescape()
+                    .map_err(|e| anyhow!("XML unescape error: {}", e))?;
                 if in_contents {
                     match cur_tag.as_str() {
                         "Key" => key.push_str(&txt),
@@ -1078,7 +1181,10 @@ mod tests {
         assert_eq!(objs[0].size, 123);
         assert_eq!(tok.as_deref(), Some("tok&part2"));
 
-        assert!(parse_list_v2_xml("<ListBucketResult><Contents><Key>x</Key><Size>bad</Size></Contents>").is_err());
+        assert!(parse_list_v2_xml(
+            "<ListBucketResult><Contents><Key>x</Key><Size>bad</Size></Contents>"
+        )
+        .is_err());
     }
 
     #[tokio::test]

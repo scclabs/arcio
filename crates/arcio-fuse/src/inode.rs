@@ -12,6 +12,23 @@ use std::time::Duration;
 
 pub type DirEntryTuple = (u64, i64, u8, Vec<u8>);
 
+const INODE_INDEX_SHARDS: usize = 64;
+
+#[inline]
+fn dev_ino_shard(dev: u64, ino: u64) -> usize {
+    let h = dev.rotate_left(17) ^ ino.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    ((h ^ (h >> 32)) as usize) & (INODE_INDEX_SHARDS - 1)
+}
+
+#[inline]
+pub fn stat_ctime_key(st: &libc::stat) -> u64 {
+    #[allow(clippy::unnecessary_cast)]
+    let sec = (st.st_ctime as u64).wrapping_mul(1_000_000_000);
+    #[allow(clippy::unnecessary_cast)]
+    let nsec = st.st_ctime_nsec as u64;
+    sec.wrapping_add(nsec).max(1)
+}
+
 /// Compact Inode entry tracked in memory while referenced by the kernel VFS (`lookup_cnt > 0`).
 pub struct InodeEntry {
     pub nodeid: u64,
@@ -24,13 +41,24 @@ pub struct InodeEntry {
     pub is_pinned: AtomicBool,
     /// Fast-path indicator synchronized inside `tier.write()`
     pub has_tier: AtomicBool,
+    /// Fast-path indicator set when `write_buf` holds un-flushed dirty data
+    pub has_dirty_writebuf: AtomicBool,
+    /// Adaptive hint set when `fsync()` flushes `<= 16 KiB`, routing tiny sync writes directly to `pwrite`
+    pub sync_write_hint: AtomicBool,
     /// Per-inode authoritative size tracker (prevents multi-handle quota double-count / truncate drift)
     pub last_known_size: AtomicI64,
+    /// Cached ctime key (`sec * 1e9 + nsec`, non-zero when valid) allowing 0-getxattr cold stub re-lookups
+    pub cached_ctime_ns: AtomicU64,
     /// Per-inode serialization lock for cold hydration / truncation / tiering transitions
     pub hydrate_lock: Mutex<()>,
     /// Cached st_mode & st_gid (avoids extra parent fstat on create/mkdir/mknod/symlink)
     pub cached_mode: AtomicU32,
     pub cached_gid: AtomicU32,
+    /// Active lazy read-only open handle count + shared lazily opened `O_RDONLY` backing fd
+    pub open_lazy_readers: AtomicU32,
+    pub cached_ro_fd: Mutex<Option<Arc<OwnedFd>>>,
+    /// Optional userspace coalescing write-behind buffer (`None` on idle / read-only inodes = 0 extra RAM)
+    pub write_buf: Mutex<Option<Box<crate::writebuf::InodeWriteBuf>>>,
     /// Cached cold tier spec (None = hot file; Some = cold stub)
     pub tier: RwLock<Option<TierSpec>>,
     /// Cached last known (parent_nodeid, name) for symlink utimensat / hydration rename
@@ -80,18 +108,75 @@ impl InodeEntry {
         self.cached_gid.store(gid, Ordering::Relaxed);
     }
 
-    /// Update `tier` and `has_tier` atomically under the write lock (prevents torn observation).
+    /// Update `tier` and `has_tier` atomically under the write lock (short-circuits in 0 locks when already hot).
     #[inline]
     pub fn set_tier(&self, tier: Option<TierSpec>) {
+        if tier.is_none() && !self.has_tier.load(Ordering::Acquire) {
+            return;
+        }
+        let is_some = tier.is_some();
         let mut g = self.tier.write();
-        self.has_tier.store(tier.is_some(), Ordering::Release);
+        self.has_tier.store(is_some, Ordering::Release);
         *g = tier;
+        if is_some {
+            *self.cached_ro_fd.lock() = None;
+        }
     }
 
     /// Safely swap the backing `O_PATH` fd; previous fd closes only after all in-flight holders drop.
     pub fn replace_fd(&self, new_fd: OwnedFd) {
+        *self.cached_ro_fd.lock() = None;
         let mut g = self.opath_fd.write();
         *g = Arc::new(new_fd);
+    }
+
+    /// Lazily open or reuse a shared `O_RDONLY` backing FD for `HotLazyRead` handles.
+    pub fn get_or_open_ro_fd(&self, need_ofd_lock: bool) -> Result<Arc<OwnedFd>, i32> {
+        {
+            let g = self.cached_ro_fd.lock();
+            if let Some(ref fd) = *g {
+                return Ok(fd.clone());
+            }
+        }
+        let opath = self.fd_guard();
+        let opened = crate::sys::open_proc_fd_owned(opath.as_raw_fd(), libc::O_RDONLY)?;
+        if need_ofd_lock {
+            #[allow(clippy::unnecessary_cast)]
+            let _ = crate::sys::try_ofd_lock(opened.as_raw_fd(), libc::F_RDLCK as i16);
+        }
+        let arc_fd = Arc::new(opened);
+        let mut g = self.cached_ro_fd.lock();
+        if let Some(ref existing) = *g {
+            return Ok(existing.clone());
+        }
+        if self.open_lazy_readers.load(Ordering::Acquire) > 0 {
+            *g = Some(arc_fd.clone());
+        }
+        Ok(arc_fd)
+    }
+
+    /// Materialize the lazy `O_RDONLY` FD before `unlink` / overwrite `rename` so `open-unlinked` readers keep an active kernel `struct file`.
+    #[inline]
+    pub fn materialize_ro_before_unlink(&self) {
+        if self.open_lazy_readers.load(Ordering::Acquire) > 0 {
+            let _ = self.get_or_open_ro_fd(false);
+        }
+    }
+
+    #[inline]
+    pub fn release_lazy_reader(&self) {
+        let prev = self
+            .open_lazy_readers
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+                Some(c.saturating_sub(1))
+            })
+            .unwrap_or(0);
+        if prev <= 1 {
+            let mut g = self.cached_ro_fd.lock();
+            if self.open_lazy_readers.load(Ordering::Acquire) == 0 {
+                *g = None;
+            }
+        }
     }
 }
 
@@ -99,18 +184,26 @@ impl InodeEntry {
 pub struct FileHandle {
     pub fh: u64,
     pub nodeid: u64,
+    pub inode: Option<Arc<InodeEntry>>,
     pub flags: u32,
     pub kind: FileHandleKind,
     pub is_writable_passthrough: bool,
     pub backing_id: Option<i32>,
     pub lock_owner: AtomicU64,
+    pub last_read_end: AtomicU64,
+    pub seq_hits: AtomicU32,
 }
 
 pub enum FileHandleKind {
-    /// Real open backing fd on GPFS (automatically closed via `OwnedFd`)
+    /// Real open backing fd on GPFS (shared via `Arc<OwnedFd>` so async write-behind flushers hold a live ref)
     Hot {
-        fd: OwnedFd,
+        fd: Arc<OwnedFd>,
         holds_ofd_rdlock: bool,
+    },
+    /// Zero-syscall lazy read-only handle for hot files (avoids `open`+`fstat`+`F_OFD_SETLK`+`close` on VFS page-cache hits!)
+    HotLazyRead {
+        inode: Arc<InodeEntry>,
+        parent_nodeid: u64,
     },
     /// Cold stub opened read-only (holds ref-counted backing `O_PATH` fd)
     ColdRead {
@@ -467,6 +560,7 @@ pub struct InodeInsertSpec {
     pub ino: u64,
     pub opath_fd: OwnedFd,
     pub size: i64,
+    pub ctime_ns: u64,
     pub is_trash_tree: bool,
     pub is_pinned: bool,
     pub tier: Option<TierSpec>,
@@ -477,8 +571,8 @@ pub struct InodeInsertSpec {
 pub struct InodeTable {
     pub by_nodeid: DashMap<u64, Arc<InodeEntry>>,
     pub by_dev_ino: DashMap<(u64, u64), u64>,
-    /// Serializes lookup/insert/forget/rekey mutations to eliminate duplicate nodeids and ABA races.
-    index_lock: Mutex<()>,
+    /// 64-way sharded mutation locks eliminating global serialization across 32 FUSE workers.
+    shards: [Mutex<()>; INODE_INDEX_SHARDS],
     next_nodeid: AtomicU64,
     pub files: DashMap<u64, Arc<FileHandle>>,
     pub dirs: DashMap<u64, Arc<DirHandle>>,
@@ -496,12 +590,12 @@ impl InodeTable {
         trash_ino: u64,
     ) -> Self {
         let tbl = Self {
-            by_nodeid: DashMap::new(),
-            by_dev_ino: DashMap::new(),
-            index_lock: Mutex::new(()),
+            by_nodeid: DashMap::with_shard_amount(64),
+            by_dev_ino: DashMap::with_shard_amount(64),
+            shards: std::array::from_fn(|_| Mutex::new(())),
             next_nodeid: AtomicU64::new(crate::abi::ARC_FIRST_DYNAMIC_NODEID),
-            files: DashMap::new(),
-            dirs: DashMap::new(),
+            files: DashMap::with_shard_amount(64),
+            dirs: DashMap::with_shard_amount(32),
             next_fh: AtomicU64::new(1),
             locks: LockTable::default(),
         };
@@ -514,10 +608,16 @@ impl InodeTable {
             is_trash_tree: AtomicBool::new(false),
             is_pinned: AtomicBool::new(false),
             has_tier: AtomicBool::new(false),
+            has_dirty_writebuf: AtomicBool::new(false),
+            sync_write_hint: AtomicBool::new(false),
             last_known_size: AtomicI64::new(0),
+            cached_ctime_ns: AtomicU64::new(0),
             hydrate_lock: Mutex::new(()),
             cached_mode: AtomicU32::new(0),
             cached_gid: AtomicU32::new(0),
+            open_lazy_readers: AtomicU32::new(0),
+            cached_ro_fd: Mutex::new(None),
+            write_buf: Mutex::new(None),
             tier: RwLock::new(None),
             parent_name: RwLock::new(None),
         });
@@ -534,10 +634,16 @@ impl InodeTable {
             is_trash_tree: AtomicBool::new(true),
             is_pinned: AtomicBool::new(false),
             has_tier: AtomicBool::new(false),
+            has_dirty_writebuf: AtomicBool::new(false),
+            sync_write_hint: AtomicBool::new(false),
             last_known_size: AtomicI64::new(0),
+            cached_ctime_ns: AtomicU64::new(0),
             hydrate_lock: Mutex::new(()),
             cached_mode: AtomicU32::new(0),
             cached_gid: AtomicU32::new(0),
+            open_lazy_readers: AtomicU32::new(0),
+            cached_ro_fd: Mutex::new(None),
+            write_buf: Mutex::new(None),
             tier: RwLock::new(None),
             parent_name: RwLock::new(None),
         });
@@ -548,17 +654,28 @@ impl InodeTable {
         tbl
     }
 
+    #[inline]
     pub fn get(&self, nodeid: u64) -> Option<Arc<InodeEntry>> {
         self.by_nodeid.get(&nodeid).map(|e| e.value().clone())
     }
 
+    #[inline]
     pub fn find_by_dev_ino(&self, dev: u64, ino: u64) -> Option<Arc<InodeEntry>> {
-        let _g = self.index_lock.lock();
         let nid = self.by_dev_ino.get(&(dev, ino)).map(|v| *v)?;
-        self.by_nodeid.get(&nid).map(|e| e.value().clone())
+        let ent = self.by_nodeid.get(&nid).map(|e| e.value().clone())?;
+        if ent.lookup_cnt.load(Ordering::Acquire) > 0
+            && ent.dev_val() == dev
+            && ent.ino_val() == ino
+        {
+            Some(ent)
+        } else {
+            None
+        }
     }
 
-    /// Atomic lookup for an inode already tracked by `(dev, ino)` without opening a new `O_PATH` fd.
+    /// 100% lock-free lookup for an inode already tracked by `(dev, ino)` without opening a new `O_PATH` fd.
+    /// Uses `cur > 0` CAS on `lookup_cnt` so an entry racing with `forget()` to 0 is never resurrected!
+    #[inline]
     pub fn lookup_existing_by_dev_ino(
         &self,
         dev: u64,
@@ -568,29 +685,95 @@ impl InodeTable {
         size: i64,
         tier: Option<TierSpec>,
     ) -> Option<Arc<InodeEntry>> {
-        let _g = self.index_lock.lock();
         let existing_id = self.by_dev_ino.get(&(dev, ino)).map(|v| *v)?;
         let ent = self.by_nodeid.get(&existing_id)?.value().clone();
-        ent.lookup_cnt.fetch_add(1, Ordering::AcqRel);
+        if ent.dev_val() != dev || ent.ino_val() != ino {
+            return None;
+        }
+        ent.lookup_cnt
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                if cur > 0 {
+                    Some(cur + 1)
+                } else {
+                    None
+                }
+            })
+            .ok()?;
         ent.update_mode_gid(mode, gid);
-        ent.last_known_size.store(size, Ordering::Release);
+        if !ent.has_dirty_writebuf.load(Ordering::Acquire) {
+            ent.last_known_size.store(size, Ordering::Release);
+        }
         ent.set_tier(tier);
         Some(ent)
+    }
+
+    /// Lock-free lookup for an already-tracked 0-byte regular file (cold stub or empty file) whose `ctime`
+    /// has not changed — avoids BOTH `openat2(O_PATH)` AND `getxattr("user.arc.tier")`!
+    #[inline]
+    pub fn lookup_existing_zero_reg_by_ctime(
+        &self,
+        dev: u64,
+        ino: u64,
+        mode: u32,
+        gid: u32,
+        ctime_ns: u64,
+    ) -> Option<(Arc<InodeEntry>, Option<TierSpec>)> {
+        let existing_id = self.by_dev_ino.get(&(dev, ino)).map(|v| *v)?;
+        let ent = self.by_nodeid.get(&existing_id)?.value().clone();
+        if ent.dev_val() != dev
+            || ent.ino_val() != ino
+            || ent.cached_ctime_ns.load(Ordering::Acquire) != ctime_ns
+        {
+            return None;
+        }
+        ent.lookup_cnt
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                if cur > 0 {
+                    Some(cur + 1)
+                } else {
+                    None
+                }
+            })
+            .ok()?;
+        ent.update_mode_gid(mode, gid);
+        let tier = if ent.has_tier.load(Ordering::Acquire) {
+            ent.tier.read().clone()
+        } else {
+            None
+        };
+        Some((ent, tier))
     }
 
     /// Atomically insert or reuse existing nodeid for `(dev, ino)` (guarantees hardlinks share identical nodeid).
     /// Increments `lookup_cnt` by 1. Takes ownership of `opath_fd` (automatically dropped if already present).
     pub fn get_or_insert(&self, spec: InodeInsertSpec) -> Arc<InodeEntry> {
-        let _g = self.index_lock.lock();
+        let s_idx = dev_ino_shard(spec.dev, spec.ino);
+        let _g = self.shards[s_idx].lock();
         if let Some(existing_id) = self.by_dev_ino.get(&(spec.dev, spec.ino)).map(|v| *v) {
             if let Some(ent) = self.by_nodeid.get(&existing_id) {
-                ent.lookup_cnt.fetch_add(1, Ordering::AcqRel);
-                ent.last_known_size.store(spec.size, Ordering::Release);
-                ent.set_tier(spec.tier);
-                if let Some(pn) = spec.parent_name {
-                    *ent.parent_name.write() = Some(pn);
+                let revived = ent
+                    .lookup_cnt
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                        if cur > 0 {
+                            Some(cur + 1)
+                        } else {
+                            None
+                        }
+                    })
+                    .is_ok();
+                if revived {
+                    if !ent.has_dirty_writebuf.load(Ordering::Acquire) {
+                        ent.last_known_size.store(spec.size, Ordering::Release);
+                    }
+                    if spec.ctime_ns != 0 {
+                        ent.cached_ctime_ns.store(spec.ctime_ns, Ordering::Release);
+                    }
+                    ent.set_tier(spec.tier);
+                    if let Some(pn) = spec.parent_name {
+                        *ent.parent_name.write() = Some(pn);
+                    }
+                    return ent.value().clone();
                 }
-                return ent.value().clone();
             }
         }
         let nodeid = self.next_nodeid.fetch_add(1, Ordering::Relaxed);
@@ -604,10 +787,16 @@ impl InodeTable {
             is_trash_tree: AtomicBool::new(spec.is_trash_tree),
             is_pinned: AtomicBool::new(spec.is_pinned),
             has_tier: AtomicBool::new(has_t),
+            has_dirty_writebuf: AtomicBool::new(false),
+            sync_write_hint: AtomicBool::new(false),
             last_known_size: AtomicI64::new(spec.size),
+            cached_ctime_ns: AtomicU64::new(spec.ctime_ns),
             hydrate_lock: Mutex::new(()),
             cached_mode: AtomicU32::new(0),
             cached_gid: AtomicU32::new(0),
+            open_lazy_readers: AtomicU32::new(0),
+            cached_ro_fd: Mutex::new(None),
+            write_buf: Mutex::new(None),
             tier: RwLock::new(spec.tier),
             parent_name: RwLock::new(spec.parent_name),
         });
@@ -618,7 +807,20 @@ impl InodeTable {
 
     /// Re-key `(dev, ino)` mapping when single-link atomic hydration replaces the underlying inode.
     pub fn rekey_dev_ino(&self, ent: &InodeEntry, new_dev: u64, new_ino: u64) {
-        let _g = self.index_lock.lock();
+        let cur_dev = ent.dev_val();
+        let cur_ino = ent.ino_val();
+        let s1 = dev_ino_shard(cur_dev, cur_ino);
+        let s2 = dev_ino_shard(new_dev, new_ino);
+        // Lock shards in ascending index order for deadlock freedom
+        let (_g1, _g2) = match s1.cmp(&s2) {
+            std::cmp::Ordering::Equal => (Some(self.shards[s1].lock()), None),
+            std::cmp::Ordering::Less => {
+                (Some(self.shards[s1].lock()), Some(self.shards[s2].lock()))
+            }
+            std::cmp::Ordering::Greater => {
+                (Some(self.shards[s2].lock()), Some(self.shards[s1].lock()))
+            }
+        };
         let old_dev = ent.dev.swap(new_dev, Ordering::AcqRel);
         let old_ino = ent.ino.swap(new_ino, Ordering::AcqRel);
         self.by_dev_ino
@@ -626,53 +828,90 @@ impl InodeTable {
         self.by_dev_ino.insert((new_dev, new_ino), ent.nodeid);
     }
 
-    /// Atomic `forget` with saturating decrement and ABA-safe removal.
+    /// Lock-free fast-path `forget` when `lookup_cnt > nlookup`, falling back to per-shard lock on final removal.
     pub fn forget(&self, nodeid: u64, nlookup: u64) {
-        if nodeid < crate::abi::ARC_FIRST_DYNAMIC_NODEID {
+        if nodeid < crate::abi::ARC_FIRST_DYNAMIC_NODEID || nlookup == 0 {
             return;
         }
-        let _g = self.index_lock.lock();
-        let should_remove = if let Some(ent) = self.by_nodeid.get(&nodeid) {
-            let mut cur = ent.lookup_cnt.load(Ordering::Acquire);
-            loop {
-                let next = cur.saturating_sub(nlookup);
+        let Some(ent) = self.by_nodeid.get(&nodeid).map(|e| e.value().clone()) else {
+            return;
+        };
+
+        // Fast path: decrement without locking any shard if count stays > 0!
+        let mut cur = ent.lookup_cnt.load(Ordering::Acquire);
+        while cur > nlookup {
+            match ent.lookup_cnt.compare_exchange_weak(
+                cur,
+                cur - nlookup,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(v) => cur = v,
+            }
+        }
+
+        // Slow path: `lookup_cnt` may reach 0; serialize on this `(dev, ino)` shard
+        loop {
+            let dev = ent.dev_val();
+            let ino = ent.ino_val();
+            let s_idx = dev_ino_shard(dev, ino);
+            let _g = self.shards[s_idx].lock();
+            if ent.dev_val() != dev || ent.ino_val() != ino {
+                // Concurrent rekey_dev_ino changed shard; retry on new shard
+                continue;
+            }
+            let mut cur_locked = ent.lookup_cnt.load(Ordering::Acquire);
+            let reached_zero = loop {
+                if cur_locked == 0 {
+                    break false;
+                }
+                let next = cur_locked.saturating_sub(nlookup);
                 match ent.lookup_cnt.compare_exchange_weak(
-                    cur,
+                    cur_locked,
                     next,
                     Ordering::AcqRel,
                     Ordering::Acquire,
                 ) {
                     Ok(_) => break next == 0,
-                    Err(v) => cur = v,
+                    Err(v) => cur_locked = v,
                 }
+            };
+            if reached_zero {
+                let _ = crate::writebuf::flush_inode_sync(&ent.write_buf, &ent.has_dirty_writebuf);
+                *ent.cached_ro_fd.lock() = None;
+                self.by_nodeid.remove(&nodeid);
+                self.by_dev_ino.remove_if(&(dev, ino), |_, &v| v == nodeid);
             }
-        } else {
-            false
-        };
-        if should_remove {
-            if let Some((_, ent)) = self.by_nodeid.remove(&nodeid) {
-                let key = (ent.dev_val(), ent.ino_val());
-                self.by_dev_ino.remove_if(&key, |_, &v| v == nodeid);
-            }
+            return;
         }
     }
 
+    #[inline]
     pub fn alloc_fh(&self) -> u64 {
         self.next_fh.fetch_add(1, Ordering::Relaxed)
     }
 
     pub fn export_inodes(&self, data_root: &Path, trash_root: &Path) -> Vec<SerializedInode> {
-        let _g = self.index_lock.lock();
+        let _guards: Vec<_> = self.shards.iter().map(|m| m.lock()).collect();
         self.by_nodeid
             .iter()
             .filter(|e| *e.key() >= crate::abi::ARC_FIRST_DYNAMIC_NODEID)
             .map(|e| {
+                let _ = crate::writebuf::flush_inode_sync(
+                    &e.value().write_buf,
+                    &e.value().has_dirty_writebuf,
+                );
                 let fd_arc = e.value().fd_guard();
                 let is_trash = e.value().is_trash();
                 let base = if is_trash { trash_root } else { data_root };
                 let rel_path = std::fs::read_link(format!("/proc/self/fd/{}", fd_arc.as_raw_fd()))
                     .ok()
-                    .and_then(|p| p.strip_prefix(base).ok().map(|r| r.to_string_lossy().into_owned()));
+                    .and_then(|p| {
+                        p.strip_prefix(base)
+                            .ok()
+                            .map(|r| r.to_string_lossy().into_owned())
+                    });
                 SerializedInode {
                     nodeid: *e.key(),
                     dev: e.value().dev_val(),
@@ -692,7 +931,7 @@ impl InodeTable {
         trash_root: &Path,
         serialized: &[SerializedInode],
     ) -> usize {
-        let _g = self.index_lock.lock();
+        let _guards: Vec<_> = self.shards.iter().map(|m| m.lock()).collect();
         let mut restored = 0usize;
         let mut max_nid = crate::abi::ARC_FIRST_DYNAMIC_NODEID;
         for rec in serialized {
@@ -732,10 +971,16 @@ impl InodeTable {
                 is_trash_tree: AtomicBool::new(rec.is_trash_tree),
                 is_pinned: AtomicBool::new(false),
                 has_tier: AtomicBool::new(false),
+                has_dirty_writebuf: AtomicBool::new(false),
+                sync_write_hint: AtomicBool::new(false),
                 last_known_size: AtomicI64::new(crate::sys::stat_size(&st)),
+                cached_ctime_ns: AtomicU64::new(0),
                 hydrate_lock: Mutex::new(()),
                 cached_mode: AtomicU32::new(crate::sys::mode_u32(st.st_mode)),
                 cached_gid: AtomicU32::new(st.st_gid),
+                open_lazy_readers: AtomicU32::new(0),
+                cached_ro_fd: Mutex::new(None),
+                write_buf: Mutex::new(None),
                 tier: RwLock::new(None),
                 parent_name: RwLock::new(None),
             });
@@ -814,6 +1059,7 @@ mod tests {
                     ino: 9999,
                     opath_fd: fd,
                     size: 128,
+                    ctime_ns: 0,
                     is_trash_tree: false,
                     is_pinned: false,
                     tier: None,
