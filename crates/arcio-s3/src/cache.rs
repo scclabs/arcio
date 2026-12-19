@@ -29,6 +29,19 @@ const STATE_FAILED: u8 = 2;
 
 pub type LargeChunkKey = (Arc<str>, u64);
 
+#[inline]
+fn atomic_saturating_sub_u64(atom: &AtomicU64, delta: u64) {
+    let mut cur = atom.load(Ordering::Relaxed);
+    while let Err(next) = atom.compare_exchange_weak(
+        cur,
+        cur.saturating_sub(delta),
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    ) {
+        cur = next;
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColdReadSource {
     RamPack,
@@ -765,11 +778,7 @@ impl ColdCache {
                 }
             });
             if removed_bytes > 0 {
-                let _ = self
-                    .nvme_bytes
-                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                        Some(cur.saturating_sub(removed_bytes))
-                    });
+                atomic_saturating_sub_u64(&self.nvme_bytes, removed_bytes);
             }
         }
     }
@@ -1323,11 +1332,7 @@ impl ColdCache {
                     }
                 });
                 if old_dup_sz > 0 {
-                    let _ = self.nvme_bytes.fetch_update(
-                        Ordering::Relaxed,
-                        Ordering::Relaxed,
-                        |cur| Some(cur.saturating_sub(old_dup_sz)),
-                    );
+                    atomic_saturating_sub_u64(&self.nvme_bytes, old_dup_sz);
                 }
                 self.nvme_paths.insert(p.clone());
                 q.push_back((p, total_sz));
@@ -1336,11 +1341,7 @@ impl ColdCache {
                     if let Some((old_p, old_sz)) = q.pop_front() {
                         self.nvme_paths.remove(&old_p);
                         let _ = std::fs::remove_file(old_p);
-                        let _ = self.nvme_bytes.fetch_update(
-                            Ordering::Relaxed,
-                            Ordering::Relaxed,
-                            |cur| Some(cur.saturating_sub(old_sz)),
-                        );
+                        atomic_saturating_sub_u64(&self.nvme_bytes, old_sz);
                         total = total.saturating_sub(old_sz);
                     } else {
                         break;
