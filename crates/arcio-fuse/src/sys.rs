@@ -35,6 +35,11 @@ pub const FALLOC_FL_KEEP_SIZE_FLAG: u32 = libc::FALLOC_FL_KEEP_SIZE as u32;
 pub const FALLOC_FL_KEEP_SIZE_FLAG: u32 = 1;
 
 #[cfg(target_os = "linux")]
+pub const RENAME_NOREPLACE_FLAG: u32 = libc::RENAME_NOREPLACE;
+#[cfg(not(target_os = "linux"))]
+pub const RENAME_NOREPLACE_FLAG: u32 = 1;
+
+#[cfg(target_os = "linux")]
 #[inline]
 pub fn is_o_direct(req_flags: u32) -> bool {
     (req_flags as libc::c_int & libc::O_DIRECT) != 0

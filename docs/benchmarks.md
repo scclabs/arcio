@@ -1,6 +1,6 @@
 # ArcIO 性能基准测试与极致优化报告（纯 GPFS vs ArcIO 热/冷层 vs JuiceFS）
 
-本文提供 **ArcIO (`v0.1.0-rc9`)** 在 Kubernetes GPU 集群（`bz1-dev1`，全闪 GPFS + S3 对象存储，Linux `5.15.0-94-generic`）上的**严格公平跨节点基准评测与单节点 14 项全量基准评测**，同时覆盖 **ArcIO 全闪热层**、**ArcIO S3 冷分层（`.tar` Pack + `8MiB` 分块大对象）**、**纯 GPFS（`shared-gpfs`）** 以及 **JuiceFS CE `v1.3.1`**（默认无缓存盘 `cache-size=0`、3.84TB 企业级 NVMe SSD `100GiB` + `open-cache=1` 强一致调优配置、NVMe `100GiB` + `writeback` 本地写回）。
+本文提供 **ArcIO (`v0.1.0-rc9 → v0.1.0-rc11`)** 在 Kubernetes GPU 集群（`bz1-dev1`，全闪 GPFS + S3 对象存储，Linux `5.15.0-94-generic`）上的**严格公平跨节点 I/O 与元数据全维度基准评测（`[F1]`–`[F7]`）及单节点 14 项全量基准评测**，同时覆盖 **ArcIO 全闪热层**、**ArcIO S3 冷分层（`.tar` Pack + `8MiB` 分块大对象 + 0 字节冷存根元数据）**、**纯 GPFS（`shared-gpfs`）** 以及 **JuiceFS CE `v1.3.1`**（默认无缓存盘 `cache-size=0`、3.84TB 企业级 NVMe SSD `100GiB` + `open-cache=1` 强一致调优配置、NVMe `100GiB` + `writeback` 本地写回）。
 
 ---
 
@@ -10,27 +10,30 @@
 
 1. **双节点写读分离（彻底消除单节点 `--invalidate=1` 偏袒）**：所有读测试均在 **Node A (`gn-10-243-145-105`)** 写入 + `fsync` + `close`，再由零缓存的 **Node B (`gn-10-243-145-106`)** 执行 **Epoch 1（100% 真冷读）** 与 **Epoch 2（真暖读）**，避免 `posix_fadvise(DONTNEED)` 清空 FUSE 页缓存却清不掉 GPFS 私有 `pagepool` 的不公平现象。
 2. **穿透客户端内存缓冲的持续写体量**：顺序写采用 **`6 GiB` 单流** 与 **`8 × 1 GiB = 8 GiB` 并发流**（为 JuiceFS `buffer-size=2048` 内存缓冲的 **3~4 倍**），统一加 `--end_fsync=1`，并同时汇报 `fio` 写吞吐、**`clat p99` 尾延迟** 与含 `fsync()+close()` 的**端到端墙钟吞吐（e2e）**。
-3. **对齐内核页缓存策略**：为 JuiceFS + NVMe 显式开启 **`open-cache=1`**（与 ArcIO RWX 卷默认 `1s` TTL + `FOPEN_KEEP_CACHE` + `FUSE_AUTO_INVAL_DATA` 完全对等），确保两者在暖缓存测试中享有相同的 Linux VFS Page Cache 能力。
-4. **混闪冷热分层同台对比**：单独挂载 `bench-arcio-cold-pvc` 并将数据实际下沉至 S3（`COLD_LARGE` 大对象与 `COLD_PACK` 64MiB `.tar` 包），在跨节点 AI DataLoader 与大文件顺序读中如实呈现 ArcIO **热层与冷层**的真实表现。
+3. **对齐内核页缓存与元数据 TTL 策略**：数据读对比中为 JuiceFS + NVMe 显式开启 **`open-cache=1`**；元数据对比中双方均使用 RWX 默认 **1s 缓存窗口**（ArcIO 默认 `entry_valid=1s, attr_valid=1s, neg<=2s`，测试卷 `trash-days=0`；JuiceFS CE 默认 `entry-cache=1s, attr-cache=1s, dir-entry-cache=1s`），并在跨节点冷/暖遍历中确保暖轮次严格处于 `1s` TTL 窗口内，消除跨 TTL 边界抖动。
+4. **混闪冷热分层同台对比**：单独挂载 `bench-arcio-cold-pvc` 并将数据实际下沉至 S3（`COLD_LARGE` 大对象与 `COLD_PACK` 64MiB `.tar` 包），在跨节点 AI DataLoader、大文件顺序读、以及 `stat` / `ls -la` / 目录树遍历中如实呈现 ArcIO **热层与冷层**的真实表现。
 
 ### 1.1 软硬件环境
 
 | 项目 | 配置详情 |
 | :--- | :--- |
-| **ArcIO 版本与配置** | `v0.1.0-rc9`（Rust 静态 musl 编译，单节点唯一 `arcio-node` 进程，`fuseWorkers: 32` 阻塞排他唤醒、单文件顺序写流水线 + `PageArena` O(1) 4KiB 随机页聚合、`bdi/read_ahead_kb: 16384`、`bdi/max_ratio: 95`、无锁 `DashMap` L1 RAM 冷包/分块缓存 `1GiB`） |
+| **ArcIO 版本与配置** | `v0.1.0-rc9 ~ v0.1.0-rc11`（Rust 静态 musl 编译，单节点唯一 `arcio-node` 进程，`fuseWorkers: 32` 阻塞排他唤醒、单文件顺序写流水线 + `PageArena` O(1) 4KiB 随机页聚合、`bdi/read_ahead_kb: 16384`、`bdi/max_ratio: 95`、多 IP HTTP/1.1 THP Slab 零拷贝冷读、零冗余元数据快路径） |
 | **JuiceFS 版本与配置** | JuiceFS Community Edition `v1.3.1`（CSI Driver `v0.31.4`，PostgreSQL 元数据引擎 + 同 S3 对象存储桶，每 PVC 独立 Mount Pod，`buffer-size=2048`） |
 | **JuiceFS NVMe 缓存盘** | 双 GPU 节点本地 **3.84TB 企业级 NVMe SSD**（`ext4, noatime`），配 `cache-size=102400 (100GiB)` + `open-cache=1`（另附单节点 `writeback` 模式参考） |
 | **宿主机内核** | Linux `5.15.0-94-generic`（128 核 GPU 节点，FUSE `7.34`；尚未启用 Linux 6.9+ `FUSE_PASSTHROUGH` 与 6.12+ `fuse-over-io-uring`，ArcIO 当前完全运行于用户态 FUSE 路径） |
 | **底层全闪池与对象存储** | IBM Spectrum Scale (GPFS `shared-gpfs`, `500Gi RWX`, `blksize=256KiB`) + S3 兼容对象存储（Path-Style；ArcIO 严格隔离于 `arcio/` 前缀） |
 | **压测 Pod 规格** | 2 个独立 GPU 节点（`bench-writer` 位于 `gn-10-243-145-105`、`bench-reader` 位于 `gn-10-243-145-106`），单 Pod `8~16 vCPU / 8~16 GiB RAM` |
 
-> **前提声明**：当前测试集群中 JuiceFS 的元数据引擎为生产部署的 **PostgreSQL**，而非 JuiceFS 官方高性能推荐的 Redis / TiKV；因此小文件元数据吞吐反映的是“PostgreSQL 底座 JuiceFS vs 零数据库全闪 GPFS 底座 ArcIO”的真实差距。
+> **前提声明**：当前测试集群中 JuiceFS 的元数据引擎为生产部署的 **PostgreSQL**（下表统一标注为 `JuiceFS (PG)`），而非 JuiceFS 官方高性能推荐的 Redis / TiKV；因此元数据吞吐反映的是“PostgreSQL 底座 JuiceFS vs 零数据库全闪 GPFS 底座 ArcIO”的真实差距（若 JuiceFS 改用 Redis 集群，其元数据 OPS 会显著提升，但随之引入独立高可用内存数据库运维与亿级文件内存成本）。
 
 ### 1.2 一键复现命令
 
 ```bash
-# 1. 跨节点 6 大公平基准测试（[F1]~[F6]，推荐主套件）
+# 1. 跨节点 7 大公平基准测试（[F1]~[F6] I/O + [F7] 元数据，推荐主套件）
 NODE_A=gn-10-243-145-105 NODE_B=gn-10-243-145-106 JUICEFS_SC=shared-juice bash tests/run_fair_suite.sh
+
+# 仅跑 [F7] 跨节点元数据基准套件（[F7-A]~[F7-D]）
+NODE_A=gn-10-243-145-105 NODE_B=gn-10-243-145-106 JUICEFS_SC=shared-juice BENCH_ONLY=meta bash tests/run_fair_suite.sh
 
 # 2. 单节点 14 项全量压测（含 16 线程小文件 create/stat/read/unlink 与 O_DIRECT + io_uring）
 NODE_NAME=gn-10-243-145-105 JUICEFS_SC=shared-juice bash tests/run_perf_suite.sh
@@ -42,7 +45,7 @@ NODE_NAME=gn-10-243-145-105 bash tests/run_posix_suite.sh
 
 ---
 
-## 2. 跨节点公平基准对比（[F1]–[F6]，含 P99 尾延迟）
+## 2. 跨节点公平基准对比（[F1]–[F7]，含 P99 尾延迟与元数据基准）
 
 ### 2.1 `[F1]`–`[F2]` 穿透缓冲区持续写（6 GiB 单流 / 8 GiB 并发流，含 `end_fsync=1`）
 
@@ -138,6 +141,42 @@ NODE_NAME=gn-10-243-145-105 bash tests/run_posix_suite.sh
 
 - 在启用用户态写聚合缓冲（`InodeWriteBuf`）后，`op_flush`（`close()`）与 `op_fsync` 同步排空全部脏数据至共享 GPFS，跨节点 RWX 即时一致性保持 **100%（50/50 零脏读）**，且 Node A 写入提交延迟（`12.57ms`）较 JuiceFS（`25.5~26.3ms`）快 **2 倍**。
 
+### 2.7 `[F7]` 跨节点元数据全维度基准对比（`v0.1.0-rc11`，含 Cold S3 存根与 P99 尾延迟）
+
+元数据测试在 **Node A (`gn-10-243-145-105`)** 与 **Node B (`gn-10-243-145-106`)** 之间严格区分**纯 0B 写全周期（多目录分片 vs 单目录高竞争）**、**跨节点冷/暖 `stat`**、**跨节点冷/暖目录遍历与 `ls -la`（含下沉 S3 后的 0B 冷存根对照）**以及**高频负查找（`ENOENT` 探测）**；双方均采用 RWX 默认 `1s` 元数据缓存 TTL（注：JuiceFS 数据缓存盘不缓存元数据，故元数据对比采用集群生产 `shared-juice` PostgreSQL 引擎，标注为 `JuiceFS (PG)`；测试卷 `trash-days=0`）。
+
+#### 2.7.1 `[F7-A]` 并发元数据写全周期（16 线程：16 目录分片 `1,600` 目录 + `4,000` 纯 0B 文件 & 单目录竞争 `2,000` 纯 0B 文件）
+
+| 负载模式 | 操作类型 | 纯 GPFS | **ArcIO (`v0.1.0-rc11`)** | JuiceFS (PG) | ArcIO 相对表现 |
+| :--- | :--- | ---: | ---: | ---: | :--- |
+| **16 目录分片并发**<br/>（水平扩展） | `mkdir` (1,600) | 3,699 ops/s *(p99 12.9ms)* | **3,509 ops/s** *(avg 4.05ms)* | 2,006 ops/s *(p99 19.8ms)* | **94.9% GPFS · 1.75x JuiceFS (PG)** |
+| | `create_0B` (4,000) | 4,731 ops/s *(p99 10.1ms)* | **5,338 ops/s (全场第 1)** | 3,011 ops/s *(p99 13.0ms)* | **超越纯 GPFS (+12.8%) · 1.77x JuiceFS (PG)** |
+| | `rename` (4,000) | 12,683 ops/s *(p99 3.59ms)* | **17,135 ops/s (全场第 1, p99 2.01ms)** | 2,159 ops/s *(p99 15.2ms)* | **超越纯 GPFS (+35.1%) · 7.94x JuiceFS (PG)** |
+| | `unlink_0B` (4,000) | 4,371 ops/s *(p99 14.4ms)* | **3,822 ops/s** *(p99 15.7ms)* | 2,568 ops/s *(p99 15.8ms)* | **87.4% GPFS · 1.49x JuiceFS (PG)** |
+| | `rmdir` (1,600) | 4,676 ops/s *(p99 15.9ms)* | **5,195 ops/s (全场第 1, p99 11.8ms)** | 1,761 ops/s *(p99 19.0ms)* | **超越纯 GPFS (+11.1%) · 2.95x JuiceFS (PG)** |
+| **单目录 16 线程竞争**<br/>（2,000 纯 0B 文件） | `create_0B` | 1,459 ops/s *(p99 27.4ms)* | **750 ops/s** *(p99 33.5ms)* | 57 ops/s *(p99 369.1ms)* | **13.2x JuiceFS (PG) · 11x 低 p99** |
+| | `rename` | 2,027 ops/s *(p99 16.1ms)* | **698 ops/s** *(p99 31.4ms)* | 49 ops/s *(p99 396.1ms)* | **14.2x JuiceFS (PG) · 12.6x 低 p99** |
+| | `unlink_0B` | 2,110 ops/s *(p99 10.1ms)* | **988 ops/s** *(p99 18.4ms)* | 53 ops/s *(p99 369.3ms)* | **18.6x JuiceFS (PG) · 20x 低 p99** |
+
+- **多目录分片扩展性**：凭借 64 路分片 `InodeTable`、`op_mkdir` 条件化跳过冗余 `fchown/fchmod`、`op_rename` 同目录零 `fstatat` 更新及 `op_create` 缓存 0B `ctime` 解锁快速 `unlink`，ArcIO 在 16 目录并发下的 `create_0B`（`5,338/s`）、`rename`（`17,135/s`, `p99 2.01ms`）与 `rmdir`（`5,195/s`, `p99 11.8ms`）**三项全面超越纯 GPFS 裸盘**，并领先 JuiceFS (PG) **1.5x~7.9x**。
+- **单目录高竞争（架构透明说明）**：Linux VFS 对同一父目录下的修改类操作（`create/rename/unlink`）统一持有排他 `i_rwsem`，使 FUSE 单目录写请求严格串行（因此 ArcIO 约为纯 GPFS 的 35%~51%）；但得益于全闪 GPFS 本地化目录锁，ArcIO 依然以 **13.2x~18.6x 吞吐、11x~20x 更低 P99 尾延迟**全面碾压受困于 PostgreSQL 父目录行锁争用的 JuiceFS (PG)（仅 `49~57 ops/s`、`p99 369~396ms`）。
+
+#### 2.7.2 `[F7-B]`–`[F7-D]` 跨节点元数据读、目录遍历（含 Cold S3 存根）与负查找（`ENOENT`）
+
+| 场景 | 阶段 | 纯 GPFS | **ArcIO (Hot)** | **ArcIO (Cold S3 存根)** | JuiceFS (PG) | 关键结论 |
+| :--- | :--- | ---: | ---: | ---: | ---: | :--- |
+| **`[F7-B]` 跨节点 `stat`**<br/>(16×250=4k×20KiB, 16t) | **Epoch 1 真冷** | 2,731 /s *(p99 13.6ms)* | 1,982~2,303 /s | **2,235~2,437 /s** *(p99 13.0ms)* | **7,393~11,836 /s** *(p99 5.9ms)* | **冷存根 `stat` 与热层/纯 GPFS 基本持平**；PG 无 GPFS 跨节点写令牌回收故首查占优 |
+| | **Epoch 2 暖缓存** | 34,823 /s *(p99 2.72ms)* | **49,676~58,038 /s** | **68,293 /s (全场第 1)** | 60,806~62,670 /s | **ArcIO 达纯 GPFS 1.4x~1.96x**，冷存根暖 `stat` 夺全场第 1 |
+| **`[F7-C1]` 16 目录树遍历**<br/>(4k 文件 `scandir+stat`) | **Epoch 1 真冷** | 1,904~2,406 ent/s | **1,964~2,541 ent/s** | **2,388~2,730 ent/s** | **32,295~34,669 ent/s** | ArcIO 热/冷层均达纯 GPFS **100%~118%**；PG 单 SQL 拉整目录占优 |
+| | **Epoch 2 暖缓存** | 56,765 ent/s *(70ms)* | **65,979 ent/s (全场第 1, 60ms)** | 13,780 ent/s *(290ms)* | 41,779 ent/s *(100ms)* | **ArcIO 热层暖遍历反超纯 GPFS (+16%) 与 JuiceFS (PG) (+58%)** |
+| **`[F7-C2]` 单大目录 `ls -la`**<br/>(2,000 文件单线程) | **Epoch 1 真冷** | 2,150~2,277 ent/s *(878~930ms)* | **2,083~2,165 ent/s** *(924~960ms)* | **2,000~2,224 ent/s** *(899~1000ms)* | **9,934~11,709 ent/s** *(171~201ms)* | `READDIRPLUS` 消除双重路径查找，**热/冷存根冷 `ls -la` 均达纯 GPFS 95%~103%** |
+| | **Epoch 2 暖缓存** | 89,395~129,957 ent/s *(15.4~22.4ms)* | **176,420~193,466 ent/s (全场第 1, 10.3ms)** | **179,169~180,909 ent/s (11.1ms)** | 11,741~12,567 ent/s *(159~170ms)* | **`FOPEN_CACHE_DIR` 零陷入命中：热/冷层双双领先 GPFS 1.5x~2.0x、领先 JuiceFS 15x！** |
+| **`[F7-D]` 负查找 `ENOENT`**<br/>(4k 缺失路径, 16t) | **Epoch 1 真冷** | 12,571 miss/s *(p99 7.30ms)* | **12,257 miss/s** *(p99 6.09ms 最低)* | — | 6,982 miss/s *(p99 6.93ms)* | **97.5% 纯 GPFS 吞吐、全场最低 p99，1.76x JuiceFS (PG)** |
+| | **Epoch 2 暖负缓存** | 26,898 miss/s *(p99 3.83ms)* | **61,497 miss/s (全场第 1, p99 2.70ms)** | — | 17,519 miss/s *(p99 4.64ms)* | **Negative Dentry Cache：2.29x 纯 GPFS · 3.51x JuiceFS (PG)！** |
+
+- **冷存根元数据“零分层衰减”实证**：当 2,000~4,000 个小文件全部下沉 S3 并掏空为 0 字节存根后，由于 `< 128B` 的 `user.arc.tier` 内联存放于全闪 GPFS Inode 内部，叠加 `READDIRPLUS` 单路径打开优化与 `cached_ctime_ns` 零 `getxattr` 复用，**`ArcIO (Cold S3 存根)` 的跨节点冷 `stat`（`2,235~2,437/s`）、冷目录树遍历（`2,388~2,730 ent/s`）与冷单大目录 `ls -la`（`2,000~2,224 ent/s`）几乎 100% 追平热层与纯 GPFS 裸盘**，二轮暖 `ls -la` 更飙升至 **`180,909 ent/s`（`11.1ms`）**，彻底打消混闪冷分层拖垮 `find / ls -la` 的顾虑。
+- **冷查 vs 暖查的客观权衡**：在“Node A 刚写完、Node B 首次冷读元数据”的场景中，GPFS 需执行跨节点 POSIX 写令牌回收（`mmfsd` 约 `2.0k~2.7k inodes/s`），因此基于中心数据库 SQL 查询的 JuiceFS (PG) 在首轮跨节点冷 `stat` / `readdir` 上更快；而在**暖态高频 `stat`（`68k/s`）、暖态大目录 `ls -la`（`193k ent/s`，15x 领先）、Python `import` 类高频 `ENOENT` 负查找（`61.5k miss/s`，3.5x 领先）以及高并发元数据写（分片 1.5x~7.9x、单目录 13x~18.6x 领先）**上，ArcIO 全面占优。
+
 ---
 
 ## 3. 单节点 14 项全量基准压测与弹性内存开销（`tests/run_perf_suite.sh`）
@@ -174,16 +213,17 @@ NODE_NAME=gn-10-243-145-105 bash tests/run_posix_suite.sh
 
 ---
 
-## 4. ArcIO 极致性能优化架构方案（`v0.1.0-rc4 → v0.1.0-rc9`）
+## 4. ArcIO 极致性能优化架构方案（`v0.1.0-rc4 → v0.1.0-rc11`）
 
-围绕 FUSE 内核交互路径、用户态写缓冲流水线、元数据无锁并发与 S3 冷层并发预取四大维度，本次优化在保持 Linux 5.15 `O_DIRECT` 兼容、零数据库架构与 ~12 MiB 空闲内存的前提下实现了全方位性能飞跃：
+围绕 FUSE 内核交互路径、用户态写缓冲流水线、元数据无锁并发与零冗余系统调用、以及 S3 冷层并发预取五大维度，本次优化在保持 Linux 5.15 `O_DIRECT` 兼容、零数据库架构与 ~12 MiB 空闲内存的前提下实现了全方位性能飞跃：
 
-| 优化维度 | 关键瓶颈根因 (`v0.1.0-rc4`) | 核心优化架构 (`v0.1.0-rc9`) | 实测提升效果 |
+| 优化维度 | 关键瓶颈根因 (`v0.1.0-rc4`) | 核心优化架构 (`v0.1.0-rc9 → v0.1.0-rc11`) | 实测提升效果 |
 | :--- | :--- | :--- | :--- |
 | **1. FUSE 阻塞排他唤醒与句柄直连**<br/>(`session.rs` / `inode.rs` / `sys.rs`) | 每次请求执行 `poll(50ms) + read` 两次系统调用且非排他等待易触发多核唤醒竞争；每次读写需二次检索 `by_nodeid` `DashMap`；BDI 默认 `max_ratio=1`、`read_ahead_kb=8192`。 | `/dev/fuse` 保持严格阻塞直接 `read()`，利用内核 `wait_event_interruptible_exclusive` (`WQ_FLAG_EXCLUSIVE`) **单系统调用精确唤醒唯一 1 个线程**（零惊群），热升级通过 `SIGUSR1` (`SA_RESTART=0`) 无损中断移交；`FileHandle` 直接内联 `Arc<InodeEntry>`；动态写入 `/sys/class/bdi/*/read_ahead_kb=16384` 与 `max_ratio=95`。 | 暖 4KB 随机读升至 **4.28M IOPS (`16.7 GiB/s`)**；`O_DIRECT` 4KB 随机读达 **47,676 IOPS** 反超纯 GPFS。 |
 | **2. 零缺页单文件顺序写流水线 + `PageArena` O(1) 4KB 随机页聚合**<br/>(`writebuf.rs` / `fs.rs`) | Linux 5.15 开启内核 `FUSE_WRITEBACK_CACHE` 会直接拒绝 `O_DIRECT` (`-EINVAL`)，而传统同步直写导致 `128KiB` 小写块与 `4KiB` 随机改写逐笔同步穿透 GPFS `i_rwsem`。 | 构建用户态 `InodeWriteBuf`：① **预映射热驻留 `4MiB` `MmapSlab4M` 池**（活跃期零 `MADV_DONTNEED`、零缺页风暴，>30GiB/s L3 拷贝；15s 空闲后后台 Reaper 自动 `munmap` 回收至 ~12MiB RSS）；② **单 Inode 独占 FIFO 顺序刷盘队列**（消除多线程争抢同一 GPFS 文件 `i_rwsem` 锁，8 文件并发走 8 线程）；③ **`PageArena` Slab 承载的 O(1) `HashMap<u64, u32>` 4KiB 随机脏页合并 + 连续段 `pwritev`**；④ **`sync_write_hint` 自适应小块 `fsync=1` 零锁直写旁路**。 | **`[F5-A]` 60s 4KB 随机覆写从 8,476 飙升至 52,230 IOPS（6.16x，反超纯 GPFS）**；**`[F2]` 8 流写从 1,887 跃升至 3,056 MiB/s（+62%，超越 JuiceFS+NVMe 44%）**；`[F1]` 单流写提升至 **499~531 MiB/s**。 |
 | **3. 64 分片无锁 Inode 表、SeqLock 配额快照与零系统调用延迟 Open**<br/>(`inode.rs` / `qos.rs` / `fs.rs`) | 全局唯一 `index_lock: Mutex<()>` 串行化 32 线程 `lookup`/`forget`；`QuotaLedger` 使用 `RwLock` 引发多核缓存行写争用；暖缓存重读仍在 `open/close` 上执行 4~5 次 GPFS RPC。 | `InodeTable` 升级为 **64 路分片锁 + 无锁 `lookup_existing` / `forget` 快路径**；`SyncedSnapshot` 升级为**无锁 SeqLock**；栈上 `StackCStr` 与 256B 单次 `getxattr`；新增 **0-syscall `HotLazyRead` 与 `ColdRead` 打开快路径**（配合 `FOPEN_KEEP_CACHE | FOPEN_NOFLUSH` 跳过只读 `FUSE_FLUSH` 并完整保留 VFS 页缓存）。 | `[F3-A]` 暖顺序读达 **10,667 MiB/s**、单节点暖顺序读达 **30.3 GiB/s**；`[11]` 4KB 小文件读达 **4,104/s** 反超纯 GPFS。 |
 | **4. 多 IP HTTP/1.1 零拷贝直写 THP Slab 池、渐进 Futex 唤醒与需求优先有界滑动窗口预取**<br/>(`arcio-s3/client.rs` / `cache.rs` / `arcio-fuse/fs.rs`) | `reqwest` 单连接池粘滞单一 RGW IP + `resp.bytes()` 多次大块拷贝；每 `8MiB` 块独立 `mmap/MADV_DONTNEED/munmap` 引发静态 musl 缺页与 TLB shootdown 风暴；未限流的 `4×14=56` 并发预取击穿 Ceph RGW 过载悬崖且抢占需求读。 | ① **`Http1Pool` 多 IP DNS 轮询长连接池 + `RangeStreamSink` 零拷贝 TCP 直写 Slab**（按日缓存 SigV4 派生密钥，断流断点单调续传，HTTPS/chunked 无缝回退 `reqwest`）；② **`ColdSlabPool` 预热复用 `8MiB` `MADV_HUGEPAGE` Slab 池**（活跃期零缺页/零 `munmap`，空闲 15s 自动归还 OS `AnonHugePages=0`）；③ **`LargeChunkSlot` `128KiB` 渐进式 Atomic+Condvar Futex 流式消费**（免 `rt.block_on` 阻塞、边下边读零等待，配合 `u64` 已消费位图优先淘汰）；④ **需求优先（Demand-First）+ 全局并发上限 `24`（`6×8MiB` 窗口）+ `op_open` 预计算 `s3_key`**。 | **`COLD_LARGE` 跨节点冷首读从 `700.7` 飙升至 `2,844~3,513 MiB/s`（5.0x，达裸 RGW 极限 95.7%，全面反超 JuiceFS/JuiceFS+NVMe）**，`p99` 从 `179.3ms` 骤降至 **`13.3~14.5ms`（12.4x~13.5x 降幅）**；冷 `.tar` 小文件 DataLoader 提至 **`1,933 files/s` (`p99 44.2ms`)**；峰值 `VmHWM` 降半至 `~488 MiB`。 |
+| **5. 元数据零冗余系统调用快路径**<br/>(`fs.rs` / `inode.rs` / `sys.rs`) | `op_mkdir` 无条件执行 `fchmod` 与未比对 `fchown`；新建 0B 文件未缓存 `ctime` 导致后续 `unlink` 退化为 5-syscall 慢路径；同目录 `op_rename` 额外执行一次 `fstatat`；`READDIRPLUS` 对每个冷目录项串行执行 `fstatat + openat(O_PATH)` 双重路径查找。 | ① **`op_mkdir` 先 `fstat` 按需跳过冗余 `fchown/fchmod`**；② **`op_create` 缓存新建 0B 文件权威 `ctime_ns` 解锁 `op_unlink` 2-syscall 快路径**；③ **`InodeTable::special_parents` 仅追踪符号链接与冷存根**，同目录热文件 `op_rename` 0-syscall 跳过 `fstatat`（并自动探测 `RENAME_NOREPLACE`）；④ **`op_readdir` (`READDIRPLUS`) 先按 `(dev, d_ino)` 命中已追踪 Inode 走 0-路径查找 `fstat(fd)`**，冷缺失走单次 `openat(O_PATH)+fstat(fd)` 消除双重路径查找。 | 16 目录并发 `create_0B`（`5,338/s`）、`rename`（`17,135/s`, `p99 2.01ms`）、`rmdir`（`5,195/s`）**三项超越纯 GPFS**，`mkdir` 提速 +9.5% 达 GPFS 95%；冷/热单大目录 `ls -la` 均逼近纯 GPFS 100%，二轮暖 `ls -la` 飙升至 **`176k~193k ent/s`**，暖 `ENOENT` 负查找达 **`61.5k miss/s`**。 |
 
 ---
 
@@ -191,7 +231,7 @@ NODE_NAME=gn-10-243-145-105 bash tests/run_posix_suite.sh
 
 | 验证维度 | 测试套件 | 实测结果 | 备注 |
 | :--- | :--- | :--- | :--- |
-| **Rust 单元与全栈集成** | `cargo test --workspace` & `clippy -D warnings` | **77 / 77 PASS（0 警告）** | 含 HTTP/1.1 断流续传、`LargeChunkSlot` 渐进唤醒与 Slab 回收、`writebuf` 顺序/跨模式覆盖与随机 4KB Oracle 校验、无损 `SIGUSR1` 热移交测试 |
+| **Rust 单元与全栈集成** | `cargo test --workspace` & `clippy -D warnings` | **78 / 78 PASS（0 警告）** | 含元数据 `mkdir/0B-unlink/rename/READDIRPLUS` 快路径、HTTP/1.1 断流续传、`LargeChunkSlot` 渐进唤醒与 Slab 回收、`writebuf` 顺序/跨模式覆盖与随机 4KB Oracle 校验、无损 `SIGUSR1` 热移交测试 |
 | **边界 POSIX 语义** | [tests/posix_edge_cases.py](../tests/posix_edge_cases.py) | **12 / 12 PASS** | open-unlinked、硬/软链接、`O_APPEND`/`O_EXCL`、原子 rename、`mmap`、`flock`/`fcntl`、xattr 隔离、`fallocate`/`lseek`/`copy_file_range`、SQLite WAL ACID、Git 工作流 |
 | **标准 POSIX 合规** | 上游 `pjdfstest`（全量套件） | **全量通过（含 `open/07.t` 25/25 `FUSE_HANDLE_KILLPRIV`）** | 覆盖全部 5 种容器允许文件类型（regular/dir/fifo/socket/symlink）；设备节点 `mknod` 按多租户安全边界返回 `EPERM` |
 | **端到端业务功能** | [tests/functional_e2e.sh](../tests/functional_e2e.sh) | **8 / 8 PASS** | CSI 供应、配额与 `csi-resizer` 在线无感扩容、动态 QoS、S3 冷分层与 `user.arc.pin` 钉住、双层回收站、跨节点 RWX、Prometheus/CLI、`.vol_trash` 整卷恢复 |

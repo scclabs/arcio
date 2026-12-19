@@ -170,6 +170,7 @@ pub struct ArcFs {
     pub passthrough_enabled: AtomicBool,
     pub io_uring_supported: AtomicBool,
     pub writeback_enabled: AtomicBool,
+    pub noreplace_supported: AtomicBool,
     pub master_fuse_fd: AtomicU64,
     pub warmup_progress_pct: AtomicU64,
     pub dir_prefetcher: crate::prefetch::HotDirPrefetcher,
@@ -284,6 +285,7 @@ impl ArcFs {
             passthrough_enabled: AtomicBool::new(false),
             io_uring_supported: AtomicBool::new(false),
             writeback_enabled: AtomicBool::new(false),
+            noreplace_supported: AtomicBool::new(cfg!(target_os = "linux")),
             master_fuse_fd: AtomicU64::new(0),
             warmup_progress_pct: AtomicU64::new(100),
             dir_prefetcher: crate::prefetch::HotDirPrefetcher::new(),
@@ -326,10 +328,26 @@ impl ArcFs {
         *self.policy.write() = new_policy;
     }
 
+    #[inline]
+    fn track_inode_if_has_parent(&self, ent: &InodeEntry) {
+        if !ent.is_special_parent.load(Ordering::Acquire) {
+            if let Some((pid, ref cname)) = *ent.parent_name.read() {
+                self.inodes.track_special_parent(ent, pid, cname.as_bytes());
+            }
+        }
+    }
+
     /// Notify FUSE inode cache + Linux kernel VFS after background tiering stubs or hydrates a file.
     pub fn notify_inode_tier_changed(&self, dev: u64, ino: u64, new_tier: Option<TierSpec>) {
         if let Some(ent) = self.inodes.find_by_dev_ino(dev, ino) {
+            let is_cold = new_tier.is_some();
             ent.set_tier(new_tier);
+            ent.cached_ctime_ns.store(0, Ordering::Release);
+            if is_cold {
+                self.track_inode_if_has_parent(&ent);
+            } else {
+                self.inodes.untrack_special_parent(&ent);
+            }
             let mfd = self.master_fuse_fd.load(Ordering::Acquire) as RawFd;
             if mfd > 0 {
                 sys::fuse_notify_inval_inode(mfd, ent.nodeid, 0, -1);
@@ -521,6 +539,7 @@ impl ArcFs {
             Err(e) => return Err(e),
         }
         ent.set_tier(None);
+        self.inodes.untrack_special_parent(ent);
         ent.cached_ctime_ns.store(0, Ordering::Release);
         ent.last_known_size.store(0, Ordering::Release);
         Ok(())
@@ -1424,6 +1443,9 @@ impl ArcFs {
             parent_name: Some((hdr.nodeid, sname.to_cstring())),
         });
         ent.update_mode_gid(mode_u, st.st_gid);
+        if tier.is_some() || (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+            self.inodes.track_special_parent(&ent, hdr.nodeid, name);
+        }
         let (et, at) = self.ttl_secs(pinned);
         let mut attr = self.stat_to_fuse_attr(ent.nodeid, &st, tier.as_ref());
         Self::apply_dirty_writebuf_size(&ent, &mut attr);
@@ -1506,6 +1528,11 @@ impl ArcFs {
         };
         if !dirty {
             ent.set_tier(tier.clone());
+            if tier.is_some() {
+                self.track_inode_if_has_parent(&ent);
+            } else if (st.st_mode & libc::S_IFMT) != libc::S_IFLNK {
+                self.inodes.untrack_special_parent(&ent);
+            }
         }
         let (_, at) = self.ttl_secs(ent.pinned());
         let mut attr = self.stat_to_fuse_attr(ent.nodeid, &st, tier.as_ref());
@@ -1842,6 +1869,7 @@ impl ArcFs {
             parent_name: Some((hdr.nodeid, cname)),
         });
         ent.update_mode_gid(sys::mode_u32(st.st_mode), st.st_gid);
+        self.inodes.track_special_parent(&ent, hdr.nodeid, name_b);
         let (et, at) = self.ttl_secs(ent.pinned());
         let out = FuseEntryOut {
             nodeid: ent.nodeid,
@@ -1966,7 +1994,7 @@ impl ArcFs {
         self.ensure_quota(0, 1)?;
         let mk = read_struct::<FuseMkdirIn>(body).ok_or(libc::EINVAL)?;
         let name = cstr_bytes(&body[std::mem::size_of::<FuseMkdirIn>()..]);
-        let cname = Self::validate_component(name)?;
+        let sname = StackCStr::from_component(name)?;
         let parent = self.inodes.get(hdr.nodeid).ok_or(libc::ENOENT)?;
         let pfd = parent.fd_guard();
         let (gid, inherit_sgid) = self.parent_inherit_gid(&parent, hdr.gid)?;
@@ -1978,7 +2006,7 @@ impl ArcFs {
         if unsafe {
             libc::mkdirat(
                 pfd.as_raw_fd(),
-                cname.as_ptr(),
+                sname.as_cstr().as_ptr(),
                 (mode & 0o777) as libc::mode_t,
             )
         } != 0
@@ -1989,30 +2017,56 @@ impl ArcFs {
         // Open real directory fd with O_DIRECTORY | O_NOFOLLOW (completely eliminates symlink-swap chmod!)
         let dir_fd = match sys::openat2_no_symlinks_owned(
             pfd.as_raw_fd(),
-            &cname,
+            sname.as_cstr(),
             (libc::O_RDONLY | libc::O_DIRECTORY) as u64,
             0,
         ) {
             Ok(fd) => fd,
             Err(e) => {
-                let _ =
-                    unsafe { libc::unlinkat(pfd.as_raw_fd(), cname.as_ptr(), libc::AT_REMOVEDIR) };
+                let _ = unsafe {
+                    libc::unlinkat(
+                        pfd.as_raw_fd(),
+                        sname.as_cstr().as_ptr(),
+                        libc::AT_REMOVEDIR,
+                    )
+                };
                 return Err(e);
             }
         };
-        if (hdr.uid != 0 || gid != 0)
-            && unsafe { libc::fchown(dir_fd.as_raw_fd(), hdr.uid, gid) } != 0
-        {
-            let e = sys::last_errno();
-            let _ = unsafe { libc::unlinkat(pfd.as_raw_fd(), cname.as_ptr(), libc::AT_REMOVEDIR) };
-            return Err(e);
+        let mut st = sys::fstat_empty_path(dir_fd.as_raw_fd())?;
+        let mut need_chmod = (sys::mode_u32(st.st_mode) & 0o7777) != mode;
+        if st.st_uid != hdr.uid || st.st_gid != gid {
+            if unsafe { libc::fchown(dir_fd.as_raw_fd(), hdr.uid, gid) } != 0 {
+                let e = sys::last_errno();
+                let _ = unsafe {
+                    libc::unlinkat(
+                        pfd.as_raw_fd(),
+                        sname.as_cstr().as_ptr(),
+                        libc::AT_REMOVEDIR,
+                    )
+                };
+                return Err(e);
+            }
+            st.st_uid = hdr.uid;
+            st.st_gid = gid;
+            if (mode & 0o6000) != 0 {
+                need_chmod = true;
+            }
         }
-        if unsafe { libc::fchmod(dir_fd.as_raw_fd(), mode as libc::mode_t) } != 0 {
-            let e = sys::last_errno();
-            let _ = unsafe { libc::unlinkat(pfd.as_raw_fd(), cname.as_ptr(), libc::AT_REMOVEDIR) };
-            return Err(e);
+        if need_chmod {
+            if unsafe { libc::fchmod(dir_fd.as_raw_fd(), mode as libc::mode_t) } != 0 {
+                let e = sys::last_errno();
+                let _ = unsafe {
+                    libc::unlinkat(
+                        pfd.as_raw_fd(),
+                        sname.as_cstr().as_ptr(),
+                        libc::AT_REMOVEDIR,
+                    )
+                };
+                return Err(e);
+            }
+            st.st_mode = (st.st_mode & libc::S_IFMT) | (mode as libc::mode_t);
         }
-        let st = sys::fstat_empty_path(dir_fd.as_raw_fd())?;
         let child_opath =
             sys::open_proc_fd_owned(dir_fd.as_raw_fd(), sys::O_PATH_FLAG).unwrap_or(dir_fd);
         self.quota.add_inodes(1);
@@ -2028,7 +2082,7 @@ impl ArcFs {
             is_trash_tree: parent.is_trash(),
             is_pinned: pinned,
             tier: None,
-            parent_name: Some((hdr.nodeid, cname)),
+            parent_name: Some((hdr.nodeid, sname.to_cstring())),
         });
         ent.update_mode_gid(sys::mode_u32(st.st_mode), st.st_gid);
         let (et, at) = self.ttl_secs(ent.pinned());
@@ -2062,21 +2116,29 @@ impl ArcFs {
 
         // Preserve POSIX open-unlinked semantics & drain any pending write-behind bytes on tracked inode
         #[allow(clippy::unnecessary_cast)]
-        if let Some(tracked) = self
+        let tracked = self
             .inodes
-            .find_by_dev_ino(st.st_dev as u64, st.st_ino as u64)
-        {
-            if tracked.has_dirty_writebuf.load(Ordering::Acquire) {
-                let _ = self.flush_inode_writebuf(&tracked);
+            .find_by_dev_ino(st.st_dev as u64, st.st_ino as u64);
+        if let Some(ref ent) = tracked {
+            if ent.has_dirty_writebuf.load(Ordering::Acquire) {
+                let _ = self.flush_inode_writebuf(ent);
                 // Re-stat AFTER flushing writebuf so st.st_size & is_zero_reg are authoritative (prevents quota leak!)
                 if let Ok(fresh_st) = sys::fstatat_nofollow(pfd.as_raw_fd(), sname.as_cstr()) {
                     st = fresh_st;
                 }
             }
-            tracked.materialize_ro_before_unlink();
+            ent.materialize_ro_before_unlink();
         }
 
         let is_zero_reg = (st.st_mode & libc::S_IFMT) == libc::S_IFREG && st.st_size == 0;
+        // Authoritative ctime match on a tracked non-tiered 0B file guarantees no `user.arc.tier` xattr was set
+        // (tiering always invokes fsetxattr which advances st_ctime), unlocking the 2-syscall hot unlink fast path!
+        let known_hot_zero = is_zero_reg
+            && tracked.as_ref().is_some_and(|e| {
+                !e.has_tier.load(Ordering::Acquire)
+                    && e.cached_ctime_ns.load(Ordering::Acquire)
+                        == crate::inode::stat_ctime_key(&st)
+            });
         let trash_days = self.hot_policy.trash_days.load(Ordering::Relaxed);
         let trash_min_age_secs = self.hot_policy.trash_min_age_secs.load(Ordering::Relaxed);
         let count_trash_in_quota = self.hot_policy.count_trash_in_quota.load(Ordering::Relaxed);
@@ -2096,10 +2158,13 @@ impl ArcFs {
             false
         };
 
-        // Ultra-fast 2-syscall hot unlink path (fstatat + unlinkat) for single-link non-zero hot files!
-        if !should_trash && st.st_nlink == 1 && !is_zero_reg {
+        // Ultra-fast 2-syscall hot unlink path (fstatat + unlinkat) for single-link hot files & verified 0B hot files!
+        if !should_trash && st.st_nlink == 1 && (!is_zero_reg || known_hot_zero) {
             if unsafe { libc::unlinkat(pfd.as_raw_fd(), sname.as_cstr().as_ptr(), 0) } != 0 {
                 return Err(sys::last_errno());
+            }
+            if let Some(ref ent) = tracked {
+                self.inodes.untrack_special_parent(ent);
             }
             #[allow(clippy::unnecessary_cast)]
             let logical_sz = st.st_size.max(0) as i64;
@@ -2189,11 +2254,19 @@ impl ArcFs {
         if unsafe { libc::unlinkat(pfd.as_raw_fd(), sname.as_cstr().as_ptr(), 0) } != 0 {
             return Err(sys::last_errno());
         }
-        // Authoritative post-unlink st_nlink check prevents hardlink race leaks and premature S3 ref decrements
-        let final_link = sys::fstat_empty_path(child_fd.as_raw_fd())
-            .map(|pst| pst.st_nlink == 0)
-            .unwrap_or(st.st_nlink <= 1);
+        // Authoritative post-unlink st_nlink check for cold stubs or multi-link files;
+        // single-link non-cold files skip the extra fstat (consistent with fast path above).
+        let final_link = if tier.is_none() && st.st_nlink == 1 {
+            true
+        } else {
+            sys::fstat_empty_path(child_fd.as_raw_fd())
+                .map(|pst| pst.st_nlink == 0)
+                .unwrap_or(st.st_nlink <= 1)
+        };
         if final_link {
+            if let Some(ref ent) = tracked {
+                self.inodes.untrack_special_parent(ent);
+            }
             self.quota.add_inodes(-1);
             if parent.is_trash() {
                 self.quota.add_trash(-logical_sz);
@@ -2263,8 +2336,8 @@ impl ArcFs {
         {
             return Err(libc::EPERM);
         }
-        let c_old = Self::validate_component(old_b)?;
-        let c_new = Self::validate_component(new_b)?;
+        let s_old = StackCStr::from_component(old_b)?;
+        let s_new = StackCStr::from_component(new_b)?;
         let old_parent = self.inodes.get(hdr.nodeid).ok_or(libc::ENOENT)?;
         let new_parent = self.inodes.get(newdir_id).ok_or(libc::ENOENT)?;
         let old_pfd = old_parent.fd_guard();
@@ -2275,8 +2348,47 @@ impl ArcFs {
             // Disallow RENAME_EXCHANGE / special flags across /.trash boundary to prevent quota & subtree drift
             return Err(libc::EXDEV);
         }
+        let same_dir = hdr.nodeid == newdir_id;
+
+        // Fast-path 1-syscall non-overwriting rename via RENAME_NOREPLACE (auto-disables if backing FS returns EINVAL/ENOSYS)
+        if flags == 0 && !crossing_trash && self.noreplace_supported.load(Ordering::Relaxed) {
+            match sys::renameat2(
+                old_pfd.as_raw_fd(),
+                s_old.as_cstr(),
+                new_pfd.as_raw_fd(),
+                s_new.as_cstr(),
+                sys::RENAME_NOREPLACE_FLAG,
+            ) {
+                Ok(()) => {
+                    if same_dir {
+                        self.inodes
+                            .rename_special_parent(hdr.nodeid, old_b, newdir_id, new_b);
+                    } else if let Ok(st) = sys::fstatat_nofollow(new_pfd.as_raw_fd(), s_new.as_cstr())
+                    {
+                        #[allow(clippy::unnecessary_cast)]
+                        if let Some(ent) = self
+                            .inodes
+                            .find_by_dev_ino(st.st_dev as u64, st.st_ino as u64)
+                        {
+                            if ent.is_special_parent.load(Ordering::Acquire) {
+                                self.inodes.track_special_parent(&ent, newdir_id, new_b);
+                            }
+                            *ent.parent_name.write() = Some((newdir_id, s_new.to_cstring()));
+                            ent.set_trash(new_parent.is_trash());
+                        }
+                    }
+                    return Ok(());
+                }
+                Err(libc::EEXIST) => {}
+                Err(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP) => {
+                    self.noreplace_supported.store(false, Ordering::Relaxed);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
         let moving_src = if crossing_trash {
-            let mut s = sys::fstatat_nofollow(old_pfd.as_raw_fd(), &c_old)?;
+            let mut s = sys::fstatat_nofollow(old_pfd.as_raw_fd(), s_old.as_cstr())?;
             if (s.st_mode & libc::S_IFMT) == libc::S_IFDIR {
                 // Disallow moving entire directory subtrees across /.trash boundary (prevents recursive quota drift)
                 return Err(libc::EXDEV);
@@ -2288,13 +2400,14 @@ impl ArcFs {
             {
                 if tracked.has_dirty_writebuf.load(Ordering::Acquire) {
                     let _ = self.flush_inode_writebuf(&tracked);
-                    if let Ok(fresh_s) = sys::fstatat_nofollow(old_pfd.as_raw_fd(), &c_old) {
+                    if let Ok(fresh_s) = sys::fstatat_nofollow(old_pfd.as_raw_fd(), s_old.as_cstr())
+                    {
                         s = fresh_s;
                     }
                 }
             }
             let tier = if (s.st_mode & libc::S_IFMT) == libc::S_IFREG && s.st_size == 0 {
-                Self::open_child_opath(old_pfd.as_raw_fd(), &c_old)
+                Self::open_child_opath(old_pfd.as_raw_fd(), s_old.as_cstr())
                     .ok()
                     .and_then(|fd| self.detect_tier(fd.as_raw_fd(), &s))
             } else {
@@ -2307,7 +2420,7 @@ impl ArcFs {
 
         // Open overwritten target O_PATH before rename so we can verify post-rename st_nlink == 0
         let overwritten = if flags == 0 {
-            Self::open_child_opath(new_pfd.as_raw_fd(), &c_new)
+            Self::open_child_opath(new_pfd.as_raw_fd(), s_new.as_cstr())
                 .ok()
                 .and_then(|fd| {
                     let mut s = sys::fstat_empty_path(fd.as_raw_fd()).ok()?;
@@ -2337,20 +2450,27 @@ impl ArcFs {
 
         sys::renameat2(
             old_pfd.as_raw_fd(),
-            &c_old,
+            s_old.as_cstr(),
             new_pfd.as_raw_fd(),
-            &c_new,
+            s_new.as_cstr(),
             flags,
         )?;
 
-        // Update cached parent_name & is_trash_tree on the moved inode if tracked
-        if let Ok(st) = sys::fstatat_nofollow(new_pfd.as_raw_fd(), &c_new) {
+        // Update cached parent_name & is_trash_tree on the moved inode if tracked.
+        // Same-directory hot renames skip post-rename fstatat completely (symlinks & cold stubs are updated via O(1) index).
+        if same_dir && !crossing_trash {
+            self.inodes
+                .rename_special_parent(hdr.nodeid, old_b, newdir_id, new_b);
+        } else if let Ok(st) = sys::fstatat_nofollow(new_pfd.as_raw_fd(), s_new.as_cstr()) {
             #[allow(clippy::unnecessary_cast)]
             if let Some(ent) = self
                 .inodes
                 .find_by_dev_ino(st.st_dev as u64, st.st_ino as u64)
             {
-                *ent.parent_name.write() = Some((newdir_id, c_new.clone()));
+                if ent.is_special_parent.load(Ordering::Acquire) {
+                    self.inodes.track_special_parent(&ent, newdir_id, new_b);
+                }
+                *ent.parent_name.write() = Some((newdir_id, s_new.to_cstring()));
                 ent.set_trash(new_parent.is_trash());
             }
         }
@@ -2690,6 +2810,11 @@ impl ArcFs {
 
         let tier = self.detect_tier_cached(&ent, efd.as_raw_fd(), &st);
         ent.set_tier(tier.clone());
+        if tier.is_some() {
+            self.track_inode_if_has_parent(&ent);
+        } else {
+            self.inodes.untrack_special_parent(&ent);
+        }
 
         if let Some(spec) = tier {
             if !is_write {
@@ -2905,6 +3030,7 @@ impl ArcFs {
             return Err(libc::EOPNOTSUPP);
         }
 
+        let mut did_meta_write = false;
         if created_fresh {
             let mut need_chmod = (sys::mode_u32(st.st_mode) & 0o7777) != mode;
             if st.st_uid != hdr.uid || st.st_gid != gid {
@@ -2913,6 +3039,7 @@ impl ArcFs {
                     let _ = unsafe { libc::unlinkat(pfd.as_raw_fd(), cname.as_ptr(), 0) };
                     return Err(e);
                 }
+                did_meta_write = true;
                 st.st_uid = hdr.uid;
                 st.st_gid = gid;
                 // chown can strip setuid/setgid bits in kernel; re-apply if mode requested them
@@ -2926,6 +3053,7 @@ impl ArcFs {
                     let _ = unsafe { libc::unlinkat(pfd.as_raw_fd(), cname.as_ptr(), 0) };
                     return Err(e);
                 }
+                did_meta_write = true;
                 st.st_mode = (st.st_mode & libc::S_IFMT) | (mode as libc::mode_t);
             }
             self.quota.add_inodes(1);
@@ -2934,6 +3062,12 @@ impl ArcFs {
         let child_opath = sys::open_proc_fd_owned(fd.as_raw_fd(), sys::O_PATH_FLAG)
             .or_else(|_| Self::open_child_opath(pfd.as_raw_fd(), &cname))?;
 
+        // Cache authoritative ctime on freshly created 0B files so subsequent lookup/unlink skip getxattr!
+        let init_ctime = if created_fresh && st.st_size == 0 && !did_meta_write {
+            crate::inode::stat_ctime_key(&st)
+        } else {
+            0
+        };
         let pinned = parent.pinned();
         #[allow(clippy::unnecessary_cast)]
         let ent = self.inodes.get_or_insert(InodeInsertSpec {
@@ -2941,7 +3075,7 @@ impl ArcFs {
             ino: st.st_ino as u64,
             opath_fd: child_opath,
             size: st.st_size as i64,
-            ctime_ns: 0,
+            ctime_ns: init_ctime,
             is_trash_tree: parent.is_trash(),
             is_pinned: pinned,
             tier: None,
@@ -3763,6 +3897,7 @@ impl ArcFs {
                                 );
                             }
                             ent.set_tier(None);
+                            self.inodes.untrack_special_parent(ent);
                             ent.last_known_size.store(total as i64, Ordering::Release);
                             if let Some(bid) = spec.managed_blob_id() {
                                 let _ = self.ledger.append_ref_delta(
@@ -3793,6 +3928,7 @@ impl ArcFs {
         let removed = sys::removexattr_fd(efd.as_raw_fd(), &cname).is_ok();
         drop(wfile);
         ent.set_tier(None);
+        self.inodes.untrack_special_parent(ent);
         ent.last_known_size.store(total as i64, Ordering::Release);
         if removed {
             if let Some(bid) = spec.managed_blob_id() {
@@ -4161,6 +4297,8 @@ impl ArcFs {
             .ok_or(libc::EBADF)?;
         let parent = self.inodes.get(hdr.nodeid).ok_or(libc::ENOENT)?;
         let pfd = parent.fd_guard();
+        let parent_dev = parent.dev_val();
+        let pinned = parent.pinned();
         let max_bytes = r.size as usize;
         let start_len = out_buf.len();
         let mut count = 0u64;
@@ -4186,119 +4324,124 @@ impl ArcFs {
                         ..Default::default()
                     }
                 } else if let Ok(sname) = StackCStr::from_component(name.as_slice()) {
-                    let st = match sys::fstatat_nofollow(pfd.as_raw_fd(), sname.as_cstr()) {
-                        Ok(s) => s,
-                        Err(libc::ENOENT) => continue,
-                        Err(e) => return Err(e),
-                    };
-                    let is_zero_reg =
-                        (st.st_mode & libc::S_IFMT) == libc::S_IFREG && st.st_size == 0;
-                    let pinned = parent.pinned();
-                    let mode_u = sys::mode_u32(st.st_mode);
-                    #[allow(clippy::unnecessary_cast)]
-                    let (st_dev, st_ino, st_size) =
-                        (st.st_dev as u64, st.st_ino as u64, st.st_size as i64);
-
-                    if !is_zero_reg {
-                        if let Some(ent) = self.inodes.lookup_existing_by_dev_ino(
-                            st_dev, st_ino, mode_u, st.st_gid, st_size, None,
-                        ) {
-                            let (et, at) = self.ttl_secs(ent.pinned() || pinned);
-                            let mut attr = self.stat_to_fuse_attr(ent.nodeid, &st, None);
-                            Self::apply_dirty_writebuf_size(&ent, &mut attr);
-                            FuseEntryOut {
-                                nodeid: ent.nodeid,
-                                generation: 1,
-                                entry_valid: et,
-                                attr_valid: at,
-                                entry_valid_nsec: 0,
-                                attr_valid_nsec: 0,
-                                attr,
-                            }
-                        } else {
-                            let cfd = match Self::open_child_opath(pfd.as_raw_fd(), sname.as_cstr())
+                    let mut resolved: Option<FuseEntryOut> = None;
+                    // Fast path: inode already tracked by `(parent_dev, raw_ino)` -> 0 path lookups (fd fstat only)!
+                    if let Some(ent) = self.inodes.find_by_dev_ino(parent_dev, raw_ino) {
+                        let efd = ent.fd_guard();
+                        if let Ok(st) = sys::fstat_empty_path(efd.as_raw_fd()) {
+                            #[allow(clippy::unnecessary_cast)]
+                            let (st_dev, st_ino, st_size) =
+                                (st.st_dev as u64, st.st_ino as u64, st.st_size as i64);
+                            if st.st_nlink > 0
+                                && st_dev == parent_dev
+                                && st_ino == raw_ino
+                                && self.inodes.try_bump_lookup(&ent)
                             {
-                                Ok(f) => f,
-                                Err(libc::ENOENT) => continue,
-                                Err(e) => return Err(e),
-                            };
-                            let ent = self.inodes.get_or_insert(InodeInsertSpec {
-                                dev: st_dev,
-                                ino: st_ino,
-                                opath_fd: cfd,
-                                size: st_size,
-                                ctime_ns: 0,
-                                is_trash_tree: parent.is_trash(),
-                                is_pinned: pinned,
-                                tier: None,
-                                parent_name: Some((hdr.nodeid, sname.to_cstring())),
-                            });
-                            ent.update_mode_gid(mode_u, st.st_gid);
-                            let (et, at) = self.ttl_secs(pinned);
-                            let mut attr = self.stat_to_fuse_attr(ent.nodeid, &st, None);
-                            Self::apply_dirty_writebuf_size(&ent, &mut attr);
-                            FuseEntryOut {
-                                nodeid: ent.nodeid,
-                                generation: 1,
-                                entry_valid: et,
-                                attr_valid: at,
-                                entry_valid_nsec: 0,
-                                attr_valid_nsec: 0,
-                                attr,
+                                let mode_u = sys::mode_u32(st.st_mode);
+                                ent.update_mode_gid(mode_u, st.st_gid);
+                                let is_zero_reg =
+                                    (st.st_mode & libc::S_IFMT) == libc::S_IFREG && st.st_size == 0;
+                                let tier = if !is_zero_reg {
+                                    if !ent.has_dirty_writebuf.load(Ordering::Acquire) {
+                                        ent.last_known_size.store(st_size, Ordering::Release);
+                                    }
+                                    ent.set_tier(None);
+                                    if (st.st_mode & libc::S_IFMT) != libc::S_IFLNK {
+                                        self.inodes.untrack_special_parent(&ent);
+                                    }
+                                    None
+                                } else {
+                                    let ck = crate::inode::stat_ctime_key(&st);
+                                    if ent.cached_ctime_ns.load(Ordering::Acquire) == ck {
+                                        if ent.has_tier.load(Ordering::Acquire) {
+                                            ent.tier.read().clone()
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        let detected = self.detect_tier(efd.as_raw_fd(), &st);
+                                        ent.set_tier(detected.clone());
+                                        ent.cached_ctime_ns.store(ck, Ordering::Release);
+                                        if detected.is_some() {
+                                            self.inodes
+                                                .track_special_parent(&ent, hdr.nodeid, &name);
+                                        } else {
+                                            self.inodes.untrack_special_parent(&ent);
+                                        }
+                                        detected
+                                    }
+                                };
+                                let (et, at) = self.ttl_secs(ent.pinned() || pinned);
+                                let mut attr =
+                                    self.stat_to_fuse_attr(ent.nodeid, &st, tier.as_ref());
+                                Self::apply_dirty_writebuf_size(&ent, &mut attr);
+                                resolved = Some(FuseEntryOut {
+                                    nodeid: ent.nodeid,
+                                    generation: 1,
+                                    entry_valid: et,
+                                    attr_valid: at,
+                                    entry_valid_nsec: 0,
+                                    attr_valid_nsec: 0,
+                                    attr,
+                                });
                             }
                         }
+                    }
+
+                    if let Some(entry) = resolved {
+                        entry
                     } else {
-                        let ck = crate::inode::stat_ctime_key(&st);
-                        if let Some((ent, cached_tier)) =
-                            self.inodes.lookup_existing_zero_reg_by_ctime(
-                                st_dev, st_ino, mode_u, st.st_gid, ck,
+                        // Cold miss: single openat(O_PATH) + fstat(fd) eliminates redundant fstatat path lookup!
+                        let cfd = match Self::open_child_opath(pfd.as_raw_fd(), sname.as_cstr()) {
+                            Ok(f) => f,
+                            Err(libc::ENOENT) => continue,
+                            Err(e) => return Err(e),
+                        };
+                        let st = match sys::fstat_empty_path(cfd.as_raw_fd()) {
+                            Ok(s) => s,
+                            Err(libc::ENOENT) => continue,
+                            Err(e) => return Err(e),
+                        };
+                        let is_zero_reg =
+                            (st.st_mode & libc::S_IFMT) == libc::S_IFREG && st.st_size == 0;
+                        let mode_u = sys::mode_u32(st.st_mode);
+                        #[allow(clippy::unnecessary_cast)]
+                        let (st_dev, st_ino, st_size) =
+                            (st.st_dev as u64, st.st_ino as u64, st.st_size as i64);
+                        let (tier, ck) = if is_zero_reg {
+                            (
+                                self.detect_tier(cfd.as_raw_fd(), &st),
+                                crate::inode::stat_ctime_key(&st),
                             )
-                        {
-                            let (et, at) = self.ttl_secs(ent.pinned() || pinned);
-                            let mut attr =
-                                self.stat_to_fuse_attr(ent.nodeid, &st, cached_tier.as_ref());
-                            Self::apply_dirty_writebuf_size(&ent, &mut attr);
-                            FuseEntryOut {
-                                nodeid: ent.nodeid,
-                                generation: 1,
-                                entry_valid: et,
-                                attr_valid: at,
-                                entry_valid_nsec: 0,
-                                attr_valid_nsec: 0,
-                                attr,
-                            }
                         } else {
-                            let cfd = match Self::open_child_opath(pfd.as_raw_fd(), sname.as_cstr())
-                            {
-                                Ok(f) => f,
-                                Err(libc::ENOENT) => continue,
-                                Err(e) => return Err(e),
-                            };
-                            let tier = self.detect_tier(cfd.as_raw_fd(), &st);
-                            let ent = self.inodes.get_or_insert(InodeInsertSpec {
-                                dev: st_dev,
-                                ino: st_ino,
-                                opath_fd: cfd,
-                                size: st_size,
-                                ctime_ns: ck,
-                                is_trash_tree: parent.is_trash(),
-                                is_pinned: pinned,
-                                tier: tier.clone(),
-                                parent_name: Some((hdr.nodeid, sname.to_cstring())),
-                            });
-                            ent.update_mode_gid(mode_u, st.st_gid);
-                            let (et, at) = self.ttl_secs(pinned);
-                            let mut attr = self.stat_to_fuse_attr(ent.nodeid, &st, tier.as_ref());
-                            Self::apply_dirty_writebuf_size(&ent, &mut attr);
-                            FuseEntryOut {
-                                nodeid: ent.nodeid,
-                                generation: 1,
-                                entry_valid: et,
-                                attr_valid: at,
-                                entry_valid_nsec: 0,
-                                attr_valid_nsec: 0,
-                                attr,
-                            }
+                            (None, 0)
+                        };
+                        let ent = self.inodes.get_or_insert(InodeInsertSpec {
+                            dev: st_dev,
+                            ino: st_ino,
+                            opath_fd: cfd,
+                            size: st_size,
+                            ctime_ns: ck,
+                            is_trash_tree: parent.is_trash(),
+                            is_pinned: pinned,
+                            tier: tier.clone(),
+                            parent_name: Some((hdr.nodeid, sname.to_cstring())),
+                        });
+                        ent.update_mode_gid(mode_u, st.st_gid);
+                        if tier.is_some() || (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+                            self.inodes.track_special_parent(&ent, hdr.nodeid, &name);
+                        }
+                        let (et, at) = self.ttl_secs(ent.pinned() || pinned);
+                        let mut attr = self.stat_to_fuse_attr(ent.nodeid, &st, tier.as_ref());
+                        Self::apply_dirty_writebuf_size(&ent, &mut attr);
+                        FuseEntryOut {
+                            nodeid: ent.nodeid,
+                            generation: 1,
+                            entry_valid: et,
+                            attr_valid: at,
+                            entry_valid_nsec: 0,
+                            attr_valid_nsec: 0,
+                            attr,
                         }
                     }
                 } else {
@@ -5582,6 +5725,153 @@ mod tests {
             -libc::EPERM,
             "non-root must not bypass pin_max_file_size via 0-byte cold stub"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_fuse_metadata_fast_paths_mkdir_zero_unlink_rename_readdirplus() {
+        use std::os::unix::fs::PermissionsExt;
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let policy = VolumePolicy {
+            trash_days: 0,
+            ..Default::default()
+        };
+        let (root, fs) = make_test_fs(&rt, policy);
+        let uid = unsafe { libc::getuid() };
+        let gid = unsafe { libc::getgid() };
+
+        // 1. op_mkdir: default 0o755 (skips redundant fchmod) AND umask-wider 0o777 (still applies exact mode)
+        for (name, req_mode) in [(b"dir_755\0".as_slice(), 0o755u32), (b"dir_777\0", 0o777u32)] {
+            let mk = FuseMkdirIn {
+                mode: req_mode,
+                umask: 0,
+            };
+            let mut mbody = Vec::new();
+            mbody.extend_from_slice(as_bytes(&mk));
+            mbody.extend_from_slice(name);
+            let (mhdr, _) = send_fuse_req(&fs, FUSE_MKDIR, FUSE_ROOT_ID, uid, gid, &mbody);
+            assert_eq!(mhdr.error, 0);
+            let fname = std::str::from_utf8(&name[..name.len() - 1]).unwrap();
+            let actual = std::fs::metadata(fs.data_root.join(fname))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(actual, req_mode);
+        }
+
+        // 2. Fresh 0B op_create caches ctime_ns -> fast 2-syscall op_unlink
+        let cr = FuseCreateIn {
+            flags: (libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL) as u32,
+            mode: 0o644,
+            umask: 0,
+            open_flags: 0,
+        };
+        let mut cbody = Vec::new();
+        cbody.extend_from_slice(as_bytes(&cr));
+        cbody.extend_from_slice(b"zero_fast.bin\0");
+        let (chdr, cpayload) = send_fuse_req(&fs, FUSE_CREATE, FUSE_ROOT_ID, uid, gid, &cbody);
+        assert_eq!(chdr.error, 0);
+        let cout = read_struct::<FuseCreateOut>(&cpayload).unwrap();
+        let ent = fs.inodes.get(cout.entry.nodeid).unwrap();
+        assert_ne!(
+            ent.cached_ctime_ns.load(Ordering::Acquire),
+            0,
+            "fresh 0B create should cache authoritative ctime_ns"
+        );
+        let rel = FuseReleaseIn {
+            fh: cout.open.fh,
+            flags: 0,
+            release_flags: 0,
+            lock_owner: 0,
+        };
+        let (rhdr, _) = send_fuse_req(
+            &fs,
+            FUSE_RELEASE,
+            cout.entry.nodeid,
+            uid,
+            gid,
+            as_bytes(&rel),
+        );
+        assert_eq!(rhdr.error, 0);
+
+        // Same-dir rename (non-overwriting fast path) -> unlink fast path
+        let rn = FuseRenameIn {
+            newdir: FUSE_ROOT_ID,
+        };
+        let mut rbody = Vec::new();
+        rbody.extend_from_slice(as_bytes(&rn));
+        rbody.extend_from_slice(b"zero_fast.bin\0zero_moved.bin\0");
+        let (rnhdr, _) = send_fuse_req(&fs, FUSE_RENAME, FUSE_ROOT_ID, uid, gid, &rbody);
+        assert_eq!(rnhdr.error, 0);
+        assert!(fs.data_root.join("zero_moved.bin").exists());
+        assert!(!fs.data_root.join("zero_fast.bin").exists());
+
+        // Overwriting rename must fall back cleanly from RENAME_NOREPLACE and reconcile overwritten quota
+        std::fs::write(fs.data_root.join("src_ow.bin"), b"12345").unwrap();
+        std::fs::write(fs.data_root.join("dst_ow.bin"), b"0123456789").unwrap();
+        fs.quota.add_logical(15);
+        fs.quota.add_flash(15);
+        let mut owbody = Vec::new();
+        owbody.extend_from_slice(as_bytes(&rn));
+        owbody.extend_from_slice(b"src_ow.bin\0dst_ow.bin\0");
+        let (owhdr, _) = send_fuse_req(&fs, FUSE_RENAME, FUSE_ROOT_ID, uid, gid, &owbody);
+        assert_eq!(owhdr.error, 0);
+        assert_eq!(std::fs::read(fs.data_root.join("dst_ow.bin")).unwrap(), b"12345");
+        assert_eq!(fs.quota.flash_used(), 5);
+
+        let (uhdr, _) = send_fuse_req(&fs, FUSE_UNLINK, FUSE_ROOT_ID, uid, gid, b"zero_moved.bin\0");
+        assert_eq!(uhdr.error, 0);
+        assert!(!fs.data_root.join("zero_moved.bin").exists());
+
+        // 3. Same-dir symlink rename must update special_parents in 0 syscalls
+        let mut sbody = Vec::new();
+        sbody.extend_from_slice(b"sym_a\0dst_ow.bin\0");
+        let (shdr, spayload) = send_fuse_req(&fs, FUSE_SYMLINK, FUSE_ROOT_ID, uid, gid, &sbody);
+        if shdr.error == 0 {
+            let sout = read_struct::<FuseEntryOut>(&spayload).unwrap();
+            let sym_ent = fs.inodes.get(sout.nodeid).unwrap();
+            let mut srbody = Vec::new();
+            srbody.extend_from_slice(as_bytes(&rn));
+            srbody.extend_from_slice(b"sym_a\0sym_b\0");
+            let (srhdr, _) = send_fuse_req(&fs, FUSE_RENAME, FUSE_ROOT_ID, uid, gid, &srbody);
+            assert_eq!(srhdr.error, 0);
+            let pn = sym_ent.parent_name.read().clone().unwrap();
+            assert_eq!(pn.0, FUSE_ROOT_ID);
+            assert_eq!(pn.1.as_bytes(), b"sym_b");
+        }
+
+        // 4. READDIRPLUS cold miss followed by warm cached hit both succeed
+        let open_dir = FuseOpenIn {
+            flags: libc::O_RDONLY as u32,
+            open_flags: 0,
+        };
+        for _ in 0..2 {
+            let (odhdr, odpay) =
+                send_fuse_req(&fs, FUSE_OPENDIR, FUSE_ROOT_ID, uid, gid, as_bytes(&open_dir));
+            assert_eq!(odhdr.error, 0);
+            let odout = read_struct::<FuseOpenOut>(&odpay).unwrap();
+            let rd = FuseReadIn {
+                fh: odout.fh,
+                offset: 0,
+                size: 65536,
+                ..Default::default()
+            };
+            let (rdhdr, rdpay) =
+                send_fuse_req(&fs, FUSE_READDIRPLUS, FUSE_ROOT_ID, uid, gid, as_bytes(&rd));
+            assert_eq!(rdhdr.error, 0);
+            assert!(!rdpay.is_empty());
+            let rdir = FuseReleaseIn {
+                fh: odout.fh,
+                flags: 0,
+                release_flags: 0,
+                lock_owner: 0,
+            };
+            let (clhdr, _) =
+                send_fuse_req(&fs, FUSE_RELEASEDIR, FUSE_ROOT_ID, uid, gid, as_bytes(&rdir));
+            assert_eq!(clhdr.error, 0);
+        }
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }
