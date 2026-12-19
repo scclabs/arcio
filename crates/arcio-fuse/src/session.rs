@@ -8,9 +8,10 @@ use std::collections::HashMap;
 use std::ffi::CString;
 use std::os::unix::io::RawFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 /// Explicit 2 MiB stack for every FUSE worker thread (avoids musl's 128 KiB default stack overflow).
 const FUSE_WORKER_STACK_BYTES: usize = 2 * 1024 * 1024;
@@ -30,7 +31,7 @@ impl Default for FuseMountConfig {
         Self {
             mountpoint: PathBuf::new(),
             worker_threads: cpus.clamp(8, 32),
-            readahead_kb: 8192, // 8 MiB sequential readahead
+            readahead_kb: 16384, // 16 MiB sequential readahead
         }
     }
 }
@@ -61,6 +62,7 @@ pub struct FuseSession {
     pub fs: Arc<ArcFs>,
     pub master_fd: RawFd,
     stop: Arc<AtomicBool>,
+    worker_tids: Arc<Vec<AtomicUsize>>,
     workers: Vec<JoinHandle<()>>,
     handed_off: AtomicBool,
 }
@@ -87,15 +89,14 @@ impl FuseSession {
                 e
             ));
         }
-        fs.master_fuse_fd
-            .store(master_fd as u64, Ordering::Release);
+        fs.master_fuse_fd.store(master_fd as u64, Ordering::Release);
 
         let sess = Self::spawn_workers(fs, cfg.mountpoint.clone(), master_fd, cfg.worker_threads);
-        // Must tune BDI readahead AFTER worker threads are reading /dev/fuse, because stat() triggers FUSE_INIT!
+        // Must tune BDI params AFTER worker threads are reading /dev/fuse, because stat() triggers FUSE_INIT!
         let mp_for_bdi = cfg.mountpoint.clone();
         let ra_kb = cfg.readahead_kb;
         std::thread::spawn(move || {
-            sys::tune_bdi_readahead(&mp_for_bdi, ra_kb);
+            sys::tune_bdi_params(&mp_for_bdi, ra_kb, 95);
         });
         Ok(sess)
     }
@@ -107,9 +108,13 @@ impl FuseSession {
         master_fd: RawFd,
         worker_threads: usize,
     ) -> Self {
-        fs.master_fuse_fd
-            .store(master_fd as u64, Ordering::Release);
-        Self::spawn_workers(fs, mountpoint, master_fd, worker_threads)
+        fs.master_fuse_fd.store(master_fd as u64, Ordering::Release);
+        let mp_for_bdi = mountpoint.clone();
+        let sess = Self::spawn_workers(fs, mountpoint, master_fd, worker_threads);
+        std::thread::spawn(move || {
+            sys::tune_bdi_params(&mp_for_bdi, 16384, 95);
+        });
+        sess
     }
 
     fn spawn_workers(
@@ -118,7 +123,13 @@ impl FuseSession {
         master_fd: RawFd,
         worker_threads: usize,
     ) -> Self {
+        sys::install_fuse_wake_signal_handler();
         let stop = Arc::new(AtomicBool::new(false));
+        let worker_tids = Arc::new(
+            (0..worker_threads)
+                .map(|_| AtomicUsize::new(0))
+                .collect::<Vec<_>>(),
+        );
         let mut workers = Vec::with_capacity(worker_threads);
         let safe_prefix: String = fs
             .vol_id
@@ -138,11 +149,14 @@ impl FuseSession {
             };
             let fs_c = fs.clone();
             let stop_c = stop.clone();
+            let tids_c = worker_tids.clone();
             let handle = std::thread::Builder::new()
                 .name(format!("fuse-{}-w{}", safe_prefix, idx))
                 .stack_size(FUSE_WORKER_STACK_BYTES)
                 .spawn(move || {
+                    tids_c[idx].store(sys::current_pthread_id(), Ordering::Release);
                     fuse_worker_loop(fd, fs_c, stop_c);
+                    tids_c[idx].store(0, Ordering::Release);
                     if owns_fd {
                         unsafe { libc::close(fd) };
                     }
@@ -157,8 +171,18 @@ impl FuseSession {
             fs,
             master_fd,
             stop,
+            worker_tids,
             workers,
             handed_off: AtomicBool::new(false),
+        }
+    }
+
+    fn interrupt_blocking_workers(&self) {
+        for slot in self.worker_tids.iter() {
+            let tid = slot.load(Ordering::Acquire);
+            if tid != 0 {
+                sys::wake_pthread_sigusr1(tid);
+            }
         }
     }
 
@@ -170,10 +194,36 @@ impl FuseSession {
         self.handed_off.store(true, Ordering::SeqCst);
         self.stop.store(true, Ordering::SeqCst);
         self.fs.inodes.locks.wake_for_shutdown();
+
+        // Repeatedly nudge any worker entering/sleeping in blocking `read(/dev/fuse)` via SIGUSR1 (`EINTR`)
+        let tids_waker = self.worker_tids.clone();
+        let waker_done = Arc::new(AtomicBool::new(false));
+        let waker_done_c = waker_done.clone();
+        let waker = std::thread::spawn(move || {
+            while !waker_done_c.load(Ordering::Acquire) {
+                let mut any_alive = false;
+                for slot in tids_waker.iter() {
+                    let tid = slot.load(Ordering::Acquire);
+                    if tid != 0 {
+                        any_alive = true;
+                        sys::wake_pthread_sigusr1(tid);
+                    }
+                }
+                if !any_alive {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+        self.interrupt_blocking_workers();
+
         // Join every worker so all in-flight replies finish, cloned fds close, and zero requests are lost
         for w in self.workers.drain(..) {
             let _ = w.join();
         }
+        waker_done.store(true, Ordering::Release);
+        let _ = waker.join();
+
         let state = HandoffMountState {
             vol_id: self.vol_id.clone(),
             mountpoint: self.mountpoint.clone(),
@@ -206,6 +256,7 @@ impl FuseSession {
             self.master_fd = -1;
             self.fs.master_fuse_fd.store(0, Ordering::Release);
         }
+        self.interrupt_blocking_workers();
         for w in self.workers.drain(..) {
             let _ = w.join();
         }
@@ -228,6 +279,7 @@ impl Drop for FuseSession {
                 self.master_fd = -1;
             }
         }
+        self.interrupt_blocking_workers();
         for w in self.workers.drain(..) {
             let _ = w.join();
         }
@@ -245,44 +297,21 @@ fn fuse_worker_loop(fd: RawFd, fs: Arc<ArcFs>, stop: Arc<AtomicBool>) {
     let in_buf = &mut raw_in[in_start..in_start + buf_cap];
     let mut out_buf = crate::abi::AlignedOutBuf::with_capacity(buf_cap);
 
+    // CRITICAL PERFORMANCE INVARIANT:
+    // Keep `/dev/fuse` FDs strictly BLOCKING and call `read()` directly WITHOUT `poll()`!
+    // In Linux `fs/fuse/dev.c` (`fuse_dev_do_read`), blocking `read()` waits via
+    // `wait_event_interruptible_exclusive(fiq->waitq)` (`WQ_FLAG_EXCLUSIVE`), waking ONLY ONE worker
+    // thread per request in 1 syscall with zero 32-thread thundering herd!
     while !stop.load(Ordering::Acquire) {
-        // Poll with 50ms timeout BEFORE reading so shutdown/handoff NEVER consumes an unanswered FUSE request
-        let mut pfd = libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let pr = unsafe { libc::poll(&mut pfd, 1, 50) };
-        if pr == 0 {
-            continue;
-        }
-        if pr < 0 {
-            let err = sys::last_errno();
-            if err == libc::EINTR {
-                continue;
-            }
-            break;
-        }
-        if (pfd.revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
-            break;
-        }
-        if stop.load(Ordering::Acquire) {
-            break;
-        }
-
-        let n = unsafe {
-            libc::read(
-                fd,
-                in_buf.as_mut_ptr() as *mut libc::c_void,
-                in_buf.len(),
-            )
-        };
+        let n = unsafe { libc::read(fd, in_buf.as_mut_ptr() as *mut libc::c_void, in_buf.len()) };
         if n < 0 {
             let err = sys::last_errno();
-            if err == libc::EINTR || err == libc::EAGAIN || err == libc::ENOENT {
+            // ENOENT means the kernel request at head of queue was interrupted before read completed;
+            // EINTR means SIGUSR1 woke us (re-check `stop.load(Acquire)` at top of loop!).
+            if err == libc::EINTR || err == libc::ENOENT {
                 continue;
             }
-            if err == libc::ENODEV {
+            if err == libc::ENODEV || err == libc::EBADF {
                 break;
             }
             tracing::warn!(vol_id = %fs.vol_id, errno = err, "error reading /dev/fuse");
@@ -320,13 +349,7 @@ fn fuse_worker_loop(fd: RawFd, fs: Arc<ArcFs>, stop: Arc<AtomicBool>) {
             }
         };
         if let Some(reply_len) = reply_len_opt {
-            let w = unsafe {
-                libc::write(
-                    fd,
-                    out_buf.as_ptr() as *const libc::c_void,
-                    reply_len,
-                )
-            };
+            let w = unsafe { libc::write(fd, out_buf.as_ptr() as *const libc::c_void, reply_len) };
             if w < 0 {
                 let err = sys::last_errno();
                 if err != libc::ENOENT && err != libc::EINTR {

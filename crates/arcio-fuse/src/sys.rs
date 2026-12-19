@@ -121,7 +121,8 @@ pub fn openat2_strict_owned(
             return Err(libc::ENOSYS);
         }
         let safe_flags = (flags as libc::c_int) | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-        let fd = unsafe { libc::openat(dirfd, rel_path.as_ptr(), safe_flags, mode as libc::c_uint) };
+        let fd =
+            unsafe { libc::openat(dirfd, rel_path.as_ptr(), safe_flags, mode as libc::c_uint) };
         if fd >= 0 {
             Ok(unsafe { OwnedFd::from_raw_fd(fd) })
         } else {
@@ -339,6 +340,23 @@ pub fn fstat_empty_path(fd: RawFd) -> Result<libc::stat, i32> {
 pub fn getxattr_fd(opath_fd: RawFd, name: &CStr) -> Result<Vec<u8>, i32> {
     let mut pbuf = [0u8; 32];
     let ptr = fmt_proc_fd(opath_fd, &mut pbuf);
+    // Fast single-syscall stack buffer path: user.arc.tier / user.arc.pin fit well under 256 bytes!
+    let mut stack_buf = [0u8; 256];
+    let first = unsafe {
+        libc::getxattr(
+            ptr,
+            name.as_ptr(),
+            stack_buf.as_mut_ptr() as *mut libc::c_void,
+            stack_buf.len(),
+        )
+    };
+    if first >= 0 {
+        return Ok(stack_buf[..first as usize].to_vec());
+    }
+    let first_err = last_errno();
+    if first_err != libc::ERANGE {
+        return Err(first_err);
+    }
     for _ in 0..4 {
         let sz = unsafe { libc::getxattr(ptr, name.as_ptr(), std::ptr::null_mut(), 0) };
         if sz < 0 {
@@ -371,9 +389,7 @@ pub fn getxattr_fd(opath_fd: RawFd, name: &CStr) -> Result<Vec<u8>, i32> {
 #[cfg(target_os = "macos")]
 pub fn getxattr_fd(opath_fd: RawFd, name: &CStr) -> Result<Vec<u8>, i32> {
     for _ in 0..4 {
-        let sz = unsafe {
-            libc::fgetxattr(opath_fd, name.as_ptr(), std::ptr::null_mut(), 0, 0, 0)
-        };
+        let sz = unsafe { libc::fgetxattr(opath_fd, name.as_ptr(), std::ptr::null_mut(), 0, 0, 0) };
         if sz < 0 {
             let e = last_errno();
             return Err(if e == libc::ENOATTR { libc::ENODATA } else { e });
@@ -477,13 +493,7 @@ pub fn listxattr_fd(opath_fd: RawFd) -> Result<Vec<u8>, i32> {
         if sz == 0 {
             return Ok(buf);
         }
-        let got = unsafe {
-            libc::listxattr(
-                ptr,
-                buf.as_mut_ptr() as *mut libc::c_char,
-                buf.len(),
-            )
-        };
+        let got = unsafe { libc::listxattr(ptr, buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
         if got >= 0 {
             buf.truncate(got as usize);
             return Ok(buf);
@@ -820,7 +830,11 @@ pub fn fuse_backing_open(_fuse_fd: RawFd, _backing_fd: RawFd) -> Result<i32, i32
 pub fn fuse_backing_close(fuse_fd: RawFd, backing_id: i32) {
     let mut id = backing_id as u32;
     unsafe {
-        let _ = libc::ioctl(fuse_fd, crate::abi::FUSE_DEV_IOC_BACKING_CLOSE as _, &mut id);
+        let _ = libc::ioctl(
+            fuse_fd,
+            crate::abi::FUSE_DEV_IOC_BACKING_CLOSE as _,
+            &mut id,
+        );
     }
 }
 
@@ -951,7 +965,10 @@ pub fn bind_mount_fd(src_fd: RawFd, dst: &Path, readonly: bool) -> io::Result<()
     let mut pbuf = [0u8; 32];
     let ptr = fmt_proc_fd(src_fd, &mut pbuf);
     let cstr = unsafe { CStr::from_ptr(ptr) };
-    let src_path = Path::new(cstr.to_str().map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?);
+    let src_path = Path::new(
+        cstr.to_str()
+            .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?,
+    );
     bind_mount(src_path, dst, readonly)
 }
 
@@ -998,7 +1015,7 @@ pub fn statvfs_available_bytes(path: &Path) -> io::Result<i64> {
 }
 
 #[cfg(target_os = "linux")]
-pub fn tune_bdi_readahead(mountpoint: &Path, kb: u64) {
+pub fn tune_bdi_params(mountpoint: &Path, readahead_kb: u64, max_ratio: u32) {
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     let Ok(p) = CString::new(mountpoint.to_string_lossy().as_bytes()) else {
         return;
@@ -1008,12 +1025,140 @@ pub fn tune_bdi_readahead(mountpoint: &Path, kb: u64) {
     }
     let major = libc::major(st.st_dev);
     let minor = libc::minor(st.st_dev);
-    let bdi_path = format!("/sys/class/bdi/{}:{}/read_ahead_kb", major, minor);
-    let _ = std::fs::write(&bdi_path, format!("{}\n", kb));
+    let bdi_dir = format!("/sys/class/bdi/{}:{}", major, minor);
+    let _ = std::fs::write(
+        format!("{}/read_ahead_kb", bdi_dir),
+        format!("{}\n", readahead_kb),
+    );
+    let _ = std::fs::write(
+        format!("{}/max_ratio", bdi_dir),
+        format!("{}\n", max_ratio.clamp(1, 100)),
+    );
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn tune_bdi_readahead(_mountpoint: &Path, _kb: u64) {}
+pub fn tune_bdi_params(_mountpoint: &Path, _readahead_kb: u64, _max_ratio: u32) {}
+
+pub fn tune_bdi_readahead(mountpoint: &Path, kb: u64) {
+    tune_bdi_params(mountpoint, kb, 95);
+}
+
+pub fn set_fd_nonblock(fd: RawFd, nonblock: bool) {
+    if fd < 0 {
+        return;
+    }
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags >= 0 {
+            let next = if nonblock {
+                flags | libc::O_NONBLOCK
+            } else {
+                flags & !libc::O_NONBLOCK
+            };
+            if next != flags {
+                let _ = libc::fcntl(fd, libc::F_SETFL, next);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn advise_sequential_fd(fd: RawFd) {
+    if fd >= 0 {
+        unsafe {
+            let _ = libc::posix_fadvise(fd, 0, 0, libc::POSIX_FADV_SEQUENTIAL);
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn advise_sequential_fd(_fd: RawFd) {}
+
+extern "C" fn noop_sigusr1_handler(_sig: libc::c_int) {}
+
+/// Install a process-wide no-op `SIGUSR1` handler WITHOUT `SA_RESTART` so `pthread_kill(tid, SIGUSR1)`
+/// cleanly interrupts blocking `read(/dev/fuse)` with `EINTR` during `drain_for_handoff`.
+pub fn install_fuse_wake_signal_handler() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = noop_sigusr1_handler as *const () as usize;
+        libc::sigemptyset(&mut sa.sa_mask);
+        sa.sa_flags = 0; // Explicitly 0 (NO SA_RESTART) so blocking read() wakes with EINTR!
+        let _ = libc::sigaction(libc::SIGUSR1, &sa, std::ptr::null_mut());
+    });
+}
+
+#[inline]
+pub fn current_pthread_id() -> usize {
+    (unsafe { libc::pthread_self() }) as usize
+}
+
+#[inline]
+pub fn wake_pthread_sigusr1(tid: usize) {
+    if tid != 0 {
+        unsafe {
+            let _ = libc::pthread_kill(tid as libc::pthread_t, libc::SIGUSR1);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn pwritev_at(fd: RawFd, iovs: &[libc::iovec], offset: i64) -> Result<usize, i32> {
+    if iovs.is_empty() {
+        return Ok(0);
+    }
+    let ret = unsafe {
+        libc::pwritev(
+            fd,
+            iovs.as_ptr(),
+            iovs.len() as libc::c_int,
+            offset as libc::off_t,
+        )
+    };
+    if ret >= 0 {
+        Ok(ret as usize)
+    } else {
+        Err(last_errno())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn pwritev_at(fd: RawFd, iovs: &[libc::iovec], offset: i64) -> Result<usize, i32> {
+    let mut cur_off = offset;
+    let mut total = 0usize;
+    for iov in iovs {
+        if iov.iov_len == 0 {
+            continue;
+        }
+        let mut done = 0usize;
+        while done < iov.iov_len {
+            let ptr = unsafe { (iov.iov_base as *const u8).add(done) };
+            let n = unsafe {
+                libc::pwrite(
+                    fd,
+                    ptr as *const libc::c_void,
+                    iov.iov_len - done,
+                    cur_off as libc::off_t,
+                )
+            };
+            if n < 0 {
+                return if total > 0 {
+                    Ok(total)
+                } else {
+                    Err(last_errno())
+                };
+            }
+            if n == 0 {
+                return Ok(total);
+            }
+            done += n as usize;
+            cur_off += n as i64;
+            total += n as usize;
+        }
+    }
+    Ok(total)
+}
 
 /// Query peer UID on a Unix domain socket (`SO_PEERCRED` on Linux, `getpeereid` on macOS).
 #[cfg(target_os = "linux")]
