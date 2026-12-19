@@ -4839,18 +4839,18 @@ impl ArcFs {
                     return Err(sys::last_errno());
                 }
             }
-            FileHandleKind::HotLazyRead { ref inode, .. } => {
-                if inode.has_dirty_writebuf.load(Ordering::Acquire) {
-                    self.flush_inode_writebuf(inode)?;
-                    let fd_arc = inode.get_or_open_ro_fd(false)?;
-                    let ret = if (fs.fsync_flags & 1) != 0 {
-                        sys::fdatasync_fd(fd_arc.as_raw_fd())
-                    } else {
-                        unsafe { libc::fsync(fd_arc.as_raw_fd()) }
-                    };
-                    if ret != 0 {
-                        return Err(sys::last_errno());
-                    }
+            FileHandleKind::HotLazyRead { ref inode, .. }
+                if inode.has_dirty_writebuf.load(Ordering::Acquire) =>
+            {
+                self.flush_inode_writebuf(inode)?;
+                let fd_arc = inode.get_or_open_ro_fd(false)?;
+                let ret = if (fs.fsync_flags & 1) != 0 {
+                    sys::fdatasync_fd(fd_arc.as_raw_fd())
+                } else {
+                    unsafe { libc::fsync(fd_arc.as_raw_fd()) }
+                };
+                if ret != 0 {
+                    return Err(sys::last_errno());
                 }
             }
             _ => {}
