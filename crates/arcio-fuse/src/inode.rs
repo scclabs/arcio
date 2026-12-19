@@ -31,6 +31,34 @@ pub fn stat_ctime_key(st: &libc::stat) -> u64 {
     sec.wrapping_add(nsec).max(1)
 }
 
+#[inline]
+fn try_inc_nonzero_u64(atom: &AtomicU64) -> bool {
+    let mut cur = atom.load(Ordering::Acquire);
+    while cur > 0 {
+        match atom.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(next) => cur = next,
+        }
+    }
+    false
+}
+
+#[inline]
+fn atomic_saturating_dec_u32(atom: &AtomicU32) -> u32 {
+    let mut cur = atom.load(Ordering::Acquire);
+    loop {
+        match atom.compare_exchange_weak(
+            cur,
+            cur.saturating_sub(1),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(prev) => return prev,
+            Err(next) => cur = next,
+        }
+    }
+}
+
 /// Compact Inode entry tracked in memory while referenced by the kernel VFS (`lookup_cnt > 0`).
 pub struct InodeEntry {
     pub nodeid: u64,
@@ -195,12 +223,7 @@ impl InodeEntry {
 
     #[inline]
     pub fn release_lazy_reader(&self) {
-        let prev = self
-            .open_lazy_readers
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
-                Some(c.saturating_sub(1))
-            })
-            .unwrap_or(0);
+        let prev = atomic_saturating_dec_u32(&self.open_lazy_readers);
         if prev <= 1 {
             let mut g = self.cached_ro_fd.lock();
             if self.open_lazy_readers.load(Ordering::Acquire) == 0 {
@@ -886,15 +909,7 @@ impl InodeTable {
     /// Increment `lookup_cnt` on an already-fetched `InodeEntry` without resurrecting forgotten entries.
     #[inline]
     pub fn try_bump_lookup(&self, ent: &InodeEntry) -> bool {
-        ent.lookup_cnt
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                if cur > 0 {
-                    Some(cur + 1)
-                } else {
-                    None
-                }
-            })
-            .is_ok()
+        try_inc_nonzero_u64(&ent.lookup_cnt)
     }
 
     /// Track a symlink or cold stub's `(parent_nodeid, name)` so same-dir `op_rename` updates it in 0 syscalls.
@@ -998,15 +1013,9 @@ impl InodeTable {
         if ent.dev_val() != dev || ent.ino_val() != ino {
             return None;
         }
-        ent.lookup_cnt
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                if cur > 0 {
-                    Some(cur + 1)
-                } else {
-                    None
-                }
-            })
-            .ok()?;
+        if !try_inc_nonzero_u64(&ent.lookup_cnt) {
+            return None;
+        }
         ent.update_mode_gid(mode, gid);
         if !ent.has_dirty_writebuf.load(Ordering::Acquire) {
             ent.last_known_size.store(size, Ordering::Release);
@@ -1034,15 +1043,9 @@ impl InodeTable {
         {
             return None;
         }
-        ent.lookup_cnt
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                if cur > 0 {
-                    Some(cur + 1)
-                } else {
-                    None
-                }
-            })
-            .ok()?;
+        if !try_inc_nonzero_u64(&ent.lookup_cnt) {
+            return None;
+        }
         ent.update_mode_gid(mode, gid);
         let tier = if ent.has_tier.load(Ordering::Acquire) {
             ent.tier.read().clone()
@@ -1059,16 +1062,7 @@ impl InodeTable {
         let _g = self.shards[s_idx].lock();
         if let Some(existing_id) = self.by_dev_ino.get(&(spec.dev, spec.ino)).map(|v| *v) {
             if let Some(ent) = self.by_nodeid.get(&existing_id) {
-                let revived = ent
-                    .lookup_cnt
-                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                        if cur > 0 {
-                            Some(cur + 1)
-                        } else {
-                            None
-                        }
-                    })
-                    .is_ok();
+                let revived = try_inc_nonzero_u64(&ent.lookup_cnt);
                 if revived {
                     if !ent.has_dirty_writebuf.load(Ordering::Acquire) {
                         ent.last_known_size.store(spec.size, Ordering::Release);

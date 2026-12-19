@@ -724,7 +724,9 @@ async fn e2e_02_cold_tiering_pack_and_large_reads_cache_cow_warmup_and_gc() {
     let mut expected_small: HashMap<String, Vec<u8>> = HashMap::new();
     for i in 1..=3u8 {
         let name = format!("f{}.bin", i);
-        let data: Vec<u8> = (0..32 * 1024).map(|idx| ((idx as u8).wrapping_add(i * 31))).collect();
+        let data: Vec<u8> = (0..32 * 1024)
+            .map(|idx| (idx as u8).wrapping_add(i * 31))
+            .collect();
         let p = small_dir.join(&name);
         std::fs::write(&p, &data).unwrap();
         backdate_mtime(&p, 3600);

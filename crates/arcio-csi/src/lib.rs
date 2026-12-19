@@ -1,3 +1,7 @@
+// `tonic::Status` is the trait-mandated gRPC error type (176B in tonic 0.12) across both
+// generated protobuf clients/servers and CSI/internal RPC handlers.
+#![allow(clippy::result_large_err)]
+
 pub mod csi_proto {
     tonic::include_proto!("csi.v1");
 }

@@ -1,7 +1,12 @@
 FROM alpine:3.20.3
 
+ARG VERSION=0.1.0
+ARG REVISION=unknown
+
 LABEL org.opencontainers.image.source="https://github.com/scclabs/arcio"
 LABEL org.opencontainers.image.description="ArcIO Kubernetes-native hybrid-flash CSI filesystem"
+LABEL org.opencontainers.image.version="${VERSION}"
+LABEL org.opencontainers.image.revision="${REVISION}"
 
 RUN apk add --no-cache \
     ca-certificates \

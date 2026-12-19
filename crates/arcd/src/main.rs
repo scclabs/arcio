@@ -8,7 +8,7 @@ use std::sync::Arc;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
-#[command(name = "arcd", about = "ArcIO Zero-DB Hybrid-Flash CSI Filesystem Daemon")]
+#[command(name = "arcd", version, about = "ArcIO Zero-DB Hybrid-Flash CSI Filesystem Daemon")]
 struct Cli {
     #[command(subcommand)]
     cmd: Command,
@@ -268,6 +268,12 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_cli_exposes_package_version() {
+        use clap::CommandFactory;
+        assert_eq!(Cli::command().get_version(), Some(env!("CARGO_PKG_VERSION")));
+    }
 
     #[test]
     fn test_cli_rejects_raw_s3_secret_flags_and_defaults_debug_loopback() {

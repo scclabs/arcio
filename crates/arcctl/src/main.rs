@@ -19,7 +19,7 @@ use uuid::Uuid;
 const MAX_WALK_DEPTH: usize = 256;
 
 #[derive(Parser)]
-#[command(name = "arcctl", about = "ArcIO Hybrid-Flash CSI Operations & Migration CLI")]
+#[command(name = "arcctl", version, about = "ArcIO Hybrid-Flash CSI Operations & Migration CLI")]
 struct Cli {
     #[arg(long, env = "ARCIO_FLASH_ROOT", default_value = "/mnt/flash")]
     flash_root: PathBuf,
@@ -1051,5 +1051,11 @@ mod tests {
         assert_eq!(inodes, 1);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_cli_exposes_package_version() {
+        use clap::CommandFactory;
+        assert_eq!(Cli::command().get_version(), Some(env!("CARGO_PKG_VERSION")));
     }
 }
