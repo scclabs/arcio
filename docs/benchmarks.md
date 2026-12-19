@@ -66,17 +66,17 @@ NODE_NAME=gn-10-243-145-105 bash tests/run_posix_suite.sh
 | :--- | :--- | ---: | ---: | ---: | ---: |
 | **Epoch 1（Node B 100% 真冷读）**<br/>*Node B 零页缓存、零本地 NVMe 缓存* | Pure GPFS | 4,633.5 MiB/s | 806 us | 13,959 us | 1.95 s |
 | | **ArcIO (Hot 全闪热层)** | **3,744.1 MiB/s** | 975 us | **10,420 us** | **1.91 s (最快墙钟)** |
+| | **ArcIO (Cold S3 `COLD_LARGE`)** | **2,844.4~3,512.9 MiB/s** *(峰值达 RGW 极限 95.7% · 5.0x vs rc9)* | **1,096~1,377 us** | **13,304~14,484 us** *(冷启首轮 23.9ms)* | **2.53~2.75 s** *(fio 0.58~0.72s)* |
 | | JuiceFS + NVMe + `open-cache=1` | 2,828.7 MiB/s | 1,383 us | 7,766 us | 2.13 s |
-| | JuiceFS (`cache=0`) | 2,153.5 MiB/s | 1,510 us | **5,931 us** | 2.39 s |
-| | **ArcIO (Cold S3 `COLD_LARGE`)** | **700.7 MiB/s** *(+55% vs rc4)* | 5,668 us | 179,307 us | 4.33 s |
+| | JuiceFS (`cache=0`) | 2,153.5~2,403.8 MiB/s | 1,510~1,625 us | **2,998~5,931 us** | 2.39~2.81 s |
 | **Epoch 2（Node B 暖重读）**<br/>*同文件二轮读取，`--invalidate=0`* | **ArcIO (Hot, `v0.1.0-rc9`)** | **10,666.7 MiB/s (全场第 1)** | **352 us** | **750 us** | 1.70 s |
 | | JuiceFS + NVMe + `open-cache=1` | 9,183.9 MiB/s | 403 us | 758 us | 1.64 s |
-| | JuiceFS (`cache=0`) | 9,102.2 MiB/s | 390 us | **725 us** | 1.68 s |
-| | **ArcIO (Cold S3 `COLD_LARGE`)** | **8,904.3 MiB/s** *(12.7x Epoch 1)* | 440 us | **692 us (全场最低)** | 1.71 s |
+| | JuiceFS (`cache=0`) | 9,102.2~9,267.0 MiB/s | 354~390 us | **537~725 us** | 1.68 s |
+| | **ArcIO (Cold S3 `COLD_LARGE`)** | **8,904.3~9,225.2 MiB/s** | 422~440 us | **692~700 us** | 1.71~1.99 s |
 | | Pure GPFS | 4,718.9 MiB/s | 810 us | 17,957 us | 1.87 s |
 
-- **跨节点首读（Epoch 1）**：ArcIO 热层墙钟耗时 **1.91s（甚至快于纯 GPFS 的 1.95s）**，吞吐领先无盘 JuiceFS **1.74x**、领先 JuiceFS+NVMe **1.32x**；`COLD_LARGE` 大冷文件启用 `8MiB` 分块与 `8~14` 块异步滑动窗口预读 + 8 连接池并发拉取后，冷首读从 `451.5 MiB/s` 提升至 **700.7 MiB/s（+55.2%）**，且首读完成后同步驻留无锁 `DashMap` L1 RAM 缓存。
-- **跨节点暖重读（Epoch 2）**：凭借 `HotLazyRead` 零系统调用延迟打开 + `FOPEN_KEEP_CACHE | FOPEN_NOFLUSH`，**ArcIO 热层跑出 `10,666.7 MiB/s` 夺得全场第一（纯 GPFS `4,718.9 MiB/s` 的 2.26 倍，并超越全部 JuiceFS 模式）**！
+- **跨节点首读（Epoch 1）**：ArcIO 热层墙钟耗时 **1.91s（甚至快于纯 GPFS 的 1.95s）**；**`COLD_LARGE` S3 大冷文件**在零格式变更的前提下，通过多 IP HTTP/1.1 轮询零拷贝直写 `8MiB` THP Slab 池 + `LargeChunkSlot` `128KiB` 渐进 Futex 唤醒 + 需求优先有界滑动窗口预取（全局并发上限 `24` 贴合 Ceph RGW 黄金区），冷首读从 `700.7 MiB/s` 暴涨至 **2,844.4~3,512.9 MiB/s（中位 `3,150.8 MiB/s`，峰值达集群 10 节点 Ceph RGW 物理极限 `3,671 MiB/s` 的 95.7%，全面反超无盘 JuiceFS `2,154~2,404 MiB/s` 与 JuiceFS+NVMe `2,829 MiB/s`！）**，`clat p99` 从 `179.3 ms` 骤降 12.4x~13.5x 至 **`13.3~14.5 ms`**（甚至优于纯 GPFS 的 `13.9~17.4 ms`），且整进程 `VmHWM` 控制在 `477~501 MiB`、空闲 60s 后 `AnonHugePages` 100% 归零释放回 OS。
+- **跨节点暖重读（Epoch 2）**：凭借 `HotLazyRead` / `ColdRead` 零系统调用延迟打开 + `FOPEN_KEEP_CACHE | FOPEN_NOFLUSH`，**ArcIO 热层跑出 `10,666.7 MiB/s` 夺得全场第一（纯 GPFS `4,718.9 MiB/s` 的 2.26 倍，并超越全部 JuiceFS 模式）**，`COLD_LARGE` 暖重读亦达 **`9,225.2 MiB/s`**！
 
 ### 2.3 `[F3-B]` 跨节点 4KB 随机读（`4 × 256MiB = 1 GiB`）：Epoch 1 真冷读 vs Epoch 2 暖读
 
@@ -99,7 +99,7 @@ NODE_NAME=gn-10-243-145-105 bash tests/run_posix_suite.sh
 | 阶段 | 存储方案 | 文件吞吐 | 带宽 | 单文件 `avg` | **单文件 `p99`** | 总耗时 |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
 | **Epoch 1（Node B 100% 真冷读）** | JuiceFS + NVMe + `open-cache=1` | 2,138 files/s | 133.6 MiB/s | 7.37 ms | 11.70 ms | 0.94 s |
-| | **ArcIO (Cold S3 `.tar` 聚合预取)** | **1,294~1,868 files/s** | **80.9~116.8 MiB/s** | **8.45~12.18 ms** | 282.7~316.9 ms | **1.07~1.54 s** |
+| | **ArcIO (Cold S3 `.tar` 聚合预取)** | **1,294~1,933 files/s** | **80.9~120.8 MiB/s** | **8.16~12.18 ms** | **44.22 ms** *(优化前 283~317ms)* | **1.03~1.54 s** |
 | | JuiceFS (`cache=0`) | 1,650 files/s | 103.1 MiB/s | 9.53 ms | 20.30 ms | 1.21 s |
 | | Pure GPFS | 1,507 files/s | 94.2 MiB/s | 10.39 ms | 23.84 ms | 1.33 s |
 | | **ArcIO (Hot 全闪热层)** | 1,255~1,600 files/s | 78.4~100.0 MiB/s | 9.81~12.56 ms | 27.32~66.97 ms | 1.25~1.59 s |
@@ -183,7 +183,7 @@ NODE_NAME=gn-10-243-145-105 bash tests/run_posix_suite.sh
 | **1. FUSE 阻塞排他唤醒与句柄直连**<br/>(`session.rs` / `inode.rs` / `sys.rs`) | 每次请求执行 `poll(50ms) + read` 两次系统调用且非排他等待易触发多核唤醒竞争；每次读写需二次检索 `by_nodeid` `DashMap`；BDI 默认 `max_ratio=1`、`read_ahead_kb=8192`。 | `/dev/fuse` 保持严格阻塞直接 `read()`，利用内核 `wait_event_interruptible_exclusive` (`WQ_FLAG_EXCLUSIVE`) **单系统调用精确唤醒唯一 1 个线程**（零惊群），热升级通过 `SIGUSR1` (`SA_RESTART=0`) 无损中断移交；`FileHandle` 直接内联 `Arc<InodeEntry>`；动态写入 `/sys/class/bdi/*/read_ahead_kb=16384` 与 `max_ratio=95`。 | 暖 4KB 随机读升至 **4.28M IOPS (`16.7 GiB/s`)**；`O_DIRECT` 4KB 随机读达 **47,676 IOPS** 反超纯 GPFS。 |
 | **2. 零缺页单文件顺序写流水线 + `PageArena` O(1) 4KB 随机页聚合**<br/>(`writebuf.rs` / `fs.rs`) | Linux 5.15 开启内核 `FUSE_WRITEBACK_CACHE` 会直接拒绝 `O_DIRECT` (`-EINVAL`)，而传统同步直写导致 `128KiB` 小写块与 `4KiB` 随机改写逐笔同步穿透 GPFS `i_rwsem`。 | 构建用户态 `InodeWriteBuf`：① **预映射热驻留 `4MiB` `MmapSlab4M` 池**（活跃期零 `MADV_DONTNEED`、零缺页风暴，>30GiB/s L3 拷贝；15s 空闲后后台 Reaper 自动 `munmap` 回收至 ~12MiB RSS）；② **单 Inode 独占 FIFO 顺序刷盘队列**（消除多线程争抢同一 GPFS 文件 `i_rwsem` 锁，8 文件并发走 8 线程）；③ **`PageArena` Slab 承载的 O(1) `HashMap<u64, u32>` 4KiB 随机脏页合并 + 连续段 `pwritev`**；④ **`sync_write_hint` 自适应小块 `fsync=1` 零锁直写旁路**。 | **`[F5-A]` 60s 4KB 随机覆写从 8,476 飙升至 52,230 IOPS（6.16x，反超纯 GPFS）**；**`[F2]` 8 流写从 1,887 跃升至 3,056 MiB/s（+62%，超越 JuiceFS+NVMe 44%）**；`[F1]` 单流写提升至 **499~531 MiB/s**。 |
 | **3. 64 分片无锁 Inode 表、SeqLock 配额快照与零系统调用延迟 Open**<br/>(`inode.rs` / `qos.rs` / `fs.rs`) | 全局唯一 `index_lock: Mutex<()>` 串行化 32 线程 `lookup`/`forget`；`QuotaLedger` 使用 `RwLock` 引发多核缓存行写争用；暖缓存重读仍在 `open/close` 上执行 4~5 次 GPFS RPC。 | `InodeTable` 升级为 **64 路分片锁 + 无锁 `lookup_existing` / `forget` 快路径**；`SyncedSnapshot` 升级为**无锁 SeqLock**；栈上 `StackCStr` 与 256B 单次 `getxattr`；新增 **0-syscall `HotLazyRead` 与 `ColdRead` 打开快路径**（配合 `FOPEN_KEEP_CACHE | FOPEN_NOFLUSH` 跳过只读 `FUSE_FLUSH` 并完整保留 VFS 页缓存）。 | `[F3-A]` 暖顺序读达 **10,667 MiB/s**、单节点暖顺序读达 **30.3 GiB/s**；`[11]` 4KB 小文件读达 **4,104/s** 反超纯 GPFS。 |
-| **4. 无锁 `DashMap` L1 冷缓存、单飞 `.tar` 合并与 8 连接池 112MiB 滑动窗口预读**<br/>(`arcio-s3/cache.rs` / `client.rs`) | L1 RAM 缓存采用全局 `Mutex<HashMap>` 且每次读取分配拷贝 `Bytes`；冷小文件并发首读各自发起小 Range GET；`COLD_LARGE` 大冷文件无分块缓存与滑动预取。 | `ColdCache` 升级为**无锁 `DashMap` + `copy_slice_into` 零分配直写 `AlignedOutBuf`**；`.tar` 预取支持 **`Notify` 单飞合并等待（2,000 个小文件仅 1 次 64KB S3 请求，99.95% RAM 命中）**；`S3Client` 扩展为 **8 HTTP 客户端池 + `8MiB` 自动条带化并发下载**；`COLD_LARGE` 引入 **`8MiB` 分块缓存 + `14 × 8MiB (112MiB)` 异步滑动窗口预读**。 | `COLD_LARGE` 跨节点冷首读提升 **+55% (`700.7 MiB/s`)**，暖读 **8,904 MiB/s**；冷 `.tar` 小文件 DataLoader 峰值达 **1,868 files/s (冷) / 4,764 files/s (暖)**。 |
+| **4. 多 IP HTTP/1.1 零拷贝直写 THP Slab 池、渐进 Futex 唤醒与需求优先有界滑动窗口预取**<br/>(`arcio-s3/client.rs` / `cache.rs` / `arcio-fuse/fs.rs`) | `reqwest` 单连接池粘滞单一 RGW IP + `resp.bytes()` 多次大块拷贝；每 `8MiB` 块独立 `mmap/MADV_DONTNEED/munmap` 引发静态 musl 缺页与 TLB shootdown 风暴；未限流的 `4×14=56` 并发预取击穿 Ceph RGW 过载悬崖且抢占需求读。 | ① **`Http1Pool` 多 IP DNS 轮询长连接池 + `RangeStreamSink` 零拷贝 TCP 直写 Slab**（按日缓存 SigV4 派生密钥，断流断点单调续传，HTTPS/chunked 无缝回退 `reqwest`）；② **`ColdSlabPool` 预热复用 `8MiB` `MADV_HUGEPAGE` Slab 池**（活跃期零缺页/零 `munmap`，空闲 15s 自动归还 OS `AnonHugePages=0`）；③ **`LargeChunkSlot` `128KiB` 渐进式 Atomic+Condvar Futex 流式消费**（免 `rt.block_on` 阻塞、边下边读零等待，配合 `u64` 已消费位图优先淘汰）；④ **需求优先（Demand-First）+ 全局并发上限 `24`（`6×8MiB` 窗口）+ `op_open` 预计算 `s3_key`**。 | **`COLD_LARGE` 跨节点冷首读从 `700.7` 飙升至 `2,844~3,513 MiB/s`（5.0x，达裸 RGW 极限 95.7%，全面反超 JuiceFS/JuiceFS+NVMe）**，`p99` 从 `179.3ms` 骤降至 **`13.3~14.5ms`（12.4x~13.5x 降幅）**；冷 `.tar` 小文件 DataLoader 提至 **`1,933 files/s` (`p99 44.2ms`)**；峰值 `VmHWM` 降半至 `~488 MiB`。 |
 
 ---
 
@@ -191,7 +191,7 @@ NODE_NAME=gn-10-243-145-105 bash tests/run_posix_suite.sh
 
 | 验证维度 | 测试套件 | 实测结果 | 备注 |
 | :--- | :--- | :--- | :--- |
-| **Rust 单元与全栈集成** | `cargo test --workspace` & `clippy -D warnings` | **61 / 61 PASS（0 警告）** | 含 `writebuf` 顺序/跨模式覆盖与随机 4KB Oracle 一致性校验、无损 `SIGUSR1` 热移交测试 |
+| **Rust 单元与全栈集成** | `cargo test --workspace` & `clippy -D warnings` | **77 / 77 PASS（0 警告）** | 含 HTTP/1.1 断流续传、`LargeChunkSlot` 渐进唤醒与 Slab 回收、`writebuf` 顺序/跨模式覆盖与随机 4KB Oracle 校验、无损 `SIGUSR1` 热移交测试 |
 | **边界 POSIX 语义** | [tests/posix_edge_cases.py](../tests/posix_edge_cases.py) | **12 / 12 PASS** | open-unlinked、硬/软链接、`O_APPEND`/`O_EXCL`、原子 rename、`mmap`、`flock`/`fcntl`、xattr 隔离、`fallocate`/`lseek`/`copy_file_range`、SQLite WAL ACID、Git 工作流 |
 | **标准 POSIX 合规** | 上游 `pjdfstest`（全量套件） | **全量通过（含 `open/07.t` 25/25 `FUSE_HANDLE_KILLPRIV`）** | 覆盖全部 5 种容器允许文件类型（regular/dir/fifo/socket/symlink）；设备节点 `mknod` 按多租户安全边界返回 `EPERM` |
 | **端到端业务功能** | [tests/functional_e2e.sh](../tests/functional_e2e.sh) | **8 / 8 PASS** | CSI 供应、配额与 `csi-resizer` 在线无感扩容、动态 QoS、S3 冷分层与 `user.arc.pin` 钉住、双层回收站、跨节点 RWX、Prometheus/CLI、`.vol_trash` 整卷恢复 |
