@@ -116,7 +116,7 @@ flowchart LR
 * **准入时机**：当文件所属 PVC 配置了对应方向的 Data QoS（`read-bw / write-bw / data-iops`），或可写打开时 PVC 已处于临近满额的配额收紧窗口（剩余 `<= 4 GiB` 或全局已用 `>= 95%`）时启用。
 * **零拷贝代理、单层缓存与 Linux 5.15 写回防坑**：
   1. **默认采用 `FUSE_BIG_WRITES` + `max_pages=256 (1MiB)` 直通全闪页池（规避 `BDI_CAP_STRICTLIMIT` 写回退化）**：在 Linux `< 6.9` 内核上，`FUSE_WRITEBACK_CACHE` 会被内核施加 `BDI_CAP_STRICTLIMIT`（`max_ratio=1`），在 `fsync` 负载后极易触发 `balance_dirty_pages` EWMA 带宽估计死亡螺旋导致大文件顺序写暴跌。因 ArcIO 底层已是高速全闪共享文件系统（如 GPFS / CephFS），默认关闭 `FUSE_WRITEBACK_CACHE`（可通过 `ARCIO_WRITEBACK_CACHE=true` 按需开启），让大块写直接按 `1 MiB` 聚合落入底层全闪页池，并配合 4096 字节页对齐的零清零收发缓冲（`AlignedOutBuf`）支撑零拷贝 `O_DIRECT` 与逐笔精确 `-EDQUOT` 配额拦截和令牌桶限速；实测细节见 [docs/benchmarks.md](benchmarks.md)。
-  2. **兼容 `mmap` 且保留读页缓存**：**绝不启用 `FOPEN_DIRECT_IO`**（在 Linux FUSE 中开启 `FOPEN_DIRECT_IO` 会导致 PyTorch `safetensors` / `numpy.memmap` 等 `mmap` 调用报错 `-ENODEV`），普通文件打开统一置位 `FOPEN_KEEP_CACHE` 保障暖缓存读取（实测 4KB 随机读达 2.26M IOPS、大文件顺序读达 27.5 GiB/s），只读句柄同步置位 `FOPEN_NOFLUSH` 消除 `close()` 同步陷入。
+  2. **兼容 `mmap` 且保留读页缓存**：**绝不启用 `FOPEN_DIRECT_IO`**（在 Linux FUSE 中开启 `FOPEN_DIRECT_IO` 会导致 PyTorch `safetensors` / `numpy.memmap` 等 `mmap` 调用报错 `-ENODEV`），普通文件打开统一置位 `FOPEN_KEEP_CACHE` 保障暖缓存读取（实测跨节点暖 4KB 随机读达 4.28M IOPS、单节点大文件暖顺序读达 28.2 GiB/s），只读句柄同步置位 `FOPEN_NOFLUSH` 消除 `close()` 同步陷入。
 
 ### 3.3 通路三：冷存根流式读取、L1 内存预取、可选 L2 本地 NVMe 缓存与稀疏防护
 

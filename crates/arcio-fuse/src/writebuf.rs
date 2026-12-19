@@ -647,7 +647,9 @@ struct ActiveSlab {
 
 /// Per-inode write-behind buffer supporting both 4 MiB sequential pipelining and O(1) 4 KiB page coalescing.
 pub struct InodeWriteBuf {
-    fd: Arc<OwnedFd>,
+    /// Temporarily held ONLY while buffered writes are active; cleared (`None`) immediately after
+    /// `flush_inode_sync_ex` drains so an idle `keep_box` buffer NEVER leaks an `OwnedFd` / OFD lock!
+    fd: Option<Arc<OwnedFd>>,
     active: Option<ActiveSlab>,
     arena: PageArena,
     iq: Arc<InodeFlushQueue>,
@@ -656,7 +658,7 @@ pub struct InodeWriteBuf {
 impl InodeWriteBuf {
     fn new(fd: Arc<OwnedFd>) -> Self {
         Self {
-            fd,
+            fd: Some(fd),
             active: None,
             arena: PageArena::new(),
             iq: Arc::new(InodeFlushQueue::new()),
@@ -667,15 +669,19 @@ impl InodeWriteBuf {
         if self.arena.is_empty() {
             return Ok(());
         }
+        let raw_fd = self.fd.as_ref().ok_or(libc::EBADF)?.as_raw_fd();
         let arena = std::mem::replace(&mut self.arena, PageArena::new());
         self.iq.wait_all();
-        arena.flush_to_fd_and_recycle(self.fd.as_raw_fd(), pool)
+        arena.flush_to_fd_and_recycle(raw_fd, pool)
     }
 
     fn dispatch_arena_async(&mut self, pool: &GlobalWritePool) {
         if self.arena.is_empty() {
             return;
         }
+        let Some(fd) = self.fd.clone() else {
+            return;
+        };
         let arena = std::mem::replace(&mut self.arena, PageArena::new());
         let logical_bytes = arena.len() * PAGE_SIZE;
         let charged_inode_bytes = logical_bytes.min(MAX_INODE_INFLIGHT_BYTES / 2);
@@ -685,7 +691,7 @@ impl InodeWriteBuf {
         pool.enqueue_inode_job_pre_reserved(
             &self.iq,
             InodeJob::Arena {
-                fd: self.fd.clone(),
+                fd,
                 arena,
                 charged_inode_bytes,
             },
@@ -705,18 +711,22 @@ impl InodeWriteBuf {
             pool.recycle_slab(act.slab);
             return Ok(());
         }
+        let Some(fd) = self.fd.clone() else {
+            pool.recycle_slab(act.slab);
+            return Err(libc::EBADF);
+        };
         let len = act.len;
         if (force_sync_small && len < 256 * 1024) || !pool.try_reserve_for_queued_job(len) {
             self.iq.wait_all();
             let prev_err = self.iq.take_error();
-            let res = pwrite_all(self.fd.as_raw_fd(), act.slab.as_slice(len), act.offset);
+            let res = pwrite_all(fd.as_raw_fd(), act.slab.as_slice(len), act.offset);
             pool.recycle_slab(act.slab);
             return prev_err.and(res);
         }
         pool.enqueue_inode_job_pre_reserved(
             &self.iq,
             InodeJob::Slab {
-                fd: self.fd.clone(),
+                fd,
                 offset: act.offset,
                 slab: act.slab,
                 len,
@@ -742,7 +752,7 @@ pub fn buffered_write(
     let pool = GlobalWritePool::get();
     let mut guard = slot.lock();
     let wb = guard.get_or_insert_with(|| Box::new(InodeWriteBuf::new(fd.clone())));
-    wb.fd = fd.clone();
+    wb.fd = Some(fd.clone());
     wb.iq.take_error()?;
     has_dirty_flag.store(true, Ordering::Release);
 
@@ -874,12 +884,17 @@ pub fn flush_inode_sync_ex(
         };
         wb.iq.wait_all();
         let mut err = wb.iq.take_error();
+        // Take and release the fd handle at the end of flush so an idle keep_box buffer
+        // NEVER holds onto an `OwnedFd` / OFD F_RDLCK lock after `fsync()` + `close()`!
+        let fd_opt = wb.fd.take();
         if let Some(act) = wb.active.take() {
             if act.len > 0 {
                 flushed_local_bytes += act.len;
-                if let Err(e) =
-                    pwrite_all(wb.fd.as_raw_fd(), act.slab.as_slice(act.len), act.offset)
-                {
+                let res = match fd_opt.as_ref() {
+                    Some(fd) => pwrite_all(fd.as_raw_fd(), act.slab.as_slice(act.len), act.offset),
+                    None => Err(libc::EBADF),
+                };
+                if let Err(e) = res {
                     if err.is_ok() {
                         err = Err(e);
                     }
@@ -890,7 +905,11 @@ pub fn flush_inode_sync_ex(
         if !wb.arena.is_empty() || wb.arena.reserved_pool_bytes > 0 {
             flushed_local_bytes += wb.arena.len() * PAGE_SIZE;
             let arena = std::mem::replace(&mut wb.arena, PageArena::new());
-            if let Err(e) = arena.flush_to_fd_and_recycle(wb.fd.as_raw_fd(), pool) {
+            let res = match fd_opt.as_ref() {
+                Some(fd) => arena.flush_to_fd_and_recycle(fd.as_raw_fd(), pool),
+                None => Err(libc::EBADF),
+            };
+            if let Err(e) = res {
                 if err.is_ok() {
                     err = Err(e);
                 }
@@ -904,12 +923,15 @@ pub fn flush_inode_sync_ex(
         };
         wb.iq.wait_all();
         let mut err = wb.iq.take_error();
+        let fd_opt = wb.fd.take();
         if let Some(act) = wb.active.take() {
             if act.len > 0 {
                 flushed_local_bytes += act.len;
-                if let Err(e) =
-                    pwrite_all(wb.fd.as_raw_fd(), act.slab.as_slice(act.len), act.offset)
-                {
+                let res = match fd_opt.as_ref() {
+                    Some(fd) => pwrite_all(fd.as_raw_fd(), act.slab.as_slice(act.len), act.offset),
+                    None => Err(libc::EBADF),
+                };
+                if let Err(e) = res {
                     if err.is_ok() {
                         err = Err(e);
                     }
@@ -919,7 +941,11 @@ pub fn flush_inode_sync_ex(
         }
         if !wb.arena.is_empty() || wb.arena.reserved_pool_bytes > 0 {
             flushed_local_bytes += wb.arena.len() * PAGE_SIZE;
-            if let Err(e) = wb.arena.flush_to_fd_and_recycle(wb.fd.as_raw_fd(), pool) {
+            let res = match fd_opt.as_ref() {
+                Some(fd) => wb.arena.flush_to_fd_and_recycle(fd.as_raw_fd(), pool),
+                None => Err(libc::EBADF),
+            };
+            if let Err(e) = res {
                 if err.is_ok() {
                     err = Err(e);
                 }
@@ -930,6 +956,16 @@ pub fn flush_inode_sync_ex(
 
     has_dirty_flag.store(false, Ordering::Release);
     first_err.map(|_| flushed_local_bytes)
+}
+
+/// Drop any clean `keep_box`-retained `InodeWriteBuf` allocation on final handle release.
+pub fn drop_clean_writebuf(slot: &Mutex<Option<Box<InodeWriteBuf>>>, has_dirty_flag: &AtomicBool) {
+    if !has_dirty_flag.load(Ordering::Acquire) {
+        let mut guard = slot.lock();
+        if !has_dirty_flag.load(Ordering::Acquire) {
+            let _ = guard.take();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1032,6 +1068,42 @@ mod tests {
         flush_inode_sync(&slot, &dirty).unwrap();
         let on_disk = std::fs::read(&path).unwrap();
         assert_eq!(on_disk, oracle);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_writebuf_fsync_keep_box_releases_fd_immediately() {
+        let path = std::env::temp_dir().join(format!("arcio_wb_fd_{}", uuid::Uuid::new_v4()));
+        let f = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let fd_arc: Arc<OwnedFd> = Arc::new(f.into());
+        let slot: Mutex<Option<Box<InodeWriteBuf>>> = Mutex::new(None);
+        let dirty = AtomicBool::new(false);
+
+        buffered_write(&slot, &dirty, &fd_arc, 0, b"hello-fsync-release").unwrap();
+        assert!(Arc::strong_count(&fd_arc) >= 2);
+
+        // `op_fsync` uses `keep_box = true`: must flush data AND release `fd_arc` immediately
+        // so closed handles never leak OFD F_RDLCK locks and block S3 cold tiering!
+        flush_inode_sync_ex(&slot, &dirty, true).unwrap();
+        assert!(!dirty.load(Ordering::Acquire));
+        assert_eq!(
+            Arc::strong_count(&fd_arc),
+            1,
+            "keep_box fsync flush MUST drop OwnedFd reference immediately"
+        );
+        assert!(slot.lock().is_some(), "keep_box retains Box<InodeWriteBuf>");
+
+        // `op_release` calls `drop_clean_writebuf` to free the retained Box allocation
+        drop_clean_writebuf(&slot, &dirty);
+        assert!(slot.lock().is_none());
+
+        assert_eq!(std::fs::read(&path).unwrap(), b"hello-fsync-release");
         let _ = std::fs::remove_file(&path);
     }
 }

@@ -1622,6 +1622,15 @@ impl ArcFs {
         let pre_st = sys::fstat_empty_path(opath_fd)?;
         let is_symlink = (pre_st.st_mode & libc::S_IFMT) == libc::S_IFLNK;
 
+        // Flush any buffered userspace writes BEFORE mutating owner/mode/timestamps so:
+        // 1. `cp -p` / `tar -xf` / `rsync` (`write` -> `futimens` -> `close`) never have their preserved
+        //    mtime clobbered by a later `op_flush` pwrite;
+        // 2. Returned `FuseAttrOut.attr.size` reflects the real written length instead of 0 (which would
+        //    otherwise cause the kernel to truncate cached `i_size` to 0 for `attr_valid=1s`).
+        if !is_symlink && ent.has_dirty_writebuf.load(Ordering::Acquire) {
+            self.flush_inode_writebuf(&ent)?;
+        }
+
         // 1. UID / GID
         if (sa.valid & (FATTR_UID | FATTR_GID)) != 0 {
             let uid = if (sa.valid & FATTR_UID) != 0 {
@@ -1835,13 +1844,22 @@ impl ArcFs {
         let final_efd = ent.fd_guard();
         let st = sys::fstat_empty_path(final_efd.as_raw_fd())?;
         ent.update_mode_gid(sys::mode_u32(st.st_mode), st.st_gid);
-        let tier = self.detect_tier(final_efd.as_raw_fd(), &st);
+        let dirty = ent.has_dirty_writebuf.load(Ordering::Acquire);
+        let tier = if dirty {
+            None
+        } else {
+            self.detect_tier(final_efd.as_raw_fd(), &st)
+        };
         let (_, at) = self.ttl_secs(ent.pinned());
+        let mut attr = self.stat_to_fuse_attr(ent.nodeid, &st, tier.as_ref());
+        if dirty {
+            Self::apply_dirty_writebuf_size(&ent, &mut attr);
+        }
         let out = FuseAttrOut {
             attr_valid: at,
             attr_valid_nsec: 0,
             dummy: 0,
-            attr: self.stat_to_fuse_attr(ent.nodeid, &st, tier.as_ref()),
+            attr,
         };
         out_buf.extend_from_slice(as_bytes(&out));
         Ok(())
@@ -2409,8 +2427,9 @@ impl ArcFs {
         let new_pfd = new_parent.fd_guard();
 
         let crossing_trash = old_parent.is_trash() != new_parent.is_trash();
-        if crossing_trash && flags != 0 {
-            // Disallow RENAME_EXCHANGE / special flags across /.trash boundary to prevent quota & subtree drift
+        if crossing_trash && (flags & !sys::RENAME_NOREPLACE_FLAG) != 0 {
+            // Allow plain rename (`flags == 0`) and `RENAME_NOREPLACE` (used by GNU `mv` for O(1) trash restore);
+            // disallow `RENAME_EXCHANGE` / `RENAME_WHITEOUT` across `/.trash` boundary to prevent quota & subtree drift.
             return Err(libc::EXDEV);
         }
         let same_dir = hdr.nodeid == newdir_id;
@@ -2639,8 +2658,17 @@ impl ArcFs {
                 return Err(e);
             }
         };
-        let tier = self.detect_tier(old_fd.as_raw_fd(), &st);
+        let dirty = old_ent.has_dirty_writebuf.load(Ordering::Acquire);
+        let tier = if dirty {
+            None
+        } else {
+            self.detect_tier(old_fd.as_raw_fd(), &st)
+        };
         let (et, at) = self.ttl_secs(old_ent.pinned());
+        let mut attr = self.stat_to_fuse_attr(old_ent.nodeid, &st, tier.as_ref());
+        if dirty {
+            Self::apply_dirty_writebuf_size(&old_ent, &mut attr);
+        }
         let out = FuseEntryOut {
             nodeid: old_ent.nodeid,
             generation: 1,
@@ -2648,7 +2676,7 @@ impl ArcFs {
             attr_valid: at,
             entry_valid_nsec: 0,
             attr_valid_nsec: 0,
-            attr: self.stat_to_fuse_attr(old_ent.nodeid, &st, tier.as_ref()),
+            attr,
         };
         out_buf.extend_from_slice(as_bytes(&out));
         Ok(())
@@ -4412,6 +4440,7 @@ impl ArcFs {
                     if let Some(ent) = fh.inode.clone().or_else(|| self.inodes.get(fh.nodeid)) {
                         ent.sync_write_hint.store(false, Ordering::Relaxed);
                         let _ = self.flush_inode_writebuf(&ent);
+                        crate::writebuf::drop_clean_writebuf(&ent.write_buf, &ent.has_dirty_writebuf);
                         if fh.is_writable_passthrough {
                             if let Ok(st) = sys::fstat_empty_path(fd.as_raw_fd()) {
                                 #[allow(clippy::unnecessary_cast)]
@@ -6276,6 +6305,161 @@ mod tests {
         assert_eq!(fs.quota.local_logical_delta.load(Ordering::Acquire), 0);
         assert_eq!(fs.quota.local_flash_delta.load(Ordering::Acquire), 0);
         assert_eq!(fs.quota.inodes_used(), 0);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_setattr_utimens_flushes_writebuf_preserves_size_and_mtime() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let policy = VolumePolicy {
+            trash_days: 0,
+            ..Default::default()
+        };
+        let (root, fs) = make_test_fs(&rt, policy);
+        let uid = unsafe { libc::getuid() };
+        let gid = unsafe { libc::getgid() };
+
+        // Simulate `cp -p` / `tar -xf`: create -> write (buffered in write_buf) -> futimens -> flush -> release
+        let cr = FuseCreateIn {
+            flags: (libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC) as u32,
+            mode: 0o644,
+            umask: 0,
+            open_flags: 0,
+        };
+        let mut cbody = as_bytes(&cr).to_vec();
+        cbody.extend_from_slice(b"preserved.txt\0");
+        let (chdr, cpay) = send_fuse_req(&fs, FUSE_CREATE, FUSE_ROOT_ID, uid, gid, &cbody);
+        assert_eq!(chdr.error, 0);
+        let cout = read_struct::<FuseCreateOut>(&cpay).unwrap();
+
+        let payload = b"precious-content-123\n";
+        let wi = FuseWriteIn {
+            fh: cout.open.fh,
+            offset: 0,
+            size: payload.len() as u32,
+            ..Default::default()
+        };
+        let mut wbody = as_bytes(&wi).to_vec();
+        wbody.extend_from_slice(payload);
+        let (wh, _) = send_fuse_req(&fs, FUSE_WRITE, cout.entry.nodeid, uid, gid, &wbody);
+        assert_eq!(wh.error, 0);
+
+        // Set historical mtime BEFORE close/flush (exact `cp -p` / `tar -xf` sequence)
+        let target_mtime = 1_700_000_123u64;
+        let sa = FuseSetattrIn {
+            valid: FATTR_ATIME | FATTR_MTIME | FATTR_FH,
+            fh: cout.open.fh,
+            atime: target_mtime,
+            mtime: target_mtime,
+            atimensec: 0,
+            mtimensec: 0,
+            ..Default::default()
+        };
+        let (sah, sapay) =
+            send_fuse_req(&fs, FUSE_SETATTR, cout.entry.nodeid, uid, gid, as_bytes(&sa));
+        assert_eq!(sah.error, 0);
+        let aout = read_struct::<FuseAttrOut>(&sapay).unwrap();
+        assert_eq!(
+            aout.attr.size,
+            payload.len() as u64,
+            "op_setattr MUST report flushed size (never 0!)"
+        );
+        assert_eq!(aout.attr.mtime, target_mtime);
+
+        // Close handle: op_flush + op_release must NOT clobber the preserved mtime
+        let fl = FuseFlushIn {
+            fh: cout.open.fh,
+            ..Default::default()
+        };
+        let (fhdr, _) = send_fuse_req(&fs, FUSE_FLUSH, cout.entry.nodeid, uid, gid, as_bytes(&fl));
+        assert_eq!(fhdr.error, 0);
+        let rel = FuseReleaseIn {
+            fh: cout.open.fh,
+            ..Default::default()
+        };
+        let (rhdr, _) = send_fuse_req(
+            &fs,
+            FUSE_RELEASE,
+            cout.entry.nodeid,
+            uid,
+            gid,
+            as_bytes(&rel),
+        );
+        assert_eq!(rhdr.error, 0);
+
+        let disk_path = fs.data_root.join("preserved.txt");
+        assert_eq!(std::fs::read(&disk_path).unwrap(), payload);
+        let md = std::fs::metadata(&disk_path).unwrap();
+        let disk_mtime = md
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert_eq!(
+            disk_mtime, target_mtime,
+            "preserved mtime must survive close/flush without being overwritten"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_rename2_across_trash_allows_noreplace_and_rejects_exchange() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let policy = VolumePolicy {
+            trash_days: 7,
+            count_trash_in_quota: false,
+            ..Default::default()
+        };
+        let (root, fs) = make_test_fs(&rt, policy);
+        let uid = unsafe { libc::getuid() };
+        let gid = unsafe { libc::getgid() };
+
+        // Lookup /.trash so its nodeid is registered with is_trash_tree = true
+        let (thdr, tpay) = send_fuse_req(&fs, FUSE_LOOKUP, FUSE_ROOT_ID, uid, gid, b".trash\0");
+        assert_eq!(thdr.error, 0);
+        let tout = read_struct::<FuseEntryOut>(&tpay).unwrap();
+        assert_eq!(tout.nodeid, ARC_TRASH_NODEID);
+
+        std::fs::write(fs.trash_root.join("deleted.txt"), b"hello-trash").unwrap();
+        fs.quota.add_trash(11);
+
+        // RENAME_EXCHANGE (flag 2) across /.trash MUST still be rejected with -EXDEV
+        let rn_ex = FuseRename2In {
+            newdir: FUSE_ROOT_ID,
+            flags: 2, // RENAME_EXCHANGE
+            padding: 0,
+        };
+        let mut ex_body = as_bytes(&rn_ex).to_vec();
+        ex_body.extend_from_slice(b"deleted.txt\0restored.txt\0");
+        let (ex_hdr, _) = send_fuse_req(&fs, FUSE_RENAME2, ARC_TRASH_NODEID, uid, gid, &ex_body);
+        assert_eq!(ex_hdr.error, -libc::EXDEV);
+
+        // RENAME_NOREPLACE (flag 1) across /.trash must NOT return -EXDEV
+        // (succeeds on Linux FSes supporting RENAME_NOREPLACE, or returns -EINVAL on macOS fallback so `mv` retries plain rename)
+        let rn_nr = FuseRename2In {
+            newdir: FUSE_ROOT_ID,
+            flags: sys::RENAME_NOREPLACE_FLAG,
+            padding: 0,
+        };
+        let mut nr_body = as_bytes(&rn_nr).to_vec();
+        nr_body.extend_from_slice(b"deleted.txt\0restored.txt\0");
+        let (nr_hdr, _) = send_fuse_req(&fs, FUSE_RENAME2, ARC_TRASH_NODEID, uid, gid, &nr_body);
+        assert_ne!(
+            nr_hdr.error,
+            -libc::EXDEV,
+            "RENAME_NOREPLACE across /.trash must never return EXDEV (would force GNU mv into slow copy+unlink)"
+        );
+        if nr_hdr.error == 0 {
+            assert_eq!(
+                std::fs::read(fs.data_root.join("restored.txt")).unwrap(),
+                b"hello-trash"
+            );
+            assert_eq!(fs.quota.trash_used(), 0);
+            assert_eq!(fs.quota.logical_used(), 11);
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -193,6 +193,12 @@ echo "after partial write f_3 stat: $STAT_F3"
 echo "$STAT_F3" | grep -q "tier=FLASH" || { echo "f_3 not hydrated to FLASH!"; exit 1; }
 HEAD_CHECK=$(dd if=/data/cold_small/f_3.bin bs=1 skip=100 count=8 status=none)
 [ "$HEAD_CHECK" = "HYDRATED" ] || { echo "hydrated data mismatch!"; exit 1; }
+'
+# Restore cool-after BEFORE warmup so the 15s background tiering tick does not race and re-tier just-warmed files
+kubectl -n "$NS" annotate pvc e2e-pvc --overwrite arcio.io/cool-after="72h" arcio.io/flash-ratio="0.20"
+sleep 5
+kubectl -n "$NS" exec e2e-worker-a -- bash -c '
+set -euo pipefail
 # Test user.arc.warmup xattr trigger on cold_small directory (non-blocking background warmup)
 setfattr -n user.arc.warmup -v 1 /data/cold_small
 sleep 3
@@ -201,9 +207,6 @@ echo "after warmup f_4 stat: $STAT_F4"
 echo "$STAT_F4" | grep -q "tier=FLASH" || { echo "f_4 not warmed up to FLASH!"; exit 1; }
 '
 pass "Cold read SHA-256, FUSE_LSEEK (cp/tar), reflink zero-copy clone, CoW hydration, and user.arc.warmup passed!"
-
-# Restore cool-after to normal
-kubectl -n "$NS" annotate pvc e2e-pvc --overwrite arcio.io/cool-after="72h" arcio.io/flash-ratio="0.20"
 
 step "5. Dual-Tier Trash (trashMinAge + Restore + Bypass .tmp)"
 kubectl -n "$NS" exec e2e-worker-a -- bash -c '
@@ -269,11 +272,11 @@ pass "RWX cross-node sharing ($NODE_A <-> $NODE_B) passed!"
 
 step "7. Prometheus Metrics & arcctl Ops CLI (quota-reconcile, trace, pvc-trash-list)"
 CTRL_METRICS=$(kubectl -n "$ARCIO_NS" exec "$CTRL_POD" -c arcio-controller -- curl -sf http://127.0.0.1:9108/metrics)
-echo "$CTRL_METRICS" | grep -q "arcio_pvc_logical_bytes" \
+grep -q "arcio_pvc_logical_bytes" <<< "$CTRL_METRICS" \
     || fail "Controller /metrics missing arcio_pvc_logical_bytes"
 NODE_POD=$(kubectl -n "$ARCIO_NS" get pod -l app.kubernetes.io/name=arcio-node --field-selector "spec.nodeName=${NODE_A},status.phase=Running" -o jsonpath='{.items[0].metadata.name}')
 NODE_METRICS=$(kubectl -n "$ARCIO_NS" exec "$NODE_POD" -c arcio-node -- curl -sf http://127.0.0.1:9108/metrics)
-echo "$NODE_METRICS" | grep -q "arcio_node_ram_pack_cache_bytes" \
+grep -q "arcio_node_ram_pack_cache_bytes" <<< "$NODE_METRICS" \
     || fail "Node /metrics missing arcio_node_ram_pack_cache_bytes"
 kubectl -n "$ARCIO_NS" exec "$CTRL_POD" -c arcio-controller -- arcctl --flash-root /mnt/flash quota-reconcile --vol-id "${EXPECTED_DIR}"
 kubectl -n "$ARCIO_NS" exec "$CTRL_POD" -c arcio-controller -- arcctl --flash-root /mnt/flash info >/dev/null
