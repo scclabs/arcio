@@ -107,7 +107,7 @@ async fn tier_directory_tree(
                 .map(|c| (c.mtime_sec, c.mtime_nsec))
                 .unwrap_or((i64::MAX, i64::MAX))
         });
-        large_files.sort_by(|a, b| (a.mtime_sec, a.mtime_nsec).cmp(&(b.mtime_sec, b.mtime_nsec)));
+        large_files.sort_by_key(|a| (a.mtime_sec, a.mtime_nsec));
     } else {
         for (_, cands) in &mut small_groups {
             cands.sort_by(|a, b| a.rel_str.cmp(&b.rel_str));
