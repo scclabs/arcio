@@ -8,7 +8,7 @@
 
 ### 1.1 为什么不采用 JuiceFS 开源版的“外部元数据 DB + 全量对象切片”架构？
 
-当 Kubernetes 集群**已经具备企业级全闪共享文件系统 CSI**（如 CephFS、GPFS / Spectrum Scale、VastData、全闪 NAS）和**低成本对象存储（S3）**时，继续使用 JuiceFS 开源版存在三项结构性冗余与痛点：
+当 Kubernetes 集群**已经具备企业级全闪共享文件系统 CSI**（如 CephFS、GPFS / Spectrum Scale、VastData、全闪 NAS）和 **低成本对象存储（S3）** 时，继续使用 JuiceFS 开源版存在三项结构性冗余与痛点：
 
 1. **外部元数据数据库成为单点运维噩梦**：Redis 受限于内存容量且主从切换易丢数据，TiKV / PostgreSQL 在亿级小文件高并发 `create / unlink` 下存在跨网事务延迟高、MVCC 墓碑 Compaction 抖动等问题；一旦 DB 异常，全集群业务 Pod 挂载全部瘫痪。
 2. **热数据绕道对象存储造成严重写放大**：JuiceFS 将所有活跃热文件切分为 `4MiB` Block 上传 S3，高频追加写与随机覆写会产生海量碎片对象并依赖后台重型 Compaction，浪费了集群现成全闪文件系统的微秒级原生随机读写能力。
@@ -27,7 +27,7 @@
 
 ### 2.1 全闪 Backing PVC（`/mnt/flash`）目录布局
 
-`/mnt/flash` 由 K8s 自动挂载至 `arcio-controller` 与 `arcio-node` 容器的**私有挂载命名空间（Private Mount Namespace）**内，宿主机根路径与业务 Pod 均无法直接触及：
+`/mnt/flash` 由 K8s 自动挂载至 `arcio-controller` 与 `arcio-node` 容器的 **私有挂载命名空间（Private Mount Namespace）** 内，宿主机根路径与业务 Pod 均无法直接触及：
 
 ```text
 /mnt/flash/                                     # 来自集群现有全闪 CSI 的共享 RWX 底座 PVC (强制 noatime 挂载)
@@ -105,7 +105,7 @@ flowchart LR
 * **叠层深度自动探测回退**：若集群底层全闪 CSI 本身也是用户态 FUSE 挂载（如 `ceph-fuse`），触发 Linux VFS `FILESYSTEM_MAX_STACK_DEPTH (2)` 限制时，`arcio-node` 在启动自检阶段自动探测并平滑回退至通路二内核管道 `splice()` 零拷贝转发，无需人工干预。
 * **防后台冷化并发截断（`SIGBUS` 防护）**：处于活跃打开状态的热文件在底层句柄上持有非阻塞 **Open File Description 锁（`fcntl(fd, F_OFD_SETLK, F_RDLCK)`）**；后台冷化协程在执行 `ftruncate(fd, 0)` 掏空前必须先尝试获取非阻塞排他写锁（`F_WRLCK`），若发现文件正在被本机或异机打开则自动跳过，彻底杜绝在途直通读写或 `mmap` 被截断。
 * **全通路系统调用与拷贝卸载加速**：
-  * **`FOPEN_NOFLUSH` 零阻塞关闭**：`FUSE_OPEN` 统一置位 `FOPEN_NOFLUSH`，砍掉业务进程每次 `close(fd)` 触发的同步阻塞 `FUSE_FLUSH` 陷入（刷盘与配额结算由内核直通/`fsync` 与异步 `FUSE_RELEASE` 完成），海量小文件连续开闭吞吐提升 25%~40%。
+  * **`FOPEN_NOFLUSH` 零阻塞关闭**：`FUSE_OPEN` 统一置位 `FOPEN_NOFLUSH`，砍掉业务进程每次 `close(fd)` 触发的同步阻塞 `FUSE_FLUSH` 陷入（刷盘与配额结算由内核直通/`fsync` 与异步 `FUSE_RELEASE` 完成），海量小文件连续开闭吞吐提升 25%\~40%。
   * **`1 MiB` 大帧与预读窗口**：FUSE 挂载协商 `max_pages = 256`（单次请求上限从默认 `128 KiB` 提升至 `1 MiB`），并将挂载点内核 `bdi/read_ahead_kb` 自动调优至 `4~16 MiB`。
   * **`FUSE_COPY_FILE_RANGE` / `FICLONE` 服务端拷贝与秒级零拷贝克隆（`cp --reflink`）**：
     * **热文件克隆**：直接下推底层 `/mnt/flash` 的 `ioctl(FICLONE)`（支持 Reflink 的全闪瞬时零空间克隆）或服务端 `copy_file_range`（零宿主机网卡流量）；
@@ -129,7 +129,7 @@ flowchart LR
    * **ArcIO 修复机制**：`getattr` 对冷存根统一按 `(sz + 511) / 512` 虚拟上报 `st_blocks`（真实全闪占用通过监控与 `user.arc.stat` 暴露），并**显式拦截 `FUSE_LSEEK`**，对冷存根始终报告 `[0, sz)` 区间为 `SEEK_DATA`。
 3. **同目录 `.tar` 自适应 L1 内存整包预取 + 可选 L2 本地 NVMe 只读缓存**：
    * **顺序度检测器（Sequential Detector）**：某父目录下的首次孤立冷小文件读取仅发送精准字节区间 `Range: bytes=off-(off+len-1)`；一旦 `10s` 滑动窗口内同一父目录连续命中 `>= 2` 个冷小文件，立即异步用 **1 次 S3 GET** 将整个 `64MiB .tar` 拉入本机 **L1 弹性内存预取池**，后续数千相邻小文件（打包时已按目录序排列）**100% 在本机内存以 `0.01ms` 顺序命中返回**。
-   * **可选宿主机本地 NVMe L2 不可变缓存（零一致性代价）**：由于下沉至 S3 的 `.tar` 包与冷大对象均以唯一 UUID / 代次命名、**内容 100% 永久不可变（Content-Immutable）**，当 GPU/计算节点配置了本地闲置 NVMe 缓存目录时，从 L1 内存池淘汰的冷包/冷块通过 `io_uring` 异步落入本地 NVMe 定长环形缓存文件——**无需任何跨节点缓存失效协议、宕机随时丢弃无损、不占一分共享全闪 `flash_quota`**，使百 GB~数 TB 冷数据集从第 2 个训练 Epoch 起直接跑出本机 PCIe NVMe `10~20 GiB/s` 吞吐。
+   * **可选宿主机本地 NVMe L2 不可变缓存（零一致性代价）**：由于下沉至 S3 的 `.tar` 包与冷大对象均以唯一 UUID / 代次命名、**内容 100% 永久不可变（Content-Immutable）**，当 GPU/计算节点配置了本地闲置 NVMe 缓存目录时，从 L1 内存池淘汰的冷包/冷块通过 `io_uring` 异步落入本地 NVMe 定长环形缓存文件——**无需任何跨节点缓存失效协议、宕机随时丢弃无损、不占一分共享全闪 `flash_quota`**，使百 GB\~数 TB 冷数据集从第 2 个训练 Epoch 起直接跑出本机 PCIe NVMe `10~20 GiB/s` 吞吐。
 4. **无锁崩溃安全写时转热（Crash-Atomic CoW Hydration）**：
    * 若以 `O_TRUNC` 打开覆写：直接移除 `user.arc.tier` 属性并登记旧包失效墓碑，瞬间转为普通全闪热文件（`0` S3 下载）；
    * 若为局部随机改写（`O_RDWR` 无 `O_TRUNC`）：**不依赖底层跨机文件锁、不原地半写空壳文件**，而是在同目录创建隐藏临时文件 `.arc_tmp.<uuid>`，从 S3（或本机 L1/L2 缓存）拉回完整数据合并本次写入、核对 `XXH3-64` 并复制原权限属主（不含 `user.arc.tier`），完成后执行单次**原子 `rename(.arc_tmp.<uuid>, target)`** 覆盖原冷存根并记入旧包墓碑——水合期间绝不阻塞异机并发冷读，且节点中途断电原冷存根 100% 完好无损。
@@ -141,7 +141,7 @@ flowchart LR
 ### 4.1 单卷单一冷化责任节点、零 `atime` 热度追踪与原子掏空
 
 * **每 PVC 唯一冷化责任节点（Single Tiering Owner）**：为彻底杜绝 RWX 共享 PVC 被数十台挂载节点重复扫盘与重复打包上传 S3，`ReadWriteOnce` 卷固定由其挂载节点负责后台冷化，`ReadWriteMany` 卷由 `arcio-controller` 在当前活跃挂载节点中指派**唯一 1 台责任节点**运行该卷的 `Tiering Worker`（责任节点卸载该卷时自动漂移至其余活跃节点）。
-* **底座强制 `noatime` + 内存时间轮布隆过滤器**：为消除“每次读热文件触发底层全闪 MDS 落盘更新 `atime`”的元数据写风暴，`/mnt/flash` 底座强制以 **`noatime`** 挂载；`arcio-node` 在 `FUSE_OPEN` 时通过内存无锁**时间轮布隆过滤器（Time-Wheel Bloom Filter，如每 6 小时一个 `2 MiB` Bitset）**记录近期被访问过的 `inode_hash`。
+* **底座强制 `noatime` + 内存时间轮布隆过滤器**：为消除“每次读热文件触发底层全闪 MDS 落盘更新 `atime`”的元数据写风暴，`/mnt/flash` 底座强制以 **`noatime`** 挂载；`arcio-node` 在 `FUSE_OPEN` 时通过内存无锁 **时间轮布隆过滤器（Time-Wheel Bloom Filter，如每 6 小时一个 `2 MiB` Bitset）** 记录近期被访问过的 `inode_hash`。
 * **冷化触发条件**（跳过打了 `user.arc.pin="1"` 或小于 `pinMaxFileSize` 如 `16KiB` 的元数据索引文件）：
   * 文件位于 `/.trash` 或 `.vol_trash` 回收站内满 `10 分钟`（**最高优先级**，释放回收站占用的全闪块）；
   * 该 PVC 当前全闪物理用量超过 `flash_quota` 高水位（优先淘汰未命中近期时间轮 Bitset 的温冷文件）；
@@ -215,9 +215,9 @@ sequenceDiagram
 3. **紧凑 Slab Arena 与有界底层句柄池**：
    * 用户态不缓存全量目录树（交由内核 VFS Dcache 按内存水位自动管理），仅在预分配 Slab Arena 中维护活跃 `InodeEntry`（每条目压缩至 `64 Bytes`，打开 10 万文件仅需 `6.4 MiB`），并对底层 `/mnt/flash` 缓存的打开 FD 设软上限（如 `16,384`）按 Clock-LRU 自动回收。
 4. **`fuse-over-io-uring` 无锁共享内存通道与元数据全特性加速**：
-   * **Per-CPU 无锁元数据通道（Linux 6.12+ 自适应启用）**：传统 `/dev/fuse` 字符设备在高并发小文件 `create / unlink / stat` 时受制于单队列 `fuse_iqueue` 自旋锁竞争与跨 CPU 核线程唤醒开销。`arcio-node` 启动时自动探测宿主机内核能力：在 Linux 6.12+ 内核上优先启用 **`FUSE over io_uring`**（`IORING_OP_URING_CMD` + `IORING_SETUP_COOP_TASKRUN`），为每个 CPU 核建立独立的内核↔用户态共享内存无锁 SQ/CQ 队列，业务容器发起的元数据请求在同核直达 `arcd` 异步 Worker，使未缓存小文件并发元数据 OPS **提升 2~3 倍、P99 尾延迟降低 60%**（在 Linux 6.1~6.11 旧内核节点上自动无感回退至标准 `/dev/fuse` 多线程并发读取）。
-   * **VFS 自适应缓存协同**：默认开启 `FUSE_CAP_READDIRPLUS`、`Negative Dentry Cache`（使 Python `import` 等海量不存在路径探测提速 3~5 倍）与 `FUSE_CAP_PARALLEL_DIROPS`；对 `ReadWriteOnce (RWO)` 单机独占 PVC 与标记了 `user.arc.pin="1"` 的只读目录，自动将内核 `entry_timeout / attr_timeout` 从 RWX 常规的 `1~3s` 动态放大至 **`60~300s`**（配合 `FUSE_CAP_AUTO_INVAL_DATA`），使多 Epoch 训练的重复元数据查询 100% 在内核 Dcache 纳秒级命中。
+   * **Per-CPU 无锁元数据通道（Linux 6.12+ 自适应启用）**：传统 `/dev/fuse` 字符设备在高并发小文件 `create / unlink / stat` 时受制于单队列 `fuse_iqueue` 自旋锁竞争与跨 CPU 核线程唤醒开销。`arcio-node` 启动时自动探测宿主机内核能力：在 Linux 6.12+ 内核上优先启用 **`FUSE over io_uring`**（`IORING_OP_URING_CMD` + `IORING_SETUP_COOP_TASKRUN`），为每个 CPU 核建立独立的内核↔用户态共享内存无锁 SQ/CQ 队列，业务容器发起的元数据请求在同核直达 `arcd` 异步 Worker，使未缓存小文件并发元数据 OPS **提升 2\~3 倍、P99 尾延迟降低 60%**（在 Linux 6.1\~6.11 旧内核节点上自动无感回退至标准 `/dev/fuse` 多线程并发读取）。
+   * **VFS 自适应缓存协同**：默认开启 `FUSE_CAP_READDIRPLUS`、`Negative Dentry Cache`（使 Python `import` 等海量不存在路径探测提速 3\~5 倍）与 `FUSE_CAP_PARALLEL_DIROPS`；对 `ReadWriteOnce (RWO)` 单机独占 PVC 与标记了 `user.arc.pin="1"` 的只读目录，自动将内核 `entry_timeout / attr_timeout` 从 RWX 常规的 `1~3s` 动态放大至 **`60~300s`**（配合 `FUSE_CAP_AUTO_INVAL_DATA`），使多 Epoch 训练的重复元数据查询 100% 在内核 Dcache 纳秒级命中。
 5. **双路 NUMA 亲和与 Per-CPU 微批令牌预领（消除多核伪共享）**：
-   * 针对 64~128 核双路 GPU 服务器，各 Worker 线程在 Thread-Local 维护配额与 QoS 令牌微批余额——每次从所属 PVC 的共享原子桶一次性批领 `64 个 Meta Token` 或 `16 MiB 数据额度` 在核内无锁扣减（耗尽或每 `50ms` 归还同步），彻底消除多核高频争抢同一 `AtomicI64` 引发的跨 Socket 缓存一致性风暴（Cacheline Bouncing）。
+   * 针对 64\~128 核双路 GPU 服务器，各 Worker 线程在 Thread-Local 维护配额与 QoS 令牌微批余额——每次从所属 PVC 的共享原子桶一次性批领 `64 个 Meta Token` 或 `16 MiB 数据额度` 在核内无锁扣减（耗尽或每 `50ms` 归还同步），彻底消除多核高频争抢同一 `AtomicI64` 引发的跨 Socket 缓存一致性风暴（Cacheline Bouncing）。
 6. **单进程内“热路径 vs S3 冷路径”舱壁隔离（Bulkhead Isolation）**：
    * 为防止单进程复用架构下后端对象存储（S3）突发抖动、超时或返回 `503 SlowDown` 时牵连同节点其他 PVC，`arcio-node` 将**本地全闪 VFS 工作池**与**远端 S3 网络 I/O 池**严格物理隔离，并对每个 PVC 施加独立的并发 S3 回源信号量上限与快速超时熔断——即使后端 S3 彻底断连，本机所有 PVC 的全闪热数据读写依然 **100% 满速无感运行**。
