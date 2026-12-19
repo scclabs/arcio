@@ -2513,18 +2513,12 @@ mod tests {
         let drop_c = drop_first_half.clone();
 
         let srv = tokio::spawn(async move {
-            loop {
-                let Ok((mut sock, _)) = listener.accept().await else {
-                    break;
-                };
+            while let Ok((mut sock, _)) = listener.accept().await {
                 let p = payload_srv.clone();
                 let dc = drop_c.clone();
                 tokio::spawn(async move {
                     let mut buf = [0u8; 4096];
-                    loop {
-                        let Ok(n) = sock.read(&mut buf).await else {
-                            break;
-                        };
+                    while let Ok(n) = sock.read(&mut buf).await {
                         if n == 0 {
                             break;
                         }
