@@ -154,6 +154,9 @@ pub struct QuotaSyncUpdate {
     pub at_local_s3: i64,
     pub at_local_trash: i64,
     pub at_local_inode: i64,
+    /// When `true`, `at_local_*` values are authoritative even when `0` or negative
+    /// (distinguishing an explicit zero/negative local snapshot from an omitted default).
+    pub has_at_local: bool,
 }
 
 /// Lock-free SeqLock-protected synced baseline fields (readers perform zero atomic RMW writes,
@@ -315,27 +318,27 @@ impl QuotaTracker {
         if u.baseline_epoch > cur_epoch {
             // Reconcile epoch advanced: subtract previously synced local deltas (via fetch_sub)
             // instead of store(0) so concurrent/in-flight add_*() writes are never clobbered!
-            let sub_logical = if u.at_local_logical != 0 {
+            let sub_logical = if u.has_at_local || u.at_local_logical != 0 {
                 u.at_local_logical
             } else {
                 self.synced.synced_local_logical.load(Ordering::Relaxed)
             };
-            let sub_flash = if u.at_local_flash != 0 {
+            let sub_flash = if u.has_at_local || u.at_local_flash != 0 {
                 u.at_local_flash
             } else {
                 self.synced.synced_local_flash.load(Ordering::Relaxed)
             };
-            let sub_s3 = if u.at_local_s3 != 0 {
+            let sub_s3 = if u.has_at_local || u.at_local_s3 != 0 {
                 u.at_local_s3
             } else {
                 self.synced.synced_local_s3.load(Ordering::Relaxed)
             };
-            let sub_trash = if u.at_local_trash != 0 {
+            let sub_trash = if u.has_at_local || u.at_local_trash != 0 {
                 u.at_local_trash
             } else {
                 self.synced.synced_local_trash.load(Ordering::Relaxed)
             };
-            let sub_inode = if u.at_local_inode != 0 {
+            let sub_inode = if u.has_at_local || u.at_local_inode != 0 {
                 u.at_local_inode
             } else {
                 self.synced.synced_local_inode.load(Ordering::Relaxed)
@@ -580,5 +583,55 @@ mod tests {
         assert_eq!(qt.baseline_epoch(), 1);
         assert_eq!(qt.local_logical_delta.load(Ordering::Acquire), 250);
         assert_eq!(qt.logical_used(), 1250);
+    }
+
+    #[test]
+    fn test_quota_epoch_advance_explicit_at_local_prevents_double_count_and_underflow() {
+        // Case 1: write 50 MiB, reconcile before any summary sync -> must NOT 2x double-count
+        let qt = QuotaTracker::new();
+        qt.add_logical(50_000);
+        qt.sync_from_summary(QuotaSyncUpdate {
+            baseline_epoch: 1,
+            logical_total: 50_000,
+            at_local_logical: 50_000,
+            has_at_local: true,
+            ..Default::default()
+        });
+        assert_eq!(qt.local_logical_delta.load(Ordering::Acquire), 0);
+        assert_eq!(qt.logical_used(), 50_000);
+
+        // Case 2: write 100 MiB (synced), delete 100 MiB (local=0), then reconcile -> must NOT go -100 MiB
+        let qt2 = QuotaTracker::new();
+        qt2.add_logical(100_000);
+        qt2.sync_from_summary(QuotaSyncUpdate {
+            baseline_epoch: 0,
+            logical_total: 100_000,
+            at_local_logical: 100_000,
+            has_at_local: true,
+            ..Default::default()
+        });
+        qt2.add_logical(-100_000);
+        qt2.sync_from_summary(QuotaSyncUpdate {
+            baseline_epoch: 1,
+            logical_total: 0,
+            at_local_logical: 0,
+            has_at_local: true,
+            ..Default::default()
+        });
+        assert_eq!(qt2.local_logical_delta.load(Ordering::Acquire), 0);
+        assert_eq!(qt2.logical_used(), 0);
+
+        // Case 3: negative local delta (deleting pre-restart/remote files) resets to 0 on reconcile
+        let qt3 = QuotaTracker::new();
+        qt3.add_logical(-80_000);
+        qt3.sync_from_summary(QuotaSyncUpdate {
+            baseline_epoch: 1,
+            logical_total: 20_000,
+            at_local_logical: -80_000,
+            has_at_local: true,
+            ..Default::default()
+        });
+        assert_eq!(qt3.local_logical_delta.load(Ordering::Acquire), 0);
+        assert_eq!(qt3.logical_used(), 20_000);
     }
 }

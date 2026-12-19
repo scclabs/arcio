@@ -315,13 +315,13 @@ impl FuseSession {
 
     /// Stop workers and unmount cleanly (usable via `&mut self` even while other Arcs exist).
     pub fn unmount_in_place(&mut self) -> Result<()> {
-        self.fs.flush_all_writebufs();
         self.stop.store(true, Ordering::SeqCst);
         self.fs.master_fuse_fd.store(0, Ordering::Release);
         self.fs.inodes.locks.wake_for_shutdown();
         let umount_res = sys::umount_lazy(&self.mountpoint);
-        // MUST join all worker threads BEFORE closing master_fd (eliminates FD reuse / cross-FD corruption!)
+        // MUST join all worker threads BEFORE flushing final writebufs and closing master_fd
         Self::wake_and_join(&self.worker_tids, &mut self.workers);
+        self.fs.flush_all_writebufs();
         if self.master_fd >= 0 {
             unsafe { libc::close(self.master_fd) };
             self.master_fd = -1;
@@ -337,7 +337,6 @@ impl FuseSession {
 
 impl Drop for FuseSession {
     fn drop(&mut self) {
-        self.fs.flush_all_writebufs();
         self.stop.store(true, Ordering::SeqCst);
         self.fs.master_fuse_fd.store(0, Ordering::Release);
         self.fs.inodes.locks.wake_for_shutdown();
@@ -345,6 +344,9 @@ impl Drop for FuseSession {
             let _ = sys::umount_lazy(&self.mountpoint);
         }
         Self::wake_and_join(&self.worker_tids, &mut self.workers);
+        if !self.handed_off.load(Ordering::SeqCst) {
+            self.fs.flush_all_writebufs();
+        }
         if !self.handed_off.load(Ordering::SeqCst) && self.master_fd >= 0 {
             unsafe { libc::close(self.master_fd) };
             self.master_fd = -1;

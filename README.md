@@ -139,7 +139,7 @@ spec:
 # 【业务容器内】原生查看配额、零依赖 cat 查看分层命中率与限流面板、或从 /.trash 秒级恢复误删文件
 df -h /mnt/data && df -i /mnt/data
 cat /mnt/data/.arc_stats
-mv /mnt/data/.trash/2026-12-18-14/checkpoints/step_8000.pt /mnt/data/checkpoints/
+mv /mnt/data/.trash/2026-12-18-14/u_0/step_8000.pt.<uuid8> /mnt/data/checkpoints/step_8000.pt
 
 # 【业务容器内】秒级零拷贝克隆百 TB 冷热混合数据集分支，或标记核心目录永驻全闪
 cp -r --reflink=auto /mnt/data/base_dataset /mnt/data/exp_branch_v2

@@ -357,6 +357,7 @@ impl NodeState {
             at_local_s3: as3,
             at_local_trash: at,
             at_local_inode: ai,
+            has_at_local: true,
         });
     }
 
@@ -504,9 +505,15 @@ impl NodeState {
                         error = %e,
                         "aborting SCM_RIGHTS handoff because worker resume failed"
                     );
-                    // Drain any already-started sessions without unmounting so predecessor can resume
+                    // Close our dup'd /dev/fuse FD (does NOT unmount; predecessor still holds its FD)
+                    unsafe { libc::close(raw_fd) };
+                    // Drain any already-started sessions without unmounting and close our dup'd FDs
                     for (_, mv) in resumed {
-                        let _ = mv.session.lock().drain_for_handoff(mv.sc_params.clone());
+                        let (drained_fd, _) =
+                            mv.session.lock().drain_for_handoff(mv.sc_params.clone());
+                        if drained_fd >= 0 {
+                            unsafe { libc::close(drained_fd) };
+                        }
                     }
                     return false;
                 }
@@ -1398,6 +1405,7 @@ pub async fn run_node(cfg: NodeConfig) -> Result<()> {
             }
 
             let (deltas, local_snaps) = collect_node_deltas(&st_sync);
+            let cur_snaps = local_snaps.clone();
             let writer_c = slot_writer_loop.clone();
             let write_res = tokio::task::spawn_blocking(move || writer_c.lock().write_frame(&deltas))
                 .await
@@ -1454,6 +1462,10 @@ pub async fn run_node(cfg: NodeConfig) -> Result<()> {
                     let key = hex::encode(fs.vol_meta.vol_uuid);
                     if let Some(se) = sum.volumes.get(&key) {
                         if se.baseline_epoch > fs.quota.baseline_epoch() {
+                            let (ll, lf, ls, lt, li) = cur_snaps
+                                .get(&key)
+                                .copied()
+                                .unwrap_or((0, 0, 0, 0, 0));
                             fs.quota.sync_from_summary(QuotaSyncUpdate {
                                 baseline_epoch: se.baseline_epoch,
                                 logical_total: se.logical_used,
@@ -1461,7 +1473,12 @@ pub async fn run_node(cfg: NodeConfig) -> Result<()> {
                                 s3_total: se.s3_used,
                                 trash_total: se.trash_used,
                                 inodes_total: se.inodes_used,
-                                ..Default::default()
+                                at_local_logical: ll,
+                                at_local_flash: lf,
+                                at_local_s3: ls,
+                                at_local_trash: lt,
+                                at_local_inode: li,
+                                has_at_local: true,
                             });
                         } else if acked_seq == 0 || acked_map.is_some() {
                             let (ll, lf, ls, lt, li) = acked_map
@@ -1479,6 +1496,7 @@ pub async fn run_node(cfg: NodeConfig) -> Result<()> {
                                 at_local_s3: ls,
                                 at_local_trash: lt,
                                 at_local_inode: li,
+                                has_at_local: true,
                             });
                         }
                     }
@@ -1749,18 +1767,20 @@ pub async fn run_node(cfg: NodeConfig) -> Result<()> {
         .serve_with_incoming_shutdown(uds_stream, async move {
             wait_for_node_shutdown_signal().await;
             tracing::info!("node daemon received shutdown signal");
+            // Serialize with any in-flight SCM_RIGHTS hot-upgrade handoff so SIGTERM never
+            // unmounts live pod volumes while handoff is transferring FDs.
+            let _handoff_guard = st_sd.handoff_lock.write().await;
             if !st_sd.handed_off.load(Ordering::Acquire) {
+                let st_for_block = st_sd.clone();
                 let mounted: Vec<Arc<MountedVolume>> =
                     st_sd.mounts.iter().map(|e| e.value().clone()).collect();
-                let (deltas, _) = collect_node_deltas(&st_sd);
                 let _ = tokio::task::spawn_blocking(move || {
-                    for mv in &mounted {
-                        mv.fs.flush_all_writebufs();
-                    }
-                    let _ = sw_sd.lock().write_frame(&deltas);
                     for mv in &mounted {
                         let _ = mv.session.lock().unmount_in_place();
                     }
+                    // Collect final slot deltas AFTER workers have stopped and writebufs have flushed
+                    let (deltas, _) = collect_node_deltas(&st_for_block);
+                    let _ = sw_sd.lock().write_frame(&deltas);
                 })
                 .await;
             }

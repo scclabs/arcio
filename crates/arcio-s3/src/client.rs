@@ -114,6 +114,8 @@ impl Http1Pool {
         }
         let mut w = self.addrs.write().await;
         *w = (chosen.clone(), Some(Instant::now()));
+        // Prune idle sockets belonging to removed DNS backends so K8s gateway rotations never leak FDs
+        self.idle.retain(|addr, _| chosen.contains(addr));
         Ok(chosen)
     }
 
@@ -1041,9 +1043,6 @@ impl S3Client {
             match self.pick_client().get(&url).headers(headers).send().await {
                 Ok(resp) if resp.status().is_success() => {
                     let st = resp.status();
-                    if st == StatusCode::RANGE_NOT_SATISFIABLE {
-                        return Ok((Bytes::new(), Some(0)));
-                    }
                     let total_from_cr = resp
                         .headers()
                         .get(reqwest::header::CONTENT_RANGE)

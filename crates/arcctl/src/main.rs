@@ -10,7 +10,7 @@ use clap::{Args, Parser, Subcommand};
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::fs::OpenOptions;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -363,7 +363,7 @@ async fn cmd_migrate(
             let s3_key = s3.volume_large_key(&storage_id, &blob_id)?;
             ledger.record_inflight(&storage_id, &blob_id, &s3_key)?;
             let xxh3 = s3.put_large_file(vol_id, &s3_key, &src_path, sz).await?;
-            ledger.write_meta(
+            let committed = ledger.commit_meta_if_inflight(
                 &storage_id,
                 &BlobMeta {
                     blob_id: blob_id.clone(),
@@ -374,7 +374,12 @@ async fn cmd_migrate(
                     member_paths: vec![rel_path.clone()],
                 },
             )?;
-            ledger.remove_inflight(&storage_id, &blob_id)?;
+            if !committed {
+                anyhow::bail!(
+                    "blob {} inflight marker was reclaimed by orphan GC before commit; aborting stub creation",
+                    blob_id
+                );
+            }
             release_existing_stub_ref(&ledger, &storage_id, &dst_path);
             if let Err(e) = create_cold_stub(
                 &dst_path,
@@ -449,7 +454,7 @@ async fn flush_migrate_pack(
     let (raw, _) = builder.finish();
     ledger.record_inflight(storage_id, &pack_id, &s3_key)?;
     s3.put_object(vol_id, &s3_key, raw).await?;
-    ledger.write_meta(
+    let committed = ledger.commit_meta_if_inflight(
         storage_id,
         &BlobMeta {
             blob_id: pack_id.clone(),
@@ -460,7 +465,12 @@ async fn flush_migrate_pack(
             member_paths: entries.iter().map(|(i, _)| i.rel_path.clone()).collect(),
         },
     )?;
-    ledger.remove_inflight(storage_id, &pack_id)?;
+    if !committed {
+        anyhow::bail!(
+            "pack {} inflight marker was reclaimed by orphan GC before commit; aborting stub creation",
+            pack_id
+        );
+    }
     for (idx, (item, pm)) in entries.iter().enumerate() {
         let dst = dst_data.join(&item.rel_path);
         release_existing_stub_ref(ledger, storage_id, &dst);
@@ -691,7 +701,9 @@ fn cmd_reconcile(paths: &PoolPaths, vol_id: &str) -> Result<()> {
         .read(true)
         .write(true)
         .truncate(false)
+        .mode(0o660)
         .open(&lock_path)?;
+    arcio_common::apply_control_perms(&lock_path, false);
     if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) } != 0 {
         return Err(std::io::Error::last_os_error().into());
     }
@@ -757,6 +769,9 @@ fn scan_tree_usage_iterative(
             continue;
         };
         for ent in rd.flatten() {
+            if ent.file_name().to_string_lossy().starts_with(".arc_tmp.") {
+                continue;
+            }
             let p = ent.path();
             let Ok(m) = std::fs::symlink_metadata(&p) else {
                 continue;
@@ -818,12 +833,26 @@ fn parse_vol_trash_match_ts(entry_name: &str, vol_id: &str) -> Option<u64> {
         return Some(0);
     }
     let rest = entry_name.strip_prefix(vol_id)?.strip_prefix('_')?;
-    // Exact match: `<vol_id>_<unix_ts>` or `<vol_id>_<unix_ts>_<short_uuid>`
-    let ts_part = rest.split('_').next()?;
+    // Exact match: `<vol_id>_<unix_ts>` or `<vol_id>_<unix_ts>_<short_hex>` (1..=8 hex chars)
+    let mut parts = rest.split('_');
+    let ts_part = parts.next()?;
     if ts_part.is_empty() || !ts_part.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    ts_part.parse::<u64>().ok()
+    let ts = ts_part.parse::<u64>().ok()?;
+    match parts.next() {
+        None => Some(ts),
+        Some(suffix) => {
+            if parts.next().is_some()
+                || suffix.is_empty()
+                || suffix.len() > 8
+                || !suffix.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return None;
+            }
+            Some(ts)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -906,6 +935,8 @@ mod tests {
         assert!(matches_vol_trash_entry("foo_1700000000", "foo"));
         assert!(matches_vol_trash_entry("foo_1700000000_a1b2c3", "foo"));
         assert!(!matches_vol_trash_entry("foo_bar_1700000000", "foo"));
+        assert!(!matches_vol_trash_entry("foo_1234_1700000000_a1b2c3", "foo"));
+        assert!(!matches_vol_trash_entry("foo_1234_1700000000", "foo"));
         assert!(matches_vol_trash_entry("foo_bar_1700000000", "foo_bar"));
     }
 
@@ -1007,11 +1038,12 @@ mod tests {
         // Re-importing over the 0444 stub succeeds without EACCES
         create_cold_stub(&stub, &spec, 0, 0, 0o444, 1700000001, 0).unwrap();
 
-        // Hardlink deduplication in scan_tree_usage_iterative
+        // Hardlink deduplication & .arc_tmp.* exclusion in scan_tree_usage_iterative
         let hdir = dir.join("hl");
         std::fs::create_dir_all(&hdir).unwrap();
         std::fs::write(hdir.join("f1"), vec![1u8; 4096]).unwrap();
         std::fs::hard_link(hdir.join("f1"), hdir.join("f2")).unwrap();
+        std::fs::write(hdir.join(".arc_tmp.inflight123"), vec![9u8; 8192]).unwrap();
         let mut seen = HashSet::new();
         let (log, fl, _s3, inodes) = scan_tree_usage_iterative(&hdir, &mut seen);
         assert_eq!(log, 4096);

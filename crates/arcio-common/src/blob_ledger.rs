@@ -137,15 +137,16 @@ impl BlobLedger {
     /// Atomically claim an aged inflight marker for GC (`<id>.inflight` -> `<id>.reaping`) and
     /// re-verify that no `.meta` file exists, eliminating the upload-complete vs GC-delete TOCTOU race.
     pub fn claim_orphan_inflight_for_reap(&self, vol_id: &str, blob_id: &str) -> Result<bool> {
+        const COMMIT_STALE_SECS: u64 = 300;
         let inflight_path = self.inflight_marker_path(vol_id, blob_id)?;
         let meta_path = self.meta_file_path(vol_id, blob_id)?;
         let safe_id = Self::safe_blob_filename(blob_id)?;
-        let reaping_path = self
-            .paths
-            .volume_inflight_dir(vol_id)?
-            .join(format!("{}.reaping", safe_id));
+        let inflight_dir = self.paths.volume_inflight_dir(vol_id)?;
+        let committing_path = inflight_dir.join(format!("{}.committing", safe_id));
+        let reaping_path = inflight_dir.join(format!("{}.reaping", safe_id));
         if meta_path.exists() {
             let _ = std::fs::remove_file(&inflight_path);
+            let _ = std::fs::remove_file(&committing_path);
             let _ = std::fs::remove_file(&reaping_path);
             return Ok(false);
         }
@@ -161,6 +162,23 @@ impl BlobLedger {
                 Ok(true)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // If uploader won the rename race (.inflight -> .committing), do NOT reap unless
+                // the commit itself crashed and stayed stale past COMMIT_STALE_SECS.
+                if let Ok(md) = std::fs::metadata(&committing_path) {
+                    use std::os::unix::fs::MetadataExt;
+                    let ctime_age = now_secs().saturating_sub(md.ctime().max(0) as u64);
+                    if ctime_age < COMMIT_STALE_SECS {
+                        return Ok(false);
+                    }
+                    if std::fs::rename(&committing_path, &reaping_path).is_ok() {
+                        if meta_path.exists() {
+                            let _ = std::fs::remove_file(&reaping_path);
+                            return Ok(false);
+                        }
+                        return Ok(true);
+                    }
+                    return Ok(false);
+                }
                 // Only fall back for legacy single-file inflight.log when no per-blob marker exists
                 let legacy = self.paths.volume_inflight_log(vol_id)?;
                 Ok(legacy.exists() && !meta_path.exists())
@@ -170,22 +188,28 @@ impl BlobLedger {
     }
 
     /// Commit `BlobMeta` only if the per-blob `.inflight` marker has not been claimed by orphan GC.
+    /// Atomically renames `<id>.inflight` -> `<id>.committing` BEFORE writing `.meta` so GC and
+    /// commit are mutually exclusive via POSIX rename and a concurrent `find_orphan_inflight` tick
+    /// can never delete `.inflight` and roll back a valid upload.
     /// Returns `Ok(true)` if committed safely; `Ok(false)` if GC already claimed the upload for deletion.
     pub fn commit_meta_if_inflight(&self, vol_id: &str, meta: &BlobMeta) -> Result<bool> {
         let inflight_path = self.inflight_marker_path(vol_id, &meta.blob_id)?;
-        if !inflight_path.exists() {
-            return Ok(false);
+        let safe_id = Self::safe_blob_filename(&meta.blob_id)?;
+        let committing_path = self
+            .paths
+            .volume_inflight_dir(vol_id)?
+            .join(format!("{}.committing", safe_id));
+        match std::fs::rename(&inflight_path, &committing_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
         }
-        self.write_meta(vol_id, meta)?;
-        match std::fs::remove_file(&inflight_path) {
-            Ok(()) => Ok(true),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                // Orphan GC atomically won the rename race (.inflight -> .reaping); roll back .meta
-                let _ = self.remove_meta(vol_id, &meta.blob_id);
-                Ok(false)
-            }
-            Err(e) => Err(e.into()),
+        if let Err(e) = self.write_meta(vol_id, meta) {
+            let _ = std::fs::rename(&committing_path, &inflight_path);
+            return Err(e);
         }
+        let _ = std::fs::remove_file(&committing_path);
+        Ok(true)
     }
 
     /// Two-phase GC grace check: first observation creates `<safe_id>.gc_pending`; returns `true`
@@ -249,6 +273,13 @@ impl BlobLedger {
         let reaping = dir.join(format!("{}.reaping", safe_id));
         if reaping.exists() {
             let _ = std::fs::remove_file(&reaping);
+        }
+        let committing = self
+            .paths
+            .volume_inflight_dir(vol_id)?
+            .join(format!("{}.committing", safe_id));
+        if committing.exists() {
+            let _ = std::fs::remove_file(&committing);
         }
         Ok(())
     }
@@ -335,11 +366,13 @@ impl BlobLedger {
         let mut orphans = Vec::new();
 
         if inflight_dir.exists() {
+            const COMMIT_STALE_SECS: u64 = 300;
             if let Ok(rd) = std::fs::read_dir(&inflight_dir) {
                 for ent in rd.flatten() {
                     let p = ent.path();
                     let ext = p.extension().and_then(|e| e.to_str());
-                    if ext != Some("inflight") && ext != Some("reaping") {
+                    if ext != Some("inflight") && ext != Some("reaping") && ext != Some("committing")
+                    {
                         continue;
                     }
                     if let Ok(raw) = std::fs::read(&p) {
@@ -349,6 +382,14 @@ impl BlobLedger {
                                 if meta_path.exists() {
                                     // Already committed; remove stale marker
                                     let _ = std::fs::remove_file(&p);
+                                } else if ext == Some("committing") {
+                                    use std::os::unix::fs::MetadataExt;
+                                    let ctime_age = std::fs::metadata(&p)
+                                        .map(|md| now.saturating_sub(md.ctime().max(0) as u64))
+                                        .unwrap_or(0);
+                                    if ctime_age >= min_age_secs.max(COMMIT_STALE_SECS) {
+                                        orphans.push((rec.blob_id, rec.s3_key));
+                                    }
                                 } else if ext == Some("reaping")
                                     || now.saturating_sub(rec.created_at_secs) >= min_age_secs
                                 {
@@ -604,7 +645,51 @@ mod tests {
         assert!(ledger.claim_orphan_inflight_for_reap("vol-c", "l_abc").unwrap());
         // Once claimed for reap, uploader sees inflight_exists == false and aborts commit
         assert!(!ledger.inflight_exists("vol-c", "l_abc"));
+        let committed_after_claim = ledger
+            .commit_meta_if_inflight(
+                "vol-c",
+                &BlobMeta {
+                    blob_id: "l_abc".into(),
+                    s3_key: "arcio/volumes/vol-c/large/l_abc".into(),
+                    kind: BlobKind::Large,
+                    total_bytes: 1024,
+                    created_at_secs: now_secs(),
+                    member_paths: vec![],
+                },
+            )
+            .unwrap();
+        assert!(!committed_after_claim);
         ledger.remove_inflight("vol-c", "l_abc").unwrap();
+
+        // Committing marker protects an in-progress commit from concurrent find_orphan_inflight & claim
+        ledger
+            .record_inflight("vol-c", "l_ok", "arcio/volumes/vol-c/large/l_ok")
+            .unwrap();
+        let inf = ledger.inflight_marker_path("vol-c", "l_ok").unwrap();
+        let comm = ledger
+            .paths
+            .volume_inflight_dir("vol-c")
+            .unwrap()
+            .join("l_ok.committing");
+        std::fs::rename(&inf, &comm).unwrap();
+        assert!(ledger.find_orphan_inflight("vol-c", 0).unwrap().is_empty());
+        assert!(!ledger.claim_orphan_inflight_for_reap("vol-c", "l_ok").unwrap());
+        std::fs::rename(&comm, &inf).unwrap();
+        assert!(ledger
+            .commit_meta_if_inflight(
+                "vol-c",
+                &BlobMeta {
+                    blob_id: "l_ok".into(),
+                    s3_key: "arcio/volumes/vol-c/large/l_ok".into(),
+                    kind: BlobKind::Large,
+                    total_bytes: 2048,
+                    created_at_secs: now_secs(),
+                    member_paths: vec![],
+                },
+            )
+            .unwrap());
+        assert!(ledger.meta_file_path("vol-c", "l_ok").unwrap().exists());
+        assert!(!comm.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
