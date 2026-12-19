@@ -120,6 +120,12 @@ pub struct VolumePolicy {
     pub count_trash_in_quota: bool,
     pub is_rwo: bool,
     pub warmup_paths: Vec<String>,
+    /// Per-PVC I/O profile (`""` / `"default"` or `"stream-direct"` bypassing FUSE page cache via `FOPEN_DIRECT_IO`).
+    #[serde(default)]
+    pub io_profile: String,
+    /// Per-PVC kernel `FUSE_WRITEBACK_CACHE` opt-in (takes effect on mount `FUSE_INIT`).
+    #[serde(default)]
+    pub writeback_cache: bool,
 }
 
 impl Default for VolumePolicy {
@@ -141,6 +147,8 @@ impl Default for VolumePolicy {
             count_trash_in_quota: true,
             is_rwo: false,
             warmup_paths: Vec::new(),
+            io_profile: String::new(),
+            writeback_cache: false,
         }
     }
 }
@@ -225,6 +233,15 @@ impl VolumePolicy {
             if let Ok(n) = v.parse::<u64>() {
                 p.data_iops = n;
             }
+        }
+        if let Some(v) = params.get("ioProfile") {
+            let norm = v.trim().to_ascii_lowercase();
+            if norm == "stream-direct" || norm == "default" || norm.is_empty() {
+                p.io_profile = norm;
+            }
+        }
+        if let Some(v) = params.get("writebackCache") {
+            p.writeback_cache = v.eq_ignore_ascii_case("true") || v == "1";
         }
 
         // Apply tenant PVC annotation overrides strictly clamped within StorageClass boundaries
@@ -311,6 +328,25 @@ impl VolumePolicy {
                 .take(MAX_WARMUP_PATHS)
                 .collect();
         }
+        if let Some(v) = ann.get("arcio.io/io-profile") {
+            let norm = v.trim().to_ascii_lowercase();
+            if norm == "stream-direct" || norm == "default" || norm.is_empty() {
+                self.io_profile = norm;
+            }
+        }
+        if let Some(v) = ann.get("arcio.io/writeback-cache") {
+            let s = v.trim();
+            if s.eq_ignore_ascii_case("true") || s == "1" {
+                self.writeback_cache = true;
+            } else if s.eq_ignore_ascii_case("false") || s == "0" {
+                self.writeback_cache = false;
+            }
+        }
+    }
+
+    #[inline]
+    pub fn is_stream_direct(&self) -> bool {
+        self.io_profile.eq_ignore_ascii_case("stream-direct")
     }
 
     /// Safety margin for writable FUSE Passthrough: max(4 GiB, 5% of logical_quota) for large PVCs,

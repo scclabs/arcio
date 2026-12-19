@@ -4,6 +4,28 @@ All notable changes to `arcio` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **K8s-Native USRBIO Shared-Memory Ring Fast Path (`/.arc_usrbio`) & `arcctl bench-usrbio`**:
+  - Exposes a hidden node-local virtual Unix domain socket `<mountpoint>/.arc_usrbio` (`ARC_USRBIO_NODEID = 4`, never persisted on GPFS; binds via `/proc/self/fd/<dirfd>` to bypass Linux's 108-byte `sun_path` limit on Kubelet staging paths).
+  - Negotiates `ring_memfd` + `data_memfd` + `sq/cq eventfd` over `SCM_RIGHTS` with `openat2(RESOLVE_IN_ROOT | RESOLVE_NO_SYMLINKS)` and `SO_PEERCRED` enforcement, bypassing `/dev/fuse` with batched `io_uring` `submit_rw_batch` while enforcing ArcIO quota, QoS, and S3 cold-tier reads.
+  - Added `arcctl bench-usrbio` CLI benchmark subcommand (`--mode write|read`, `--qd`, `--bs-kb`, `--fsync`).
+- **Per-PVC I/O Profiles & Kernel Writeback Control**:
+  - Added `ioProfile` (`arcio.io/io-profile: "default" | "stream-direct"`, live hot-reloadable) and `writebackCache` (`arcio.io/writeback-cache: "true" | "false"`) StorageClass parameters and PVC annotations.
+- **Zero-Dependency Linux `io_uring` Engine & Single-File NVMe L2 Ring Cache**:
+  - Added pure-Rust `UringRing` (`IORING_OP_WRITEV`, `IORING_OP_READ`, `IORING_OP_WRITE`, `submit_rw_batch`) with transparent fallback.
+  - Replaced per-object NVMe L2 cache files with a single pre-allocated `arcio_l2_ring.dat` 4096-aligned `O_DIRECT` + `io_uring` ring store with XXH3-64 verification, restart recovery, and lock-free `seq_no` optimistic reads.
+
+### Performance
+
+- **3FS-Inspired Write & Read Pipeline Upgrades (Verified on `bz1-dev1`, Linux 5.15 + IBM GPFS)**:
+  - Zero-copy `MmapInBuf` ownership swap in `writebuf` with in-place unaligned split-tail coalescing, 2s `periodic_sync` background flushing, `PageArena` `io_uring` batched `WRITEV`, and automatic FUSE-side `FOPEN_DIRECT_IO` on `O_WRONLY` handles (13/13 POSIX preserved).
+  - **`[F1]` 6 GiB Single-Stream Write (`bs=1M`, `end_fsync=1`)**: default `O_RDWR` `fio` improved `499.7 → 561.7 MiB/s` (`p99 2,703 → 2,245 us`), default `O_WRONLY` (`cp`/`tar`/`dd`/`torch.save`) jumped to `1,269~1,424 MiB/s`, per-PVC `stream-direct` reached `905.8 MiB/s` (`+81.3%`, `p99 1,597 us`), and USRBIO reached `1,542.8 MiB/s` (`qd=1`) / `1,995.2 MiB/s` (`qd=8`, e2e `1,986.7 MiB/s`, surpassing pure GPFS e2e `1,375.0 MiB/s` by `+44.5%`; `qd=8` read `3,928.6 MiB/s`).
+  - **`[F2]` 8 GiB 8-Stream Write (`bs=128K`, `end_fsync=1`)**: default improved `2,544.9 → 2,814.2 MiB/s`; per-PVC `stream-direct` surged to `5,418.0 MiB/s` (`+112.9%`, e2e `2,730.4 MiB/s` surpassing pure GPFS `2,627.6 MiB/s` with `p99 383.0 us` — 5.3x lower than pure GPFS).
+  - **Cross-Node Reads & Metadata**: `[F3-A]` warm read reached `10,836.0 MiB/s` (`Cold S3` `10,343.4 MiB/s`), `[F3-B]` warm 4KB random read reached `4.37M IOPS` (`17.06 GiB/s`), `[F4]` Cold S3 `.tar` small-file reads topped all contenders (`1,799 / 5,023 files/s`), and all 5 `[F7-A]` 16-dir sharded metadata write ops outperformed raw GPFS.
+
 ## [v0.1.0] - 2026-12-19
 
 Initial SemVer release of **ArcIO**, a Kubernetes-native, Zero-DB hybrid-flash CSI filesystem (`csi.arcio.io`) combining an existing RWX all-flash backing filesystem with S3-compatible object storage.

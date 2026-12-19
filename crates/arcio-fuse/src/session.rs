@@ -97,6 +97,7 @@ pub struct FuseSession {
     stop: Arc<AtomicBool>,
     worker_tids: Arc<Vec<parking_lot::Mutex<Option<usize>>>>,
     workers: Vec<JoinHandle<()>>,
+    usrbio: Option<crate::usrbio::UsrbioServer>,
     handed_off: AtomicBool,
 }
 
@@ -238,6 +239,10 @@ impl FuseSession {
         );
         let workers =
             Self::spawn_worker_threads(&fs, master_fd, worker_threads, &stop, &worker_tids)?;
+        let usrbio = Some(crate::usrbio::UsrbioServer::spawn(
+            mountpoint.clone(),
+            fs.clone(),
+        ));
 
         Ok(Self {
             vol_id: fs.vol_id.clone(),
@@ -248,6 +253,7 @@ impl FuseSession {
             stop,
             worker_tids,
             workers,
+            usrbio,
             handed_off: AtomicBool::new(false),
         })
     }
@@ -298,6 +304,10 @@ impl FuseSession {
         fds_out: &mut Vec<RawFd>,
         pins: &mut HandoffFdPins,
     ) -> HandoffMountState {
+        // Stop USRBIO listener and unlink virtual socket WHILE FUSE workers are still serving
+        if let Some(mut u) = self.usrbio.take() {
+            u.stop();
+        }
         self.handed_off.store(true, Ordering::SeqCst);
         self.stop.store(true, Ordering::SeqCst);
         self.fs.master_fuse_fd.store(0, Ordering::Release);
@@ -385,11 +395,18 @@ impl FuseSession {
             &self.stop,
             &self.worker_tids,
         )?;
+        self.usrbio = Some(crate::usrbio::UsrbioServer::spawn(
+            self.mountpoint.clone(),
+            self.fs.clone(),
+        ));
         Ok(())
     }
 
     /// Stop workers and unmount cleanly (usable via `&mut self` even while other Arcs exist).
     pub fn unmount_in_place(&mut self) -> Result<()> {
+        if let Some(mut u) = self.usrbio.take() {
+            u.stop();
+        }
         self.stop.store(true, Ordering::SeqCst);
         self.fs.master_fuse_fd.store(0, Ordering::Release);
         self.fs.inodes.locks.wake_for_shutdown();
@@ -412,6 +429,9 @@ impl FuseSession {
 
 impl Drop for FuseSession {
     fn drop(&mut self) {
+        if let Some(mut u) = self.usrbio.take() {
+            u.stop();
+        }
         self.stop.store(true, Ordering::SeqCst);
         self.fs.master_fuse_fd.store(0, Ordering::Release);
         self.fs.inodes.locks.wake_for_shutdown();
@@ -430,15 +450,14 @@ impl Drop for FuseSession {
 }
 
 fn fuse_worker_loop(fd: RawFd, fs: Arc<ArcFs>, stop: Arc<AtomicBool>) {
-    // Reusable 1 MiB + 64 KiB read/write buffers (zero per-request heap allocation, 4KB page-aligned payloads for O_DIRECT)
-    let buf_cap = 1024 * 1024 + 64 * 1024;
-    let mut raw_in = vec![0u8; buf_cap + 8192];
-    let in_align = (4096 - ((raw_in.as_mut_ptr() as usize) & 4095)) & 4095;
-    let write_hdr_bytes = std::mem::size_of::<crate::abi::FuseInHeader>()
-        + std::mem::size_of::<crate::abi::FuseWriteIn>();
-    let in_start = in_align + 4096 - write_hdr_bytes;
-    let in_buf = &mut raw_in[in_start..in_start + buf_cap];
-    let mut out_buf = crate::abi::AlignedOutBuf::with_capacity(buf_cap);
+    // Reusable 1 MiB + 64 KiB page-aligned mmap read buffer (supports 0-copy ownership swap into writebuf!)
+    let mut in_buf = crate::writebuf::alloc_in_buf();
+    let mut out_buf = crate::abi::AlignedOutBuf::with_capacity(crate::writebuf::FUSE_IN_BUF_CAP);
+    let mut splice_pipes = if fs.splice_read_enabled.load(Ordering::Relaxed) {
+        sys::SplicePipes::new()
+    } else {
+        None
+    };
 
     // CRITICAL PERFORMANCE INVARIANT:
     // Keep `/dev/fuse` FDs strictly BLOCKING and call `read()` directly WITHOUT `poll()`!
@@ -446,7 +465,8 @@ fn fuse_worker_loop(fd: RawFd, fs: Arc<ArcFs>, stop: Arc<AtomicBool>) {
     // `wait_event_interruptible_exclusive(fiq->waitq)` (`WQ_FLAG_EXCLUSIVE`), waking ONLY ONE worker
     // thread per request in 1 syscall with zero 32-thread thundering herd!
     while !stop.load(Ordering::SeqCst) {
-        let n = unsafe { libc::read(fd, in_buf.as_mut_ptr() as *mut libc::c_void, in_buf.len()) };
+        let rbuf = in_buf.read_slice_mut();
+        let n = unsafe { libc::read(fd, rbuf.as_mut_ptr() as *mut libc::c_void, rbuf.len()) };
         if n < 0 {
             let err = sys::last_errno();
             // ENOENT means the kernel request at head of queue was interrupted before read completed;
@@ -465,8 +485,9 @@ fn fuse_worker_loop(fd: RawFd, fs: Arc<ArcFs>, stop: Arc<AtomicBool>) {
         }
 
         // CRITICAL: Once read from /dev/fuse, ALWAYS reply even if `stop` flips concurrently (prevents D-state hang)
+        let n_bytes = n as usize;
         let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            fs.handle_request(&in_buf[..n as usize], &mut out_buf)
+            fs.handle_request_with_inbuf(fd, &mut in_buf, n_bytes, &mut out_buf, splice_pipes.as_mut())
         }));
         let reply_len_opt = match reply {
             Ok(opt) => opt,
@@ -476,7 +497,7 @@ fn fuse_worker_loop(fd: RawFd, fs: Arc<ArcFs>, stop: Arc<AtomicBool>) {
                     "FUSE worker caught panic; replying -EIO to prevent D-state hang"
                 );
                 if let Some(hdr) =
-                    crate::abi::read_struct::<crate::abi::FuseInHeader>(&in_buf[..n as usize])
+                    crate::abi::read_struct::<crate::abi::FuseInHeader>(in_buf.request_slice(n_bytes))
                 {
                     let err_hdr = crate::abi::FuseOutHeader {
                         len: std::mem::size_of::<crate::abi::FuseOutHeader>() as u32,
@@ -514,6 +535,7 @@ fn fuse_worker_loop(fd: RawFd, fs: Arc<ArcFs>, stop: Arc<AtomicBool>) {
             }
         }
     }
+    crate::writebuf::recycle_in_buf(in_buf);
 }
 
 /// Detect stale ENOTCONN FUSE mountpoints left behind by an abrupt SIGKILL crash

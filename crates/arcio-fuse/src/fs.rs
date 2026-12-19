@@ -84,6 +84,8 @@ pub struct HotPolicy {
     pub data_iops: AtomicU64,
     pub count_trash_in_quota: AtomicBool,
     pub is_rwo: AtomicBool,
+    pub stream_direct: AtomicBool,
+    pub want_writeback_cache: AtomicBool,
 }
 
 impl HotPolicy {
@@ -102,6 +104,8 @@ impl HotPolicy {
             data_iops: AtomicU64::new(p.data_iops),
             count_trash_in_quota: AtomicBool::new(p.count_trash_in_quota),
             is_rwo: AtomicBool::new(p.is_rwo),
+            stream_direct: AtomicBool::new(p.is_stream_direct()),
+            want_writeback_cache: AtomicBool::new(p.writeback_cache),
         }
     }
 
@@ -124,6 +128,10 @@ impl HotPolicy {
         self.count_trash_in_quota
             .store(p.count_trash_in_quota, Ordering::Relaxed);
         self.is_rwo.store(p.is_rwo, Ordering::Relaxed);
+        self.stream_direct
+            .store(p.is_stream_direct(), Ordering::Relaxed);
+        self.want_writeback_cache
+            .store(p.writeback_cache, Ordering::Relaxed);
     }
 }
 
@@ -173,10 +181,18 @@ pub struct ArcFs {
     /// When `false` (`ARCIO_WRITEBUF_ENABLED=false`), every `op_write` writes synchronously via `pwrite`
     /// directly to the backing flash FS so an abrupt `arcio-node` SIGKILL/OOM cannot lose acknowledged writes.
     pub writebuf_enabled: AtomicBool,
+    /// When `true` (default; `ARCIO_WRONLY_DIRECT_IO`), `O_WRONLY` handles return FUSE-only
+    /// `FOPEN_DIRECT_IO` (skipping kernel page-cache alloc + Copy #1) while backing GPFS stays buffered + writebuf.
+    pub wronly_direct_io: AtomicBool,
+    /// When `true` (`ARCIO_SPLICE_READ`, default `true` on Linux), large hot reads (`>= 128 KiB`) use
+    /// zero-copy `splice(backing_fd -> pipe -> /dev/fuse)` with automatic fallback if unsupported.
+    pub splice_read_enabled: AtomicBool,
     pub noreplace_supported: AtomicBool,
     pub master_fuse_fd: AtomicU64,
     pub warmup_progress_pct: AtomicU64,
     pub dir_prefetcher: crate::prefetch::HotDirPrefetcher,
+    pub usrbio_bound: AtomicBool,
+    pub usrbio_binding: AtomicBool,
     last_warmup_ms: AtomicU64,
 }
 
@@ -263,6 +279,12 @@ impl ArcFs {
         let default_writebuf_enabled = std::env::var("ARCIO_WRITEBUF_ENABLED")
             .map(|v| !(v.eq_ignore_ascii_case("false") || v == "0"))
             .unwrap_or(true);
+        let default_wronly_direct_io = std::env::var("ARCIO_WRONLY_DIRECT_IO")
+            .map(|v| !(v.eq_ignore_ascii_case("false") || v == "0"))
+            .unwrap_or(true);
+        let default_splice_read = std::env::var("ARCIO_SPLICE_READ")
+            .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
+            .unwrap_or(false);
 
         Ok(Arc::new(Self {
             vol_id,
@@ -293,10 +315,14 @@ impl ArcFs {
             io_uring_supported: AtomicBool::new(false),
             writeback_enabled: AtomicBool::new(false),
             writebuf_enabled: AtomicBool::new(default_writebuf_enabled),
+            wronly_direct_io: AtomicBool::new(default_wronly_direct_io),
+            splice_read_enabled: AtomicBool::new(default_splice_read),
             noreplace_supported: AtomicBool::new(cfg!(target_os = "linux")),
             master_fuse_fd: AtomicU64::new(0),
             warmup_progress_pct: AtomicU64::new(100),
             dir_prefetcher: crate::prefetch::HotDirPrefetcher::new(),
+            usrbio_bound: AtomicBool::new(false),
+            usrbio_binding: AtomicBool::new(false),
             last_warmup_ms: AtomicU64::new(0),
         }))
     }
@@ -786,6 +812,10 @@ impl ArcFs {
                 "io_uring_supported": self.io_uring_supported.load(Ordering::Relaxed),
                 "writeback_cache": self.writeback_enabled.load(Ordering::Relaxed),
                 "writebuf_enabled": self.writebuf_enabled.load(Ordering::Relaxed),
+                "wronly_direct_io": self.wronly_direct_io.load(Ordering::Relaxed),
+                "splice_read_enabled": self.splice_read_enabled.load(Ordering::Relaxed),
+                "usrbio_active": self.usrbio_bound.load(Ordering::Relaxed),
+                "io_profile": if self.hot_policy.stream_direct.load(Ordering::Relaxed) { "stream-direct" } else { "default" },
                 "node_ram_cache_bytes": self.cache.ram_used_bytes(),
                 "node_nvme_l2_bytes": self.cache.nvme_used_bytes(),
                 "warmup_progress_pct": self.warmup_progress_pct.load(Ordering::Relaxed),
@@ -816,6 +846,100 @@ impl ArcFs {
             rdev: 0,
             blksize: 4096,
             flags: 0,
+        }
+    }
+
+    fn virtual_usrbio_attr(&self) -> FuseAttr {
+        let now = now_secs();
+        FuseAttr {
+            ino: ARC_USRBIO_NODEID,
+            size: 0,
+            blocks: 0,
+            atime: now,
+            mtime: now,
+            ctime: now,
+            atimensec: 0,
+            mtimensec: 0,
+            ctimensec: 0,
+            mode: sys::mode_u32(libc::S_IFSOCK | 0o666),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            blksize: 4096,
+            flags: 0,
+        }
+    }
+
+    /// USRBIO helper: enforce quota check before extending a file over shared-memory ring.
+    pub(crate) fn usrbio_ensure_quota(&self, add_bytes: i64, add_inodes: i64) -> Result<(), i32> {
+        self.ensure_quota_ex(add_bytes, add_inodes, false)
+    }
+
+    /// USRBIO helper: enforce read/write QoS token buckets.
+    pub(crate) fn usrbio_throttle_read(&self, bytes: u64) {
+        self.throttle_read(bytes);
+    }
+
+    pub(crate) fn usrbio_throttle_write(&self, bytes: u64) {
+        self.throttle_write(bytes);
+    }
+
+    /// USRBIO helper: detect cold tier xattr on a backing fd.
+    pub(crate) fn usrbio_detect_tier(&self, fd: RawFd, st: &libc::stat) -> Option<TierSpec> {
+        self.detect_tier(fd, st)
+    }
+
+    /// USRBIO helper: read a slice of a cold file directly into caller's shared-memory buffer.
+    pub(crate) fn usrbio_read_cold_into(
+        &self,
+        spec: &TierSpec,
+        offset: u64,
+        dst: &mut [u8],
+    ) -> Result<usize, i32> {
+        if dst.is_empty() {
+            return Ok(0);
+        }
+        let (data, src) = self.read_cold_range(spec, 0, offset, dst.len() as u64)?;
+        let n = data.len().min(dst.len());
+        dst[..n].copy_from_slice(&data[..n]);
+        match src {
+            ColdReadSource::RamPack => {
+                self.metrics
+                    .read_ram_bytes
+                    .fetch_add(n as u64, Ordering::Relaxed);
+            }
+            ColdReadSource::NvmeL2 => {
+                self.metrics
+                    .read_nvme_bytes
+                    .fetch_add(n as u64, Ordering::Relaxed);
+            }
+            ColdReadSource::S3 => {
+                self.metrics
+                    .read_s3_bytes
+                    .fetch_add(n as u64, Ordering::Relaxed);
+            }
+        }
+        Ok(n)
+    }
+
+    /// USRBIO helper: flush any FUSE userspace writebuf for a given backing `(dev, ino)` before direct USRBIO I/O.
+    pub(crate) fn usrbio_flush_tracked_inode(&self, dev: u64, ino: u64) {
+        if let Some(ent) = self.inodes.find_by_dev_ino(dev, ino) {
+            if ent.has_dirty_writebuf.load(Ordering::Acquire) {
+                let _ = self.flush_inode_writebuf(&ent);
+            }
+        }
+    }
+
+    /// USRBIO helper: notify FUSE metadata caches after a USRBIO write extends or mutates `(dev, ino)`.
+    pub(crate) fn usrbio_on_write_complete(&self, dev: u64, ino: u64, new_end: u64) {
+        self.dir_prefetcher.invalidate_hot_cached(dev, ino);
+        if let Some(ent) = self.inodes.find_by_dev_ino(dev, ino) {
+            ent.last_known_size
+                .fetch_max(new_end as i64, Ordering::Release);
+            self.bloom.mark_accessed(ino);
+            self.recent_bloom.mark_accessed(ino);
         }
     }
 
@@ -1181,9 +1305,61 @@ impl ArcFs {
         }
     }
 
-    /// Main FUSE opcode dispatcher. Writes full reply (header + body) into `out_buf`.
-    /// Returns `Some(total_len)` if a reply must be sent, or `None` for one-way ops (`FORGET`, `BATCH_FORGET`, `INTERRUPT`).
+    /// Main FUSE opcode dispatcher for byte slices (used by unit/integration tests).
     pub fn handle_request(&self, in_buf: &[u8], out_buf: &mut AlignedOutBuf) -> Option<usize> {
+        self.dispatch_request_inner(0, in_buf, None, out_buf, None)
+    }
+
+    /// Zero-copy FUSE worker opcode dispatcher: enables `MmapInBuf` ownership swap on large `FUSE_WRITE`
+    /// and zero-copy `splice(backing_fd -> pipe -> /dev/fuse)` on large hot `FUSE_READ`.
+    pub fn handle_request_with_inbuf(
+        &self,
+        fuse_fd: RawFd,
+        in_buf: &mut crate::writebuf::MmapInBuf,
+        n: usize,
+        out_buf: &mut AlignedOutBuf,
+        splice_pipes: Option<&mut sys::SplicePipes>,
+    ) -> Option<usize> {
+        // Fast-path check for FUSE_WRITE so we can pass `&mut MmapInBuf` for zero-copy swap!
+        let req_slice = in_buf.request_slice(n);
+        let hdr = read_struct::<FuseInHeader>(req_slice)?;
+        if hdr.opcode == FUSE_WRITE {
+            let t0 = if self.trace.is_enabled() {
+                Some(Instant::now())
+            } else {
+                None
+            };
+            out_buf.reserve_header();
+            let res = self.op_write_with_inbuf(&hdr, in_buf, n, out_buf);
+            let err = match res {
+                Ok(()) => 0,
+                Err(e) => {
+                    out_buf.truncate(std::mem::size_of::<FuseOutHeader>());
+                    -e.abs()
+                }
+            };
+            if let Some(t) = t0 {
+                self.maybe_record_trace(t, &hdr, "WRITE", "flash", -err);
+            }
+            let out_hdr = FuseOutHeader {
+                len: out_buf.len() as u32,
+                error: err,
+                unique: hdr.unique,
+            };
+            out_buf.write_header(&out_hdr);
+            return Some(out_buf.len());
+        }
+        self.dispatch_request_inner(fuse_fd, req_slice, None, out_buf, splice_pipes)
+    }
+
+    fn dispatch_request_inner(
+        &self,
+        fuse_fd: RawFd,
+        in_buf: &[u8],
+        _unused: Option<()>,
+        out_buf: &mut AlignedOutBuf,
+        splice_pipes: Option<&mut sys::SplicePipes>,
+    ) -> Option<usize> {
         let hdr = read_struct::<FuseInHeader>(in_buf)?;
         let body = &in_buf[std::mem::size_of::<FuseInHeader>()..];
         let t0 = if self.trace.is_enabled() {
@@ -1195,6 +1371,7 @@ impl ArcFs {
         // Reserve 16 bytes for FuseOutHeader (payload immediately after is 4096-byte page aligned)
         out_buf.reserve_header();
 
+        let mut already_replied = false;
         let (res, op_name, tier_lbl): (Result<(), i32>, &str, &str) = match hdr.opcode {
             FUSE_INIT => (self.op_init(body, out_buf), "INIT", "meta"),
             FUSE_LOOKUP => (self.op_lookup(&hdr, body, out_buf), "LOOKUP", "meta"),
@@ -1233,7 +1410,8 @@ impl ArcFs {
             FUSE_OPEN => (self.op_open(&hdr, body, out_buf), "OPEN", "meta"),
             FUSE_CREATE => (self.op_create(&hdr, body, out_buf), "CREATE", "meta"),
             FUSE_READ => {
-                let (r, t) = self.op_read(&hdr, body, out_buf);
+                let (r, t, spliced) = self.op_read(&hdr, body, out_buf, fuse_fd, splice_pipes);
+                already_replied = spliced;
                 (r, "READ", t)
             }
             FUSE_WRITE => (self.op_write(&hdr, body, out_buf), "WRITE", "flash"),
@@ -1283,6 +1461,13 @@ impl ArcFs {
             _ => (Err(libc::ENOSYS), "UNKNOWN", "meta"),
         };
 
+        if already_replied {
+            if let Some(t) = t0 {
+                self.maybe_record_trace(t, &hdr, op_name, tier_lbl, 0);
+            }
+            return None;
+        }
+
         let err = match res {
             Ok(()) => 0,
             Err(e) => {
@@ -1312,15 +1497,17 @@ impl ArcFs {
             0
         };
 
-        let want_writeback = std::env::var("ARCIO_WRITEBACK_CACHE")
-            .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
-            .unwrap_or(false);
+        let want_writeback = self.hot_policy.want_writeback_cache.load(Ordering::Relaxed)
+            || std::env::var("ARCIO_WRITEBACK_CACHE")
+                .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
+                .unwrap_or(false);
 
         let mut desired_flags = FUSE_ASYNC_READ
             | FUSE_POSIX_LOCKS
             | FUSE_ATOMIC_O_TRUNC
             | FUSE_BIG_WRITES
             | FUSE_SPLICE_WRITE
+            | FUSE_SPLICE_MOVE
             | FUSE_SPLICE_READ
             | FUSE_FLOCK_LOCKS
             | FUSE_AUTO_INVAL_DATA
@@ -1410,6 +1597,23 @@ impl ArcFs {
                 out_buf.extend_from_slice(as_bytes(&entry));
                 return Ok(());
             }
+            if name == b".arc_usrbio" {
+                if self.usrbio_bound.load(Ordering::Acquire) {
+                    let entry = FuseEntryOut {
+                        nodeid: ARC_USRBIO_NODEID,
+                        generation: 1,
+                        entry_valid: 0,
+                        attr_valid: 0,
+                        entry_valid_nsec: 0,
+                        attr_valid_nsec: 0,
+                        attr: self.virtual_usrbio_attr(),
+                    };
+                    out_buf.extend_from_slice(as_bytes(&entry));
+                    return Ok(());
+                } else {
+                    return Err(libc::ENOENT);
+                }
+            }
             if name == b".trash" {
                 let trash = self.inodes.get(ARC_TRASH_NODEID).ok_or(libc::ENOENT)?;
                 let tfd = trash.fd_guard();
@@ -1469,6 +1673,8 @@ impl ArcFs {
                 .inodes
                 .lookup_existing_by_dev_ino(st_dev, st_ino, mode_u, st.st_gid, st_size, None)
             {
+                ent.last_stat_ctime_ns
+                    .store(crate::inode::stat_ctime_key(&st), Ordering::Release);
                 let (et, at) = self.ttl_secs(ent.pinned() || pinned);
                 let mut attr = self.stat_to_fuse_attr(ent.nodeid, &st, None);
                 if ent.has_dirty_writebuf.load(Ordering::Acquire) {
@@ -1533,14 +1739,11 @@ impl ArcFs {
         };
         let (tier, ctime_ns) = if is_zero_reg {
             let detected = self.detect_tier(child_fd.as_raw_fd(), &st);
-            if matches!(detected, Some(TierSpec::Pack { .. })) {
-                self.dir_prefetcher
-                    .record_small_hot_read(parent.dev_val(), parent.ino_val(), &pfd);
-            }
             (detected, crate::inode::stat_ctime_key(&st))
         } else {
             (None, 0)
         };
+        let stat_ctime = crate::inode::stat_ctime_key(&st);
         let ent = self.inodes.get_or_insert(InodeInsertSpec {
             dev: st_dev,
             ino: st_ino,
@@ -1552,6 +1755,7 @@ impl ArcFs {
             tier: tier.clone(),
             parent_name: Some((hdr.nodeid, sname.to_cstring())),
         });
+        ent.last_stat_ctime_ns.store(stat_ctime, Ordering::Release);
         ent.update_mode_gid(mode_u, st.st_gid);
         if tier.is_some() || (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
             self.inodes.track_special_parent(&ent, hdr.nodeid, name);
@@ -1585,6 +1789,19 @@ impl ArcFs {
                 attr_valid_nsec: 0,
                 dummy: 0,
                 attr: self.virtual_stats_attr(),
+            };
+            out_buf.extend_from_slice(as_bytes(&out));
+            return Ok(());
+        }
+        if hdr.nodeid == ARC_USRBIO_NODEID {
+            if !self.usrbio_bound.load(Ordering::Acquire) {
+                return Err(libc::ENOENT);
+            }
+            let out = FuseAttrOut {
+                attr_valid: 0,
+                attr_valid_nsec: 0,
+                dummy: 0,
+                attr: self.virtual_usrbio_attr(),
             };
             out_buf.extend_from_slice(as_bytes(&out));
             return Ok(());
@@ -1624,6 +1841,8 @@ impl ArcFs {
         let ent = self.inodes.get(hdr.nodeid).ok_or(libc::ENOENT)?;
         let efd = ent.fd_guard();
         let st = sys::fstat_empty_path(efd.as_raw_fd())?;
+        ent.last_stat_ctime_ns
+            .store(crate::inode::stat_ctime_key(&st), Ordering::Release);
         ent.update_mode_gid(sys::mode_u32(st.st_mode), st.st_gid);
         let dirty = ent.has_dirty_writebuf.load(Ordering::Acquire);
         if !dirty {
@@ -1673,6 +1892,19 @@ impl ArcFs {
         if hdr.nodeid == ARC_STATS_NODEID {
             return Err(libc::EACCES);
         }
+        if hdr.nodeid == ARC_USRBIO_NODEID {
+            if self.usrbio_bound.load(Ordering::Acquire) && hdr.uid == 0 {
+                let out = FuseAttrOut {
+                    attr_valid: 0,
+                    attr_valid_nsec: 0,
+                    dummy: 0,
+                    attr: self.virtual_usrbio_attr(),
+                };
+                out_buf.extend_from_slice(as_bytes(&out));
+                return Ok(());
+            }
+            return Err(libc::EACCES);
+        }
         let sa = read_struct::<FuseSetattrIn>(body).ok_or(libc::EINVAL)?;
         let ent = self.inodes.get(hdr.nodeid).ok_or(libc::ENOENT)?;
         let efd = ent.fd_guard();
@@ -1688,6 +1920,8 @@ impl ArcFs {
         if !is_symlink && ent.has_dirty_writebuf.load(Ordering::Acquire) {
             self.flush_inode_writebuf(&ent)?;
         }
+        self.dir_prefetcher
+            .invalidate_hot_cached(ent.dev_val(), ent.ino_val());
 
         // 1. UID / GID
         if (sa.valid & (FATTR_UID | FATTR_GID)) != 0 {
@@ -2025,14 +2259,33 @@ impl ArcFs {
         out_buf: &mut AlignedOutBuf,
     ) -> Result<(), i32> {
         self.throttle_meta(2);
-        self.ensure_quota(0, 1)?;
         let m = read_struct::<FuseMknodIn>(body).ok_or(libc::EINVAL)?;
         let ftype = m.mode & sys::mode_u32(libc::S_IFMT);
+        let name = cstr_bytes(&body[std::mem::size_of::<FuseMknodIn>()..]);
+        if hdr.nodeid == FUSE_ROOT_ID && name == b".arc_usrbio" {
+            if ftype == sys::mode_u32(libc::S_IFSOCK)
+                && self.usrbio_binding.load(Ordering::Acquire)
+            {
+                self.usrbio_bound.store(true, Ordering::Release);
+                let out = FuseEntryOut {
+                    nodeid: ARC_USRBIO_NODEID,
+                    generation: 1,
+                    entry_valid: 0,
+                    attr_valid: 0,
+                    entry_valid_nsec: 0,
+                    attr_valid_nsec: 0,
+                    attr: self.virtual_usrbio_attr(),
+                };
+                out_buf.extend_from_slice(as_bytes(&out));
+                return Ok(());
+            }
+            return Err(libc::EPERM);
+        }
+        self.ensure_quota(0, 1)?;
         // Security boundary: block char/block device creation inside container PVCs
         if ftype == sys::mode_u32(libc::S_IFCHR) || ftype == sys::mode_u32(libc::S_IFBLK) {
             return Err(libc::EPERM);
         }
-        let name = cstr_bytes(&body[std::mem::size_of::<FuseMknodIn>()..]);
         let cname = Self::validate_component(name)?;
         let parent = self.inodes.get(hdr.nodeid).ok_or(libc::ENOENT)?;
         let pfd = parent.fd_guard();
@@ -2239,6 +2492,13 @@ impl ArcFs {
         if hdr.nodeid == FUSE_ROOT_ID && (name == b".arc_stats" || name == b".trash") {
             return Err(libc::EPERM);
         }
+        if hdr.nodeid == FUSE_ROOT_ID && name == b".arc_usrbio" {
+            if self.usrbio_binding.load(Ordering::Acquire) || hdr.uid == 0 {
+                self.usrbio_bound.store(false, Ordering::Release);
+                return Ok(());
+            }
+            return Err(libc::EPERM);
+        }
         let sname = StackCStr::from_component(name)?;
         let parent = self.inodes.get(hdr.nodeid).ok_or(libc::ENOENT)?;
         let pfd = parent.fd_guard();
@@ -2254,6 +2514,8 @@ impl ArcFs {
             .inodes
             .find_by_dev_ino(st.st_dev as u64, st.st_ino as u64);
         if let Some(ref ent) = tracked {
+            self.dir_prefetcher
+                .invalidate_hot_cached(ent.dev_val(), ent.ino_val());
             if ent.has_dirty_writebuf.load(Ordering::Acquire) {
                 let _ = self.flush_inode_writebuf(ent);
                 // Re-stat AFTER flushing writebuf so st.st_size & is_zero_reg are authoritative (prevents quota leak!)
@@ -2761,16 +3023,39 @@ impl ArcFs {
         is_write: bool,
         req_flags: u32,
     ) -> (u32, i32, bool) {
+        let pt_avail = self.passthrough_enabled.load(Ordering::Relaxed);
+        let wb_on = self.writeback_enabled.load(Ordering::Relaxed);
+        let is_odirect = sys::is_o_direct(req_flags);
+        let is_append = ((req_flags as i32) & libc::O_APPEND) != 0;
+        let acc = (req_flags as i32) & libc::O_ACCMODE;
+        let stream_direct = self.hot_policy.stream_direct.load(Ordering::Relaxed);
+        let wronly_dio = self.wronly_direct_io.load(Ordering::Relaxed) && acc == libc::O_WRONLY;
+
         let mut open_flags = if is_write {
-            if sys::is_o_direct(req_flags) {
-                FOPEN_KEEP_CACHE | FOPEN_PARALLEL_DIRECT_WRITES
+            if is_odirect {
+                if is_append {
+                    FOPEN_KEEP_CACHE
+                } else {
+                    FOPEN_KEEP_CACHE | FOPEN_PARALLEL_DIRECT_WRITES
+                }
+            } else if !pt_avail && !wb_on && (stream_direct || wronly_dio) {
+                // 3FS-inspired FUSE page-cache bypass: skips `fuse_fill_write_pages` (256x 4KB alloc + Copy #1)
+                // while backing GPFS fd stays buffered + async writebuf. Safe for O_WRONLY (Linux forbids mmap
+                // on O_WRONLY with -EACCES) and per-PVC `io-profile: stream-direct` mounts.
+                if is_append {
+                    FOPEN_DIRECT_IO
+                } else {
+                    FOPEN_DIRECT_IO | FOPEN_PARALLEL_DIRECT_WRITES
+                }
             } else {
                 FOPEN_KEEP_CACHE
             }
+        } else if !pt_avail && !wb_on && stream_direct && !is_odirect {
+            FOPEN_DIRECT_IO | FOPEN_NOFLUSH
         } else {
             FOPEN_KEEP_CACHE | FOPEN_NOFLUSH
         };
-        if !self.passthrough_enabled.load(Ordering::Relaxed) {
+        if !pt_avail {
             return (open_flags, 0, false);
         }
         // Only activate writable Passthrough when quota is unlimited OR comfortably below tightening zone
@@ -2903,9 +3188,16 @@ impl ArcFs {
                         seq_hits: AtomicU32::new(0),
                     }),
                 );
+                let ro_open_flags = if self.hot_policy.stream_direct.load(Ordering::Relaxed)
+                    && !self.writeback_enabled.load(Ordering::Relaxed)
+                {
+                    FOPEN_DIRECT_IO | FOPEN_NOFLUSH
+                } else {
+                    FOPEN_KEEP_CACHE | FOPEN_NOFLUSH
+                };
                 let out = FuseOpenOut {
                     fh,
-                    open_flags: FOPEN_KEEP_CACHE | FOPEN_NOFLUSH,
+                    open_flags: ro_open_flags,
                     backing_id: 0,
                 };
                 out_buf.extend_from_slice(as_bytes(&out));
@@ -2959,9 +3251,16 @@ impl ArcFs {
                         seq_hits: AtomicU32::new(0),
                     }),
                 );
+                let ro_open_flags = if self.hot_policy.stream_direct.load(Ordering::Relaxed)
+                    && !self.writeback_enabled.load(Ordering::Relaxed)
+                {
+                    FOPEN_DIRECT_IO | FOPEN_NOFLUSH
+                } else {
+                    FOPEN_KEEP_CACHE | FOPEN_NOFLUSH
+                };
                 let out = FuseOpenOut {
                     fh,
-                    open_flags: FOPEN_KEEP_CACHE | FOPEN_NOFLUSH,
+                    open_flags: ro_open_flags,
                     backing_id: 0,
                 };
                 out_buf.extend_from_slice(as_bytes(&out));
@@ -3033,9 +3332,16 @@ impl ArcFs {
                         seq_hits: AtomicU32::new(0),
                     }),
                 );
+                let ro_open_flags = if self.hot_policy.stream_direct.load(Ordering::Relaxed)
+                    && !self.writeback_enabled.load(Ordering::Relaxed)
+                {
+                    FOPEN_DIRECT_IO | FOPEN_NOFLUSH
+                } else {
+                    FOPEN_KEEP_CACHE | FOPEN_NOFLUSH
+                };
                 let out = FuseOpenOut {
                     fh,
-                    open_flags: FOPEN_KEEP_CACHE | FOPEN_NOFLUSH,
+                    open_flags: ro_open_flags,
                     backing_id: 0,
                 };
                 out_buf.extend_from_slice(as_bytes(&out));
@@ -3119,6 +3425,8 @@ impl ArcFs {
         };
 
         if is_trunc {
+            self.dir_prefetcher
+                .invalidate_hot_cached(ent.dev_val(), ent.ino_val());
             // Serialize truncate with hydrate_lock, flush writebuf FIRST, then re-fstat backing_fd so
             // buffered writes are NEVER missed and ftruncate(0) is NEVER skipped on 0->N dirty files!
             let _hguard = ent.hydrate_lock.lock();
@@ -3475,15 +3783,17 @@ impl ArcFs {
 
     fn op_read(
         &self,
-        _hdr: &FuseInHeader,
+        hdr: &FuseInHeader,
         body: &[u8],
         out_buf: &mut AlignedOutBuf,
-    ) -> (Result<(), i32>, &'static str) {
+        fuse_fd: RawFd,
+        splice_pipes: Option<&mut sys::SplicePipes>,
+    ) -> (Result<(), i32>, &'static str, bool) {
         let Some(r) = read_struct::<FuseReadIn>(body) else {
-            return (Err(libc::EINVAL), "meta");
+            return (Err(libc::EINVAL), "meta", false);
         };
         let Some(fh) = self.inodes.files.get(&r.fh).map(|v| v.clone()) else {
-            return (Err(libc::EBADF), "meta");
+            return (Err(libc::EBADF), "meta", false);
         };
 
         match &fh.kind {
@@ -3493,13 +3803,13 @@ impl ArcFs {
                     let end = off.saturating_add(r.size as usize).min(snapshot.len());
                     out_buf.extend_from_slice(&snapshot[off..end]);
                 }
-                (Ok(()), "ram")
+                (Ok(()), "ram", false)
             }
             FileHandleKind::Hot { fd, .. } => {
                 if let Some(ref ent) = fh.inode {
                     if ent.has_dirty_writebuf.load(Ordering::Acquire) {
                         if let Err(e) = self.flush_inode_writebuf(ent) {
-                            return (Err(e), "flash");
+                            return (Err(e), "flash", false);
                         }
                     }
                 }
@@ -3507,9 +3817,40 @@ impl ArcFs {
                 let raw_fd = fd.as_raw_fd();
                 self.maybe_advise_hot_seq_read(&fh, raw_fd, r.offset, r.size);
 
+                // Zero-copy splice fast path for large buffered hot reads (`>= 128 KiB`)
+                if fuse_fd > 0
+                    && r.size >= 128 * 1024
+                    && !sys::is_o_direct(fh.flags)
+                    && self.splice_read_enabled.load(Ordering::Relaxed)
+                {
+                    if let Some(pipes) = splice_pipes {
+                        match pipes.try_splice_read_reply(
+                            fuse_fd,
+                            raw_fd,
+                            r.offset,
+                            r.size as usize,
+                            hdr.unique,
+                        ) {
+                            sys::SpliceReadOutcome::Sent(n) => {
+                                self.metrics
+                                    .read_flash_bytes
+                                    .fetch_add(n as u64, Ordering::Relaxed);
+                                return (Ok(()), "flash", true);
+                            }
+                            sys::SpliceReadOutcome::Error(e) => {
+                                return (Err(e), "flash", false);
+                            }
+                            sys::SpliceReadOutcome::Eof => {}
+                            sys::SpliceReadOutcome::Unsupported => {
+                                self.splice_read_enabled.store(false, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+
                 let (ptr, cap) = match out_buf.try_spare_mut_ptr(r.size as usize) {
                     Ok(v) => v,
-                    Err(e) => return (Err(e), "flash"),
+                    Err(e) => return (Err(e), "flash", false),
                 };
                 let n = unsafe {
                     libc::pread(
@@ -3520,7 +3861,7 @@ impl ArcFs {
                     )
                 };
                 if n < 0 {
-                    return (Err(sys::last_errno()), "flash");
+                    return (Err(sys::last_errno()), "flash", false);
                 }
                 // Guard against reading a Hot handle whose inode was zero-copy stubbed via copy_file_range
                 if n == 0 {
@@ -3544,9 +3885,9 @@ impl ArcFs {
                                 ) {
                                     Ok((got, src)) => {
                                         let lbl = self.record_cold_read_metrics(got as u64, src);
-                                        (Ok(()), lbl)
+                                        (Ok(()), lbl, false)
                                     }
-                                    Err(e) => (Err(e), "s3"),
+                                    Err(e) => (Err(e), "s3", false),
                                 };
                             }
                         }
@@ -3556,7 +3897,7 @@ impl ArcFs {
                 self.metrics
                     .read_flash_bytes
                     .fetch_add(n as u64, Ordering::Relaxed);
-                (Ok(()), "flash")
+                (Ok(()), "flash", false)
             }
             FileHandleKind::HotLazyRead {
                 inode,
@@ -3564,12 +3905,12 @@ impl ArcFs {
             } => {
                 if inode.has_dirty_writebuf.load(Ordering::Acquire) {
                     if let Err(e) = self.flush_inode_writebuf(inode) {
-                        return (Err(e), "flash");
+                        return (Err(e), "flash", false);
                     }
                 }
                 self.throttle_read(r.size as u64);
                 let known_sz = inode.last_known_size.load(Ordering::Acquire);
-                if r.offset == 0 && known_sz > 0 && known_sz <= 262_144 {
+                if r.offset == 0 && known_sz > 0 && known_sz <= 131_072 {
                     if let Some(p_ent) = self.inodes.get(*parent_nodeid) {
                         let p_opath = p_ent.fd_guard();
                         self.dir_prefetcher.record_small_hot_read(
@@ -3580,16 +3921,65 @@ impl ArcFs {
                     }
                 }
 
+                // 3FS-style direct-serve L1 hot small-file prefetch cache (ctime-validated; 0 GPFS syscalls!)
+                if known_sz > 0 && known_sz <= 131_072 {
+                    let expected_ctime = inode.last_stat_ctime_ns.load(Ordering::Acquire);
+                    if let Some(got) = self.dir_prefetcher.try_copy_hot_cached(
+                        inode.dev_val(),
+                        inode.ino_val(),
+                        expected_ctime,
+                        r.offset,
+                        r.size as usize,
+                        out_buf,
+                    ) {
+                        self.metrics
+                            .read_flash_bytes
+                            .fetch_add(got as u64, Ordering::Relaxed);
+                        return (Ok(()), "flash", false);
+                    }
+                }
+
                 let fd_arc = match inode.get_or_open_ro_fd(self.s3.is_some()) {
                     Ok(f) => f,
-                    Err(e) => return (Err(e), "flash"),
+                    Err(e) => return (Err(e), "flash", false),
                 };
                 let raw_fd = fd_arc.as_raw_fd();
                 self.maybe_advise_hot_seq_read(&fh, raw_fd, r.offset, r.size);
 
+                // Zero-copy splice fast path for large buffered hot reads (`>= 128 KiB`)
+                if fuse_fd > 0
+                    && r.size >= 128 * 1024
+                    && !sys::is_o_direct(fh.flags)
+                    && self.splice_read_enabled.load(Ordering::Relaxed)
+                {
+                    if let Some(pipes) = splice_pipes {
+                        match pipes.try_splice_read_reply(
+                            fuse_fd,
+                            raw_fd,
+                            r.offset,
+                            r.size as usize,
+                            hdr.unique,
+                        ) {
+                            sys::SpliceReadOutcome::Sent(n) => {
+                                self.metrics
+                                    .read_flash_bytes
+                                    .fetch_add(n as u64, Ordering::Relaxed);
+                                return (Ok(()), "flash", true);
+                            }
+                            sys::SpliceReadOutcome::Error(e) => {
+                                return (Err(e), "flash", false);
+                            }
+                            sys::SpliceReadOutcome::Eof => {}
+                            sys::SpliceReadOutcome::Unsupported => {
+                                self.splice_read_enabled.store(false, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+
                 let (ptr, cap) = match out_buf.try_spare_mut_ptr(r.size as usize) {
                     Ok(v) => v,
-                    Err(e) => return (Err(e), "flash"),
+                    Err(e) => return (Err(e), "flash", false),
                 };
                 let n = unsafe {
                     libc::pread(
@@ -3600,7 +3990,7 @@ impl ArcFs {
                     )
                 };
                 if n < 0 {
-                    return (Err(sys::last_errno()), "flash");
+                    return (Err(sys::last_errno()), "flash", false);
                 }
                 // Guard against concurrent local/remote S3 tiering stubbing the file at ANY offset (< known_sz),
                 // not just offset == 0 (prevents silent premature EOF on seeked/chunked reads!)
@@ -3624,9 +4014,9 @@ impl ArcFs {
                             ) {
                                 Ok((got, src)) => {
                                     let lbl = self.record_cold_read_metrics(got as u64, src);
-                                    (Ok(()), lbl)
+                                    (Ok(()), lbl, false)
                                 }
-                                Err(e) => (Err(e), "s3"),
+                                Err(e) => (Err(e), "s3", false),
                             };
                         }
                     }
@@ -3635,7 +4025,7 @@ impl ArcFs {
                 self.metrics
                     .read_flash_bytes
                     .fetch_add(n as u64, Ordering::Relaxed);
-                (Ok(()), "flash")
+                (Ok(()), "flash", false)
             }
             FileHandleKind::ColdRead {
                 spec,
@@ -3655,9 +4045,9 @@ impl ArcFs {
                 ) {
                     Ok((got, src)) => {
                         let lbl = self.record_cold_read_metrics(got as u64, src);
-                        (Ok(()), lbl)
+                        (Ok(()), lbl, false)
                     }
-                    Err(e) => (Err(e), "s3"),
+                    Err(e) => (Err(e), "s3", false),
                 }
             }
         }
@@ -4582,6 +4972,144 @@ impl ArcFs {
         Ok(sz)
     }
 
+    fn op_write_with_inbuf(
+        &self,
+        hdr: &FuseInHeader,
+        in_buf: &mut crate::writebuf::MmapInBuf,
+        n: usize,
+        out_buf: &mut AlignedOutBuf,
+    ) -> Result<(), i32> {
+        let hdr_len = std::mem::size_of::<FuseInHeader>();
+        let write_in_len = std::mem::size_of::<FuseWriteIn>();
+        let req_slice = in_buf.request_slice(n);
+        if req_slice.len() < hdr_len + write_in_len {
+            return Err(libc::EINVAL);
+        }
+        let body = &req_slice[hdr_len..];
+        let w = read_struct::<FuseWriteIn>(body).ok_or(libc::EINVAL)?;
+        let write_len = (w.size as usize).min(body.len().saturating_sub(write_in_len));
+        let payload_off_in_req = hdr_len + write_in_len;
+
+        let fh = self
+            .inodes
+            .files
+            .get(&w.fh)
+            .map(|v| v.clone())
+            .ok_or(libc::EBADF)?;
+        let fd_arc = match fh.kind {
+            FileHandleKind::Hot { ref fd, .. } => fd,
+            _ => return Err(libc::EBADF),
+        };
+        let fd = fd_arc.as_raw_fd();
+        let ent = match fh.inode {
+            Some(ref e) => e.clone(),
+            None => self.inodes.get(fh.nodeid).ok_or(libc::ENOENT)?,
+        };
+        self.dir_prefetcher
+            .invalidate_hot_cached(ent.dev_val(), ent.ino_val());
+
+        if ent.has_tier.load(Ordering::Acquire) {
+            let _hguard = ent.hydrate_lock.lock();
+            let cur_efd = ent.fd_guard();
+            if let Ok(cur_st) = sys::fstat_empty_path(cur_efd.as_raw_fd()) {
+                if let Some(cur_spec) = self.detect_tier(cur_efd.as_raw_fd(), &cur_st) {
+                    self.hydrate_cold_inode_in_place_locked(&ent, &cur_spec, Some(fd))?;
+                }
+            }
+        }
+
+        let off_i64 = i64::try_from(w.offset).map_err(|_| libc::EFBIG)?;
+        let len_i64 = i64::try_from(write_len).map_err(|_| libc::EFBIG)?;
+        let end_pos = off_i64.checked_add(len_i64).ok_or(libc::EFBIG)?;
+        if end_pos > (16i64 << 40) {
+            return Err(libc::EFBIG);
+        }
+        let prev_sz = ent.last_known_size.load(Ordering::Acquire);
+        let growth = end_pos.saturating_sub(prev_sz).max(0);
+        if growth > 0 {
+            self.ensure_quota_ex(growth, 0, true)?;
+        }
+        self.throttle_write(write_len as u64);
+
+        let is_sync_handle = ((fh.flags as i32) & (libc::O_SYNC | libc::O_DSYNC)) != 0;
+        let kill_priv = (w.write_flags & FUSE_WRITE_KILL_SUIDGID) != 0
+            || (hdr.uid != 0 && (ent.cached_mode.load(Ordering::Relaxed) & 0o6000) != 0);
+        let sync_small_bypass = if ent.sync_write_hint.load(Ordering::Relaxed) {
+            if write_len <= 16384 {
+                true
+            } else {
+                ent.sync_write_hint.store(false, Ordering::Relaxed);
+                false
+            }
+        } else {
+            false
+        };
+
+        let written = if self.writebuf_enabled.load(Ordering::Relaxed)
+            && !fh.is_writable_passthrough
+            && !sys::is_o_direct(fh.flags)
+            && !is_sync_handle
+            && !kill_priv
+            && !sync_small_bypass
+        {
+            crate::writebuf::buffered_write_inbuf(
+                &ent.write_buf,
+                &ent.has_dirty_writebuf,
+                fd_arc,
+                off_i64,
+                in_buf,
+                payload_off_in_req,
+                write_len,
+            )?
+        } else {
+            if ent.has_dirty_writebuf.load(Ordering::Acquire) {
+                self.flush_inode_writebuf(&ent)?;
+            }
+            if kill_priv {
+                if let Ok(st) = sys::fstat_empty_path(fd) {
+                    let mut m = st.st_mode;
+                    m &= !libc::S_ISUID;
+                    if (m & libc::S_IXGRP) != 0 {
+                        m &= !libc::S_ISGID;
+                    }
+                    if m != st.st_mode {
+                        let _ = unsafe { libc::fchmod(fd, m) };
+                        ent.update_mode_gid(sys::mode_u32(m), st.st_gid);
+                    }
+                }
+            }
+            let data = &in_buf.request_slice(payload_off_in_req + write_len)[payload_off_in_req..];
+            let nw = unsafe {
+                libc::pwrite(
+                    fd,
+                    data.as_ptr() as *const libc::c_void,
+                    data.len(),
+                    off_i64 as libc::off_t,
+                )
+            };
+            if nw < 0 {
+                return Err(sys::last_errno());
+            }
+            nw as usize
+        };
+
+        let new_end = off_i64.saturating_add(written as i64);
+        let actual_growth = Self::advance_inode_size(&ent, new_end);
+        if actual_growth > 0 {
+            self.add_hot_size_delta(ent.is_trash(), actual_growth);
+        }
+        self.metrics
+            .write_bytes
+            .fetch_add(written as u64, Ordering::Relaxed);
+
+        let out = FuseWriteOut {
+            size: written as u32,
+            padding: 0,
+        };
+        out_buf.extend_from_slice(as_bytes(&out));
+        Ok(())
+    }
+
     fn op_write(
         &self,
         hdr: &FuseInHeader,
@@ -4608,6 +5136,8 @@ impl ArcFs {
             Some(ref e) => e.clone(),
             None => self.inodes.get(fh.nodeid).ok_or(libc::ENOENT)?,
         };
+        self.dir_prefetcher
+            .invalidate_hot_cached(ent.dev_val(), ent.ino_val());
 
         // Guard against writing to a Hot handle whose inode was zero-copy stubbed via copy_file_range:
         // hydrate IN-PLACE so `fd` stays bound to the live inode (never rename-replace out from under `fd`!).
@@ -4938,6 +5468,8 @@ impl ArcFs {
                                 && self.inodes.try_bump_lookup(&ent)
                             {
                                 let mode_u = sys::mode_u32(st.st_mode);
+                                ent.last_stat_ctime_ns
+                                    .store(crate::inode::stat_ctime_key(&st), Ordering::Release);
                                 ent.update_mode_gid(mode_u, st.st_gid);
                                 let is_zero_reg =
                                     (st.st_mode & libc::S_IFMT) == libc::S_IFREG && st.st_size == 0;
@@ -5027,6 +5559,8 @@ impl ArcFs {
                             tier: tier.clone(),
                             parent_name: Some((hdr.nodeid, sname.to_cstring())),
                         });
+                        ent.last_stat_ctime_ns
+                            .store(crate::inode::stat_ctime_key(&st), Ordering::Release);
                         ent.update_mode_gid(mode_u, st.st_gid);
                         if tier.is_some() || (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
                             self.inodes.track_special_parent(&ent, hdr.nodeid, &name);

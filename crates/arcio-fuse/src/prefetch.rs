@@ -1,24 +1,25 @@
-//! Reactive bounded sliding-window directory small-file prefetcher (`HotDirPrefetcher`).
+//! Reactive bounded sliding-window directory small-file prefetcher (`HotDirPrefetcher`) with
+//! ctime-validated bounded L1 direct-serve buffer.
 //!
-//! Why: When an AI DataLoader on Node B reads small files (`<= 256 KiB`) or cold `.tar` pack stubs
-//! written/tiered on Node A, 16 user threads are latency-bound by 16 sequential cross-node GPFS
-//! distributed token revocations (~9.5 ms RTT -> ~1,650 files/s Little's Law ceiling).
+//! Why: When an AI DataLoader on Node B reads hot small files (`<= 128 KiB`) written on Node A,
+//! 16 user threads are latency-bound by sequential cross-node GPFS distributed token revocations AND
+//! per-file `open + F_OFD_SETLK + pread + close` RPCs.
 //!
 //! Design:
 //! 1. **Zero-`fstatat` `getdents64` Scan (`< 0.3 ms`)**: Collects & sorts `DT_REG` names directly from
 //!    `getdents64` without blocking on thousands of serial `fstatat` RPCs.
 //! 2. **Bounded Sliding-Window Lookahead**: Prefetch cursor `next_idx` starts at `16` (ahead of initial
-//!    user threads) and never runs past `(user_hits * 3 + 96).min(names.len())`, ensuring:
-//!    - Reading 10 files in a 4,000-file directory prefetches at most ~126 files (zero runaway I/O).
-//!    - Reading all 2,000 files in `[F4]` keeps 32 prefetcher lanes 100-300 files ahead of the 16 user
-//!      threads and finishes *before* Epoch 1 ends (zero spillover into Epoch 2!).
-//! 3. **Dual Hot + Cold Stub Warming**:
-//!    - Hot regular files (`0 < size <= 256 KiB`): `pread`s payload into worker scratch buffer to warm
-//!      GPFS's local coherent `pagepool` + inode read token.
-//!    - Cold 0-byte stubs (`size == 0`): reads `user.arc.tier` xattr to warm GPFS's local inode + xattr
-//!      token cache ahead of `FUSE_LOOKUP`.
+//!    user threads) and never runs past `(user_hits * 3 + 96).min(names.len())`.
+//! 3. **Direct-Serve L1 Hot Small-File Buffer (`<= 32 MiB`, `5s` TTL, ctime-validated)**:
+//!    - Hot regular files (`0 < size <= 128 KiB`): `pread`s payload into a compact `Arc<[u8]>` entry
+//!      keyed by `(dev, ino)` with authoritative `ctime_ns`.
+//!    - On `HotLazyRead` `op_read`, if `InodeEntry::last_stat_ctime_ns` matches `entry.ctime_ns` and
+//!      the inode has no dirty `writebuf`, `ArcFs` serves directly from RAM with **0 GPFS `open`/
+//!      `F_OFD_SETLK`/`pread`/`close` syscalls** and immediately evicts the entry once fully read.
+//!    - All entries expire automatically after 5s so idle RSS returns to baseline (`~12 MiB`).
 
-use crate::inode::DirStream;
+use crate::abi::AlignedOutBuf;
+use crate::inode::{stat_ctime_key, DirStream};
 use crate::sys;
 use dashmap::DashMap;
 use parking_lot::{Condvar, Mutex};
@@ -27,13 +28,22 @@ use std::os::unix::io::{AsRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
-const MAX_SMALL_PREFETCH_BYTES: usize = 256 * 1024;
+const MAX_SMALL_PREFETCH_BYTES: usize = 128 * 1024;
+const MAX_HOT_CACHE_BYTES: usize = 32 * 1024 * 1024;
+const HOT_CACHE_TTL_MS: u64 = 5_000;
 const MAX_DIR_PREFETCH_FILES: usize = 4096;
 const PREFETCH_TRIGGER_HITS: usize = 4;
 const PREFETCH_COOLDOWN_MS: u64 = 20_000;
 const PREFETCH_WINDOW_MS: u64 = 10_000;
-const PREFETCH_LANES: usize = 32;
+const PREFETCH_LANES: usize = 16;
 const MAX_TRACKED_DIRS: usize = 4096;
+
+struct PrefetchedHotFile {
+    ctime_ns: u64,
+    size: u64,
+    inserted_ms: u64,
+    data: Arc<[u8]>,
+}
 
 struct DirPrefetchBatch {
     dir_opath: Arc<OwnedFd>,
@@ -56,6 +66,8 @@ struct GlobalPrefetchPool {
     origin: std::time::Instant,
     active_batches: Mutex<Vec<Arc<DirPrefetchBatch>>>,
     cv: Condvar,
+    hot_cache: DashMap<(u64, u64), PrefetchedHotFile>,
+    hot_cache_bytes: AtomicUsize,
 }
 
 static PREFETCH_POOL: OnceLock<Arc<GlobalPrefetchPool>> = OnceLock::new();
@@ -67,6 +79,8 @@ impl GlobalPrefetchPool {
                 origin: std::time::Instant::now(),
                 active_batches: Mutex::new(Vec::with_capacity(16)),
                 cv: Condvar::new(),
+                hot_cache: DashMap::with_shard_amount(32),
+                hot_cache_bytes: AtomicUsize::new(0),
             });
             for idx in 0..PREFETCH_LANES {
                 let p = pool.clone();
@@ -75,6 +89,11 @@ impl GlobalPrefetchPool {
                     .stack_size(384 * 1024)
                     .spawn(move || p.worker_loop());
             }
+            let p_reap = pool.clone();
+            let _ = std::thread::Builder::new()
+                .name("arcio-pf-reap".into())
+                .stack_size(256 * 1024)
+                .spawn(move || p_reap.reaper_loop());
             pool
         })
     }
@@ -82,6 +101,118 @@ impl GlobalPrefetchPool {
     #[inline]
     fn now_ms(&self) -> u64 {
         self.origin.elapsed().as_millis() as u64
+    }
+
+    fn sub_cache_bytes(&self, bytes: usize) {
+        let mut cur = self.hot_cache_bytes.load(Ordering::Relaxed);
+        loop {
+            let next = cur.saturating_sub(bytes);
+            match self.hot_cache_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(v) => cur = v,
+            }
+        }
+    }
+
+    fn insert_hot_cached(&self, dev: u64, ino: u64, ctime_ns: u64, payload: &[u8]) {
+        if ctime_ns == 0 || payload.is_empty() || payload.len() > MAX_SMALL_PREFETCH_BYTES {
+            return;
+        }
+        let sz = payload.len();
+        if self.hot_cache_bytes.load(Ordering::Relaxed) + sz > MAX_HOT_CACHE_BYTES {
+            return;
+        }
+        let now_ms = self.now_ms();
+        let arc_data: Arc<[u8]> = Arc::from(payload);
+        let prev = self.hot_cache.insert(
+            (dev, ino),
+            PrefetchedHotFile {
+                ctime_ns,
+                size: sz as u64,
+                inserted_ms: now_ms,
+                data: arc_data,
+            },
+        );
+        if let Some(old) = prev {
+            self.sub_cache_bytes(old.data.len());
+        }
+        self.hot_cache_bytes.fetch_add(sz, Ordering::AcqRel);
+    }
+
+    fn try_copy_hot_cached(
+        &self,
+        dev: u64,
+        ino: u64,
+        expected_ctime_ns: u64,
+        offset: u64,
+        want_len: usize,
+        out_buf: &mut AlignedOutBuf,
+    ) -> Option<usize> {
+        if expected_ctime_ns == 0 || self.hot_cache_bytes.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        let now_ms = self.now_ms();
+        let (copied, should_remove) = {
+            let entry = self.hot_cache.get(&(dev, ino))?;
+            if entry.ctime_ns != expected_ctime_ns
+                || now_ms.saturating_sub(entry.inserted_ms) > HOT_CACHE_TTL_MS
+            {
+                (None, true)
+            } else {
+                let off = usize::try_from(offset).ok()?;
+                if off >= entry.data.len() {
+                    (Some(0), true)
+                } else {
+                    let end = off.saturating_add(want_len).min(entry.data.len());
+                    out_buf.extend_from_slice(&entry.data[off..end]);
+                    let n = end - off;
+                    // One-shot consume: remove immediately once tail of small file is read!
+                    let fully_consumed = (end as u64) >= entry.size;
+                    (Some(n), fully_consumed)
+                }
+            }
+        };
+        if should_remove {
+            if let Some((_, removed)) = self.hot_cache.remove(&(dev, ino)) {
+                self.sub_cache_bytes(removed.data.len());
+            }
+        }
+        copied
+    }
+
+    fn invalidate_hot_cached(&self, dev: u64, ino: u64) {
+        if self.hot_cache_bytes.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        if let Some((_, removed)) = self.hot_cache.remove(&(dev, ino)) {
+            self.sub_cache_bytes(removed.data.len());
+        }
+    }
+
+    fn reaper_loop(&self) {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            if self.hot_cache_bytes.load(Ordering::Relaxed) == 0 {
+                continue;
+            }
+            let now_ms = self.now_ms();
+            let mut stale_keys = Vec::new();
+            for item in self.hot_cache.iter() {
+                if now_ms.saturating_sub(item.value().inserted_ms) > HOT_CACHE_TTL_MS {
+                    stale_keys.push(*item.key());
+                }
+            }
+            for k in stale_keys {
+                if let Some((_, removed)) = self.hot_cache.remove(&k) {
+                    self.sub_cache_bytes(removed.data.len());
+                }
+            }
+        }
     }
 
     fn prune_locked(batches: &mut Vec<Arc<DirPrefetchBatch>>, now_ms: u64) {
@@ -158,7 +289,6 @@ impl GlobalPrefetchPool {
     fn worker_loop(&self) {
         let mut scratch = vec![0u8; MAX_SMALL_PREFETCH_BYTES];
         loop {
-            // Claim and Condvar wait under the SAME MutexGuard (eliminates lost-wakeup race!)
             let item = {
                 let mut g = self.active_batches.lock();
                 loop {
@@ -169,7 +299,6 @@ impl GlobalPrefetchPool {
                     if g.is_empty() {
                         self.cv.wait(&mut g);
                     } else {
-                        // Wake periodically to expire idle batches and release their directory FDs
                         let _ = self
                             .cv
                             .wait_for(&mut g, std::time::Duration::from_millis(2000));
@@ -178,7 +307,6 @@ impl GlobalPrefetchPool {
             };
 
             let (dir_opath, cname) = item;
-            // O_NONBLOCK prevents hanging forever if a FIFO is encountered (DT_UNKNOWN or raced rename)
             let Ok(fd) = sys::openat2_no_symlinks_owned(
                 dir_opath.as_raw_fd(),
                 &cname,
@@ -200,9 +328,27 @@ impl GlobalPrefetchPool {
                 let _ = sys::getxattr_fd(raw_fd, c"user.arc.tier");
             } else if sz > 0 && (sz as usize) <= MAX_SMALL_PREFETCH_BYTES {
                 let want = sz as usize;
-                let _ = unsafe {
-                    libc::pread(raw_fd, scratch.as_mut_ptr() as *mut libc::c_void, want, 0)
-                };
+                let mut off = 0usize;
+                while off < want {
+                    let n = unsafe {
+                        libc::pread(
+                            raw_fd,
+                            scratch[off..want].as_mut_ptr() as *mut libc::c_void,
+                            want - off,
+                            off as libc::off_t,
+                        )
+                    };
+                    if n <= 0 {
+                        break;
+                    }
+                    off += n as usize;
+                }
+                if off == want {
+                    let dev = sys::stat_dev(&st);
+                    let ino = sys::stat_ino(&st);
+                    let ctime = stat_ctime_key(&st);
+                    self.insert_hot_cached(dev, ino, ctime, &scratch[..want]);
+                }
             }
         }
     }
@@ -237,6 +383,35 @@ impl HotDirPrefetcher {
             enabled,
             origin: std::time::Instant::now(),
             dirs: Arc::new(DashMap::new()),
+        }
+    }
+
+    #[inline]
+    pub fn try_copy_hot_cached(
+        &self,
+        dev: u64,
+        ino: u64,
+        expected_ctime_ns: u64,
+        offset: u64,
+        want_len: usize,
+        out_buf: &mut AlignedOutBuf,
+    ) -> Option<usize> {
+        if !self.enabled {
+            return None;
+        }
+        let pool = PREFETCH_POOL.get()?;
+        pool.try_copy_hot_cached(dev, ino, expected_ctime_ns, offset, want_len, out_buf)
+    }
+
+    #[inline]
+    pub fn invalidate_hot_cached(&self, dev: u64, ino: u64) {
+        if !self.enabled {
+            return;
+        }
+        if let Some(pool) = PREFETCH_POOL.get() {
+            if pool.hot_cache_bytes.load(Ordering::Relaxed) > 0 {
+                pool.invalidate_hot_cached(dev, ino);
+            }
         }
     }
 
@@ -317,7 +492,6 @@ impl HotDirPrefetcher {
             let dir_fd = parent_opath.clone();
             let key = (parent_dev, parent_ino);
             let dirs_c = self.dirs.clone();
-            // Fast getdents64 scan (< 0.3 ms; ZERO fstatat calls!) on a lightweight helper thread
             let _ = std::thread::Builder::new()
                 .name("arcio-pf-scan".into())
                 .stack_size(256 * 1024)

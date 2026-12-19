@@ -81,6 +81,8 @@ pub struct InodeEntry {
     pub last_known_size: AtomicI64,
     /// Cached ctime key (`sec * 1e9 + nsec`, non-zero when valid) allowing 0-getxattr cold stub re-lookups
     pub cached_ctime_ns: AtomicU64,
+    /// Last authoritative stat ctime observed from backing FS (validates hot small-file prefetch L1 cache)
+    pub last_stat_ctime_ns: AtomicU64,
     /// Per-inode serialization lock for cold hydration / truncation / tiering transitions
     pub hydrate_lock: Mutex<()>,
     /// Cached st_mode & st_gid (avoids extra parent fstat on create/mkdir/mknod/symlink)
@@ -92,7 +94,7 @@ pub struct InodeEntry {
     pub open_state: AtomicU32,
     pub cached_ro_fd: Mutex<Option<(Arc<OwnedFd>, bool)>>,
     /// Optional userspace coalescing write-behind buffer (`None` on idle / read-only inodes = 0 extra RAM)
-    pub write_buf: Mutex<Option<Box<crate::writebuf::InodeWriteBuf>>>,
+    pub write_buf: Arc<crate::writebuf::WriteBufSlot>,
     /// Cached cold tier spec (None = hot file; Some = cold stub)
     pub tier: RwLock<Option<TierSpec>>,
     /// Cached last known (parent_nodeid, name) for symlink utimensat / hydration rename
@@ -842,13 +844,14 @@ impl InodeTable {
             sync_write_hint: AtomicBool::new(false),
             last_known_size: AtomicI64::new(0),
             cached_ctime_ns: AtomicU64::new(0),
+            last_stat_ctime_ns: AtomicU64::new(0),
             hydrate_lock: Mutex::new(()),
             cached_mode: AtomicU32::new(0),
             cached_gid: AtomicU32::new(0),
             open_lazy_readers: AtomicU32::new(0),
             open_state: AtomicU32::new(0),
             cached_ro_fd: Mutex::new(None),
-            write_buf: Mutex::new(None),
+            write_buf: Arc::new(crate::writebuf::WriteBufSlot::new()),
             tier: RwLock::new(None),
             parent_name: RwLock::new(None),
         });
@@ -870,13 +873,14 @@ impl InodeTable {
             sync_write_hint: AtomicBool::new(false),
             last_known_size: AtomicI64::new(0),
             cached_ctime_ns: AtomicU64::new(0),
+            last_stat_ctime_ns: AtomicU64::new(0),
             hydrate_lock: Mutex::new(()),
             cached_mode: AtomicU32::new(0),
             cached_gid: AtomicU32::new(0),
             open_lazy_readers: AtomicU32::new(0),
             open_state: AtomicU32::new(0),
             cached_ro_fd: Mutex::new(None),
-            write_buf: Mutex::new(None),
+            write_buf: Arc::new(crate::writebuf::WriteBufSlot::new()),
             tier: RwLock::new(None),
             parent_name: RwLock::new(None),
         });
@@ -1103,13 +1107,14 @@ impl InodeTable {
             sync_write_hint: AtomicBool::new(false),
             last_known_size: AtomicI64::new(spec.size),
             cached_ctime_ns: AtomicU64::new(spec.ctime_ns),
+            last_stat_ctime_ns: AtomicU64::new(spec.ctime_ns),
             hydrate_lock: Mutex::new(()),
             cached_mode: AtomicU32::new(0),
             cached_gid: AtomicU32::new(0),
             open_lazy_readers: AtomicU32::new(0),
             open_state: AtomicU32::new(0),
             cached_ro_fd: Mutex::new(None),
-            write_buf: Mutex::new(None),
+            write_buf: Arc::new(crate::writebuf::WriteBufSlot::new()),
             tier: RwLock::new(spec.tier),
             parent_name: RwLock::new(spec.parent_name),
         });
@@ -1541,13 +1546,14 @@ impl InodeTable {
                     sync_write_hint: AtomicBool::new(false),
                     last_known_size: AtomicI64::new(init_size),
                     cached_ctime_ns: AtomicU64::new(0),
+                    last_stat_ctime_ns: AtomicU64::new(0),
                     hydrate_lock: Mutex::new(()),
                     cached_mode: AtomicU32::new(crate::sys::mode_u32(st.st_mode)),
                     cached_gid: AtomicU32::new(st.st_gid),
                     open_lazy_readers: AtomicU32::new(0),
                     open_state: AtomicU32::new(init_open_state),
                     cached_ro_fd: Mutex::new(restored_ro_fd),
-                    write_buf: Mutex::new(None),
+                    write_buf: Arc::new(crate::writebuf::WriteBufSlot::new()),
                     tier: RwLock::new(rec.tier.clone()),
                     parent_name: RwLock::new(parent_name),
                 });

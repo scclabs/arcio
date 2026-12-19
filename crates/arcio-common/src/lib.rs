@@ -3,6 +3,7 @@ pub mod bloom;
 pub mod paths;
 pub mod qos;
 pub mod slot;
+pub mod uring;
 pub mod volume;
 pub mod xattr;
 
@@ -17,6 +18,7 @@ pub use slot::{
     read_node_slot_frame, ClusterSummary, NodeSlotFrameHeader, NodeSlotWriter, PvcStatDelta,
     PvcSummaryEntry,
 };
+pub use uring::{uring_or_pread_exact, uring_or_pwrite_all, UringRing, UringRwOp};
 pub use volume::{
     parse_duration_secs, parse_k8s_quantity, render_path_pattern, VolumeMeta, VolumePolicy,
 };

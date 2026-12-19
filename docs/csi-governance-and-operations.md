@@ -39,6 +39,8 @@ ArcIO 编译为单一轻量 Rust 二进制 `arcd`（辅以运维工具 `arcctl`�
 | `readBw` | `"0"` | StorageClass 级默认读带宽上限（支持 K8s 容量单位，如 `4Gi`） |
 | `writeBw` | `"0"` | StorageClass 级默认写带宽上限（支持 K8s 容量单位，如 `1Gi`） |
 | `dataIops` | `"0"` | StorageClass 级默认数据读写总 IOPS 上限（`0` 表示不限制） |
+| `ioProfile` | `"default"` | I/O 策略档位：`default`（自动对 `O_WRONLY` 开启 FUSE `FOPEN_DIRECT_IO` 并完整保留 `O_RDWR` `mmap` 兼容）；`stream-direct`（对 `O_RDWR` 流式读写亦启用 `FOPEN_DIRECT_IO`，适合高吞吐 Checkpoint 卷） |
+| `writebackCache` | `"false"` | 是否按卷开启内核 `FUSE_WRITEBACK_CACHE`（仅在挂载生效，需避免与原生 `O_DIRECT` 混用） |
 
 #### PVC 在线动态注解（支持运行中 `kubectl annotate` 热更新，4 秒内收敛；按安全最小权限原则仅允许向 StorageClass 基线之下收紧，不允许租户借注解突破集群配额或关闭限流）
 
@@ -54,6 +56,8 @@ ArcIO 编译为单一轻量 Rust 二进制 `arcd`（辅以运维工具 `arcctl`�
 | `arcio.io/trash-days` | `"3"` | 在不超过 StorageClass `trashDays` 的前提下缩短文件级回收站保留天数（设为 `"0"` 关闭） |
 | `arcio.io/trash-min-age` | `"30s"` | 调整该 PVC 的短命临时文件过滤阈值（上限钳制为 `24h`） |
 | `arcio.io/warmup-paths` | `"train,val"` | Pod 挂载就绪时自动触发后台异步并发预热的子目录相对路径列表 |
+| `arcio.io/io-profile` | `"stream-direct"` | 在线热切换该 PVC 的 FUSE I/O 档位（`default` \| `stream-direct`）；`stream-direct` 对 `O_RDWR` 流式读写启用 `FOPEN_DIRECT_IO`（注意 Linux 5.15 下该档位不支持 `mmap(MAP_SHARED)`） |
+| `arcio.io/writeback-cache` | `"true"` | 按卷声明挂载时开启内核 `FUSE_WRITEBACK_CACHE`（默认 `false`） |
 
 ### 1.3 平滑迁移与跨团队共享套件（取代 JuiceFS 割接利器）
 
@@ -148,7 +152,8 @@ sequenceDiagram
 
 ### 5.1 容器内零依赖自查面板与 `arcctl trace` 在线排障（对标 `juicefs stats / profile`）
 
-* **容器内 `cat /.arc_stats` 免工具透视**：无需在精简训练镜像中安装 `getfattr` 或请求管理员查监控，业务用户在容器内直接 `cat /mnt/data/.arc_stats` 即可查看当前 PVC 的三元配额余量、各存储层（`flash / ram_pack / nvme_l2 / s3`）实时命中率、当前生效的 QoS 限额与**累计被限流等待秒数**，以及后台 `warmup` 实时进度百分比。
+* **容器内 `cat /.arc_stats` 免工具透视**：无需在精简训练镜像中安装 `getfattr` 或请求管理员查监控，业务用户在容器内直接 `cat /mnt/data/.arc_stats` 即可查看当前 PVC 的三元配额余量、各存储层（`flash / ram_pack / nvme_l2 / s3`）实时命中率、当前生效的 QoS 限额与**累计被限流等待秒数**、引擎开关（`io_profile` / `wronly_direct_io` / `writeback_cache` / `usrbio_active`），以及后台 `warmup` 实时进度百分比。
+* **USRBIO 共享内存高速通道与基准工具（`arcctl bench-usrbio`）**：业务容器内可通过挂载点隐藏虚拟 Socket `<mountpoint>/.arc_usrbio` 接入零 FUSE 共享内存环形队列（`io_uring` 批量提交），并可直接执行 `arcctl bench-usrbio --mount /mnt/data --mode write --size-mb 6144 --bs-kb 1024 --qd 8 --fsync true` 压测验证节点通道吞吐与尾延迟。
 * **按需开启的零开销慢请求抓包（`arcctl trace`）**：日常运行时采样开关关闭（`0` 性能开销）；当需要定位训练 DataLoader 卡顿时，在对应节点容器内执行 `arcctl trace --vol-id <vol_id> --slow-ms 10`（或使用 `--query` 只读抓取快照、`--disable` 关闭）即可动态开启内存环形采样，实时输出该 PVC 上耗时超过阈值的慢请求明细。
 
 ### 5.2 Prometheus 实时监控指标字典

@@ -1,5 +1,6 @@
 pub mod cache;
 pub mod client;
+pub mod nvme_ring;
 pub mod tar_pack;
 
 pub use cache::{
