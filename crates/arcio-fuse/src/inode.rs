@@ -229,11 +229,12 @@ pub enum FileHandleKind {
         inode: Arc<InodeEntry>,
         parent_nodeid: u64,
     },
-    /// Cold stub opened read-only (holds ref-counted backing `O_PATH` fd)
+    /// Cold stub opened read-only (holds ref-counted backing `O_PATH` fd + precomputed S3 key)
     ColdRead {
         spec: TierSpec,
         parent_ino: u64,
         backing_opath: Arc<OwnedFd>,
+        s3_key: Option<Arc<str>>,
     },
     /// Virtual `/.arc_stats` live snapshot
     VirtualStats { snapshot: Vec<u8> },

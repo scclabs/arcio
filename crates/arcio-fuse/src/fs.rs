@@ -2516,6 +2516,21 @@ impl ArcFs {
         (open_flags, 0, false)
     }
 
+    fn precompute_cold_s3_key(&self, spec: &TierSpec) -> Option<Arc<str>> {
+        let s3 = self.s3.as_ref()?;
+        match spec {
+            TierSpec::Large { blob_id, .. } => s3
+                .volume_large_key(self.storage_id(), blob_id)
+                .ok()
+                .map(Arc::<str>::from),
+            TierSpec::Pack { pack_id, .. } => s3
+                .volume_pack_key(self.storage_id(), pack_id)
+                .ok()
+                .map(Arc::<str>::from),
+            TierSpec::External { .. } => None,
+        }
+    }
+
     fn op_open(
         &self,
         hdr: &FuseInHeader,
@@ -2574,6 +2589,7 @@ impl ArcFs {
                     .and_then(|(pid, _)| self.inodes.get(*pid).map(|p| p.ino_val()))
                     .unwrap_or(1);
                 let efd = ent.fd_guard();
+                let s3_key = self.precompute_cold_s3_key(&spec);
                 let fh = self.inodes.alloc_fh();
                 self.inodes.files.insert(
                     fh,
@@ -2586,6 +2602,7 @@ impl ArcFs {
                             spec,
                             parent_ino,
                             backing_opath: efd,
+                            s3_key,
                         },
                         is_writable_passthrough: false,
                         backing_id: None,
@@ -2682,6 +2699,7 @@ impl ArcFs {
                     .as_ref()
                     .and_then(|(pid, _)| self.inodes.get(*pid).map(|p| p.ino_val()))
                     .unwrap_or(1);
+                let s3_key = self.precompute_cold_s3_key(&spec);
                 let fh = self.inodes.alloc_fh();
                 self.inodes.files.insert(
                     fh,
@@ -2694,6 +2712,7 @@ impl ArcFs {
                             spec,
                             parent_ino,
                             backing_opath: efd,
+                            s3_key,
                         },
                         is_writable_passthrough: false,
                         backing_id: None,
@@ -3109,6 +3128,8 @@ impl ArcFs {
                                 return match self.read_cold_into_outbuf(
                                     &spec,
                                     p_ino,
+                                    None,
+                                    Some(&fh),
                                     r.offset,
                                     r.size as u64,
                                     out_buf,
@@ -3187,6 +3208,8 @@ impl ArcFs {
                             return match self.read_cold_into_outbuf(
                                 &spec,
                                 p_ino,
+                                None,
+                                Some(&fh),
                                 r.offset,
                                 r.size as u64,
                                 out_buf,
@@ -3207,12 +3230,17 @@ impl ArcFs {
                 (Ok(()), "flash")
             }
             FileHandleKind::ColdRead {
-                spec, parent_ino, ..
+                spec,
+                parent_ino,
+                s3_key,
+                ..
             } => {
                 self.throttle_read(r.size as u64);
                 match self.read_cold_into_outbuf(
                     spec,
                     *parent_ino,
+                    s3_key.as_ref(),
+                    Some(&fh),
                     r.offset,
                     r.size as u64,
                     out_buf,
@@ -3246,11 +3274,14 @@ impl ArcFs {
     }
 
     /// Zero-allocation cold read path writing directly into `out_buf` (with coalesced `.tar` pack prefetch
-    /// and `8 x 4 MiB` sliding-window `COLD_LARGE` chunk prefetch).
+    /// and demand-first progressive `8 MiB` slab streaming + bounded concurrency prefetch for `COLD_LARGE`).
+    #[allow(clippy::too_many_arguments)]
     fn read_cold_into_outbuf(
         &self,
         spec: &TierSpec,
         parent_ino: u64,
+        precomputed_s3_key: Option<&Arc<str>>,
+        fh_opt: Option<&FileHandle>,
         offset: u64,
         size: u64,
         out_buf: &mut AlignedOutBuf,
@@ -3270,15 +3301,22 @@ impl ArcFs {
             TierSpec::Pack {
                 pack_id, off, len, ..
             } => {
-                let s3_key = s3
-                    .volume_pack_key(self.storage_id(), pack_id)
-                    .map_err(|_| libc::EINVAL)?;
+                let owned_key;
+                let s3_key: &str = match precomputed_s3_key {
+                    Some(k) => k.as_ref(),
+                    None => {
+                        owned_key = s3
+                            .volume_pack_key(self.storage_id(), pack_id)
+                            .map_err(|_| libc::EINVAL)?;
+                        owned_key.as_str()
+                    }
+                };
                 let abs_off = off.checked_add(offset).ok_or(libc::EOVERFLOW)?;
                 let clamped = to_read.min(len.saturating_sub(offset)) as usize;
                 let (dst_ptr, _) = out_buf.try_spare_mut_ptr(clamped)?;
                 let dst_slice = unsafe { std::slice::from_raw_parts_mut(dst_ptr, clamped) };
 
-                if let Some((got, src)) = self.cache.copy_slice_into(&s3_key, abs_off, dst_slice) {
+                if let Some((got, src)) = self.cache.copy_slice_into(s3_key, abs_off, dst_slice) {
                     out_buf.advance(got);
                     (got, src)
                 } else {
@@ -3287,18 +3325,17 @@ impl ArcFs {
                             &self.rt,
                             s3.clone(),
                             self.vol_id.clone(),
-                            s3_key.clone(),
+                            s3_key.to_string(),
                         );
                         // Coalesce onto the in-flight striped 64 MiB pack download instead of hammering S3 with small GETs!
                         self.rt.block_on(
                             self.cache
-                                .wait_inflight(&s3_key, Duration::from_millis(3500)),
+                                .wait_inflight(s3_key, Duration::from_millis(3500)),
                         );
                         if let Some((got, src)) =
-                            self.cache.copy_slice_into(&s3_key, abs_off, dst_slice)
+                            self.cache.copy_slice_into(s3_key, abs_off, dst_slice)
                         {
                             out_buf.advance(got);
-                            // Verify XXH3 below before returning!
                             let written = got;
                             if offset == 0 && written as u64 == total {
                                 if let Some(expected) = spec.xxh3() {
@@ -3307,7 +3344,7 @@ impl ArcFs {
                                     if expected != 0
                                         && xxhash_rust::xxh3::xxh3_64(payload) != expected
                                     {
-                                        self.cache.evict_key(&s3_key);
+                                        self.cache.evict_key(s3_key);
                                         out_buf.truncate(start_out_len);
                                         return Err(libc::EIO);
                                     }
@@ -3318,7 +3355,7 @@ impl ArcFs {
                     }
                     let data = self
                         .rt
-                        .block_on(s3.get_range(&self.vol_id, &s3_key, abs_off, clamped as u64))
+                        .block_on(s3.get_range(&self.vol_id, s3_key, abs_off, clamped as u64))
                         .map_err(|e| {
                             tracing::error!(
                                 vol_id = %self.vol_id,
@@ -3333,9 +3370,32 @@ impl ArcFs {
                 }
             }
             TierSpec::Large { blob_id, .. } => {
-                let s3_key = s3
-                    .volume_large_key(self.storage_id(), blob_id)
-                    .map_err(|_| libc::EINVAL)?;
+                let s3_key: Arc<str> = match precomputed_s3_key {
+                    Some(k) => k.clone(),
+                    None => Arc::from(
+                        s3.volume_large_key(self.storage_id(), blob_id)
+                            .map_err(|_| libc::EINVAL)?,
+                    ),
+                };
+
+                // Async-readahead-aware sequential stream detector (handles concurrent out-of-order FUSE_ASYNC_READs)
+                let (is_seq, seq_hits) = if let Some(fh) = fh_opt {
+                    let next_end = offset.saturating_add(to_read);
+                    let prev_end = fh.last_read_end.swap(next_end, Ordering::Relaxed);
+                    let near_seq = offset == 0
+                        || (prev_end != u64::MAX
+                            && offset <= prev_end.saturating_add(32 * 1024 * 1024)
+                            && next_end.saturating_add(32 * 1024 * 1024) >= prev_end);
+                    if near_seq {
+                        let hits = fh.seq_hits.fetch_add(1, Ordering::Relaxed) + 1;
+                        (true, hits)
+                    } else {
+                        fh.seq_hits.store(0, Ordering::Relaxed);
+                        (false, 0)
+                    }
+                } else {
+                    (offset == 0, 1)
+                };
                 let mut cur_pos = offset;
                 let end_pos = offset + to_read;
                 let mut dominant_src = ColdReadSource::RamPack;
@@ -3343,104 +3403,82 @@ impl ArcFs {
 
                 while cur_pos < end_pos {
                     let chunk_idx = cur_pos / LARGE_COLD_CHUNK_BYTES;
-                    let in_chunk_off = cur_pos % LARGE_COLD_CHUNK_BYTES;
-                    let chunk_avail = LARGE_COLD_CHUNK_BYTES - in_chunk_off;
+                    let in_chunk_off = (cur_pos % LARGE_COLD_CHUNK_BYTES) as usize;
+                    let chunk_avail = LARGE_COLD_CHUNK_BYTES - (in_chunk_off as u64);
                     let step = ((end_pos - cur_pos).min(chunk_avail)) as usize;
-                    let chunk_key = format!("{}#c{}", s3_key, chunk_idx);
 
-                    // Spawn 112 MiB (14 x 8 MiB) async sliding-window lookahead ahead of sequential reads!
-                    if total > LARGE_COLD_CHUNK_BYTES {
-                        let next_probe = format!("{}#c{}", s3_key, chunk_idx + 1);
-                        if in_chunk_off == 0
-                            || (!self.cache.is_cached_in_ram(&next_probe)
-                                && !self.cache.is_cached_on_nvme(&next_probe))
-                        {
-                            self.cache.spawn_large_window_prefetch(
-                                &self.rt,
-                                s3,
-                                &self.vol_id,
-                                &s3_key,
-                                chunk_idx + 1,
-                                LARGE_PREFETCH_WINDOW_CHUNKS,
-                                total,
-                            );
-                        }
-                    }
-
-                    let (dst_ptr, _) = out_buf.try_spare_mut_ptr(step)?;
-                    let dst_slice = unsafe { std::slice::from_raw_parts_mut(dst_ptr, step) };
-                    if let Some((got, src)) =
-                        self.cache
-                            .copy_slice_into(&chunk_key, in_chunk_off, dst_slice)
+                    // 1. DEMAND-FIRST: grab cached/streaming slot or start progressive S3 fetch for `chunk_idx` FIRST
+                    //    (never queued behind background prefetches!)
+                    let (slot, src) = if let Some(existing) =
+                        self.cache.get_large_slot(&s3_key, chunk_idx)
                     {
-                        if got == 0 {
-                            self.cache.evict_key(&chunk_key);
-                            out_buf.truncate(start_out_len);
-                            return Err(libc::EIO);
-                        }
-                        out_buf.advance(got);
-                        total_copied += got;
-                        cur_pos += got as u64;
-                        if src == ColdReadSource::S3 {
-                            dominant_src = ColdReadSource::S3;
-                        } else if src == ColdReadSource::NvmeL2
-                            && dominant_src == ColdReadSource::RamPack
-                        {
-                            dominant_src = ColdReadSource::NvmeL2;
-                        }
+                        (existing, ColdReadSource::RamPack)
                     } else {
-                        let (fetched_key, src) = self
-                            .rt
-                            .block_on(self.cache.get_or_fetch_large_chunk(
+                        self.cache
+                            .start_or_get_large_slot(
+                                &self.rt,
                                 s3,
                                 &self.vol_id,
                                 &s3_key,
                                 chunk_idx,
                                 total,
-                            ))
+                            )
                             .map_err(|e| {
                                 tracing::error!(
                                     vol_id = %self.vol_id,
                                     key = %s3_key,
                                     error = %e,
-                                    "cold large S3 chunk fetch failed"
+                                    "cold large S3 chunk start failed"
                                 );
                                 libc::EIO
-                            })?;
-                        if src == ColdReadSource::S3 {
-                            dominant_src = ColdReadSource::S3;
-                        } else if src == ColdReadSource::NvmeL2
-                            && dominant_src == ColdReadSource::RamPack
-                        {
-                            dominant_src = ColdReadSource::NvmeL2;
-                        }
-                        if let Some((got, _)) =
-                            self.cache
-                                .copy_slice_into(&fetched_key, in_chunk_off, dst_slice)
-                        {
-                            if got == 0 {
-                                self.cache.evict_key(&fetched_key);
-                                out_buf.truncate(start_out_len);
-                                return Err(libc::EIO);
-                            }
-                            out_buf.advance(got);
-                            total_copied += got;
-                            cur_pos += got as u64;
-                        } else {
-                            let data = self
-                                .rt
-                                .block_on(s3.get_range(&self.vol_id, &s3_key, cur_pos, step as u64))
-                                .map_err(|_| libc::EIO)?;
-                            if data.is_empty() {
-                                out_buf.truncate(start_out_len);
-                                return Err(libc::EIO);
-                            }
-                            out_buf.extend_from_slice(&data);
-                            total_copied += data.len();
-                            cur_pos += data.len() as u64;
-                            dominant_src = ColdReadSource::S3;
-                        }
+                            })?
+                    };
+
+                    if src == ColdReadSource::S3 {
+                        dominant_src = ColdReadSource::S3;
+                    } else if src == ColdReadSource::NvmeL2
+                        && dominant_src == ColdReadSource::RamPack
+                    {
+                        dominant_src = ColdReadSource::NvmeL2;
                     }
+
+                    // 2. THEN spawn bounded concurrency lookahead (`3 -> 6` x 8 MiB chunks ahead)
+                    if is_seq && total > LARGE_COLD_CHUNK_BYTES {
+                        let window = if seq_hits < 4 {
+                            3
+                        } else {
+                            LARGE_PREFETCH_WINDOW_CHUNKS
+                        };
+                        self.cache.spawn_large_window_prefetch(
+                            &self.rt,
+                            s3,
+                            &self.vol_id,
+                            &s3_key,
+                            chunk_idx + 1,
+                            window,
+                            total,
+                        );
+                    }
+
+                    // 3. Progressively copy `[in_chunk_off .. in_chunk_off + step]` directly into `AlignedOutBuf`
+                    //    as soon as those bytes arrive in the pre-faulted slab (zero `rt.block_on` overhead!)
+                    let (dst_ptr, _) = out_buf.try_spare_mut_ptr(step)?;
+                    let dst_slice = unsafe { std::slice::from_raw_parts_mut(dst_ptr, step) };
+                    let (got, just_consumed) = slot.read_into_blocking(
+                        in_chunk_off,
+                        dst_slice,
+                        self.cache.now_ms(),
+                        Duration::from_secs(60),
+                    )?;
+                    if just_consumed {
+                        self.cache.mark_large_chunk_consumed(&s3_key, chunk_idx);
+                    }
+                    if got == 0 {
+                        break;
+                    }
+                    out_buf.advance(got);
+                    total_copied += got;
+                    cur_pos += got as u64;
                 }
                 (total_copied, dominant_src)
             }
@@ -3488,10 +3526,15 @@ impl ArcFs {
                             }
                         }
                         TierSpec::Large { blob_id, .. } => {
-                            if let Ok(k) = s3.volume_large_key(self.storage_id(), blob_id) {
+                            let key_arc: Option<Arc<str>> = precomputed_s3_key.cloned().or_else(|| {
+                                s3.volume_large_key(self.storage_id(), blob_id)
+                                    .ok()
+                                    .map(Arc::<str>::from)
+                            });
+                            if let Some(k) = key_arc {
                                 let num_chunks = total.div_ceil(LARGE_COLD_CHUNK_BYTES);
                                 for cidx in 0..num_chunks {
-                                    self.cache.evict_key(&format!("{}#c{}", k, cidx));
+                                    self.cache.evict_large_chunk(&k, cidx);
                                 }
                             }
                         }
@@ -3516,7 +3559,8 @@ impl ArcFs {
     ) -> Result<(bytes::Bytes, ColdReadSource), i32> {
         let cap = (size as usize).clamp(4096, 16 * 1024 * 1024 + 4096);
         let mut tmp = AlignedOutBuf::with_capacity(cap);
-        let (n, src) = self.read_cold_into_outbuf(spec, parent_ino, offset, size, &mut tmp)?;
+        let (n, src) =
+            self.read_cold_into_outbuf(spec, parent_ino, None, None, offset, size, &mut tmp)?;
         Ok((bytes::Bytes::copy_from_slice(&tmp.as_slice()[..n]), src))
     }
 

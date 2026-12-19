@@ -6,21 +6,28 @@ use chrono::Utc;
 use dashmap::DashMap;
 use futures::stream::{self, StreamExt};
 use hmac::{Hmac, Mac};
+use parking_lot::RwLock;
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_LENGTH, HOST, RANGE};
 use reqwest::StatusCode;
 use sha2::{Digest, Sha256};
+use std::collections::VecDeque;
 use std::fmt;
 use std::io::Write;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
 use url::Url;
 
 type HmacSha256 = Hmac<Sha256>;
 
+const EMPTY_PAYLOAD_SHA256: &str =
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 const MAX_INMEM_STRIPED_READ: u64 = 64 * 1024 * 1024;
 const STREAM_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_RETRY_ATTEMPTS: usize = 3;
@@ -28,6 +35,137 @@ const MAX_S3_PARTS: u64 = 9_500;
 const MAX_S3_PART_BYTES: usize = 2 * 1024 * 1024 * 1024; // 2 GiB (covers 16 TiB within 9,500 parts)
 const MAX_VOL_SEM_ENTRIES: usize = 1024;
 const MAX_LIST_PAGES: usize = 100_000;
+const DNS_CACHE_TTL: Duration = Duration::from_secs(30);
+const HTTP1_IDLE_TTL: Duration = Duration::from_secs(45);
+const HTTP1_MAX_IDLE_PER_IP: usize = 16;
+const HTTP1_MAX_HDR_BYTES: usize = 8192;
+const STREAM_PUBLISH_STEP: usize = 128 * 1024;
+
+/// Streaming destination for zero-copy S3 Range GET directly into a pre-faulted buffer/slab.
+///
+/// # Safety contract
+/// Implementations must ensure that `slice_mut_from(offset)` returns a valid writable slice
+/// covering `[offset .. capacity]` that is strictly disjoint from `[0 .. last_published]`
+/// observed by concurrent readers. `S3Client` guarantees `offset` is monotonically non-decreasing
+/// and never re-writes any byte `< last_published` even across mid-stream retries.
+pub trait RangeStreamSink: Send {
+    fn capacity(&self) -> usize;
+    /// # Safety
+    /// Caller guarantees `offset <= self.capacity()` and single-writer exclusive access to `[offset..]`.
+    unsafe fn slice_mut_from(&mut self, offset: usize) -> &mut [u8];
+    fn publish(&self, new_filled: usize);
+}
+
+struct CachedSigningKey {
+    date_stamp: String,
+    k_signing: [u8; 32],
+}
+
+/// Multi-IP round-robin HTTP/1.1 keep-alive connection pool for plain `http://` path-style S3 endpoints.
+/// Distributes requests evenly across all DNS A/AAAA records (e.g. 10 Ceph RGW gateways) and reads TCP
+/// payloads directly into caller-provided pre-faulted slabs with zero intermediate heap allocations.
+struct Http1Pool {
+    lookup_host: String,
+    port: u16,
+    connect_timeout: Duration,
+    io_timeout: Duration,
+    addrs: tokio::sync::RwLock<(Vec<SocketAddr>, Option<Instant>)>,
+    rr: AtomicUsize,
+    idle: DashMap<SocketAddr, parking_lot::Mutex<VecDeque<(TcpStream, Instant)>>>,
+}
+
+impl Http1Pool {
+    fn new(lookup_host: String, port: u16, io_timeout: Duration) -> Self {
+        Self {
+            lookup_host,
+            port,
+            connect_timeout: Duration::from_secs(5),
+            io_timeout,
+            addrs: tokio::sync::RwLock::new((Vec::new(), None)),
+            rr: AtomicUsize::new(0),
+            idle: DashMap::new(),
+        }
+    }
+
+    async fn resolve_addrs(&self) -> Result<Vec<SocketAddr>> {
+        {
+            let r = self.addrs.read().await;
+            if let Some(ts) = r.1 {
+                if ts.elapsed() < DNS_CACHE_TTL && !r.0.is_empty() {
+                    return Ok(r.0.clone());
+                }
+            }
+        }
+        let mut resolved: Vec<SocketAddr> =
+            tokio::net::lookup_host((self.lookup_host.as_str(), self.port))
+                .await?
+                .collect();
+        resolved.sort_unstable();
+        resolved.dedup();
+        // Prefer IPv4 endpoints when both v4 & v6 exist (consistent with K8s dual-stack RGW pools)
+        let v4: Vec<SocketAddr> = resolved.iter().copied().filter(|a| a.is_ipv4()).collect();
+        let chosen = if !v4.is_empty() { v4 } else { resolved };
+        if chosen.is_empty() {
+            bail!(
+                "DNS lookup for {}:{} returned no addresses",
+                self.lookup_host,
+                self.port
+            );
+        }
+        let mut w = self.addrs.write().await;
+        *w = (chosen.clone(), Some(Instant::now()));
+        Ok(chosen)
+    }
+
+    async fn acquire_conn(&self, force_fresh: bool) -> Result<(SocketAddr, TcpStream, bool)> {
+        let addrs = self.resolve_addrs().await?;
+        let idx = self.rr.fetch_add(1, Ordering::Relaxed) % addrs.len();
+        let addr = addrs[idx];
+
+        if !force_fresh {
+            if let Some(q) = self.idle.get(&addr) {
+                let mut guard = q.lock();
+                while let Some((stream, ts)) = guard.pop_back() {
+                    if ts.elapsed() < HTTP1_IDLE_TTL {
+                        return Ok((addr, stream, true));
+                    }
+                }
+            }
+        }
+
+        let stream = tokio::time::timeout(self.connect_timeout, TcpStream::connect(addr))
+            .await
+            .map_err(|_| anyhow!("TCP connect timeout to S3 gateway {}", addr))??;
+        let _ = stream.set_nodelay(true);
+        Ok((addr, stream, false))
+    }
+
+    fn release_conn(&self, addr: SocketAddr, stream: TcpStream) {
+        let entry = self
+            .idle
+            .entry(addr)
+            .or_insert_with(|| parking_lot::Mutex::new(VecDeque::with_capacity(HTTP1_MAX_IDLE_PER_IP)));
+        let mut guard = entry.lock();
+        let now = Instant::now();
+        while let Some((_, ts)) = guard.front() {
+            if now.duration_since(*ts) >= HTTP1_IDLE_TTL {
+                guard.pop_front();
+            } else {
+                break;
+            }
+        }
+        if guard.len() < HTTP1_MAX_IDLE_PER_IP {
+            guard.push_back((stream, now));
+        }
+    }
+}
+
+enum Http1Outcome {
+    Done,
+    FallbackReqwest,
+    Retryable(String),
+    Fatal(String),
+}
 
 #[derive(Clone)]
 pub struct S3Config {
@@ -93,6 +231,8 @@ pub struct S3Client {
     cfg: S3Config,
     endpoint_url: Url,
     clients: Vec<reqwest::Client>,
+    http1_pool: Option<Arc<Http1Pool>>,
+    signing_key_cache: RwLock<Option<CachedSigningKey>>,
     rr_idx: AtomicUsize,
     global_sem: Arc<Semaphore>,
     per_vol_sems: DashMap<String, Arc<Semaphore>>,
@@ -144,11 +284,29 @@ impl S3Client {
             }
             clients.push(builder.build()?);
         }
+
+        // Enable zero-copy multi-IP HTTP/1.1 streaming pool for plain `http://` path-style endpoints
+        let http1_pool = if endpoint_url.scheme() == "http" && cfg.force_path_style {
+            endpoint_url.host_str().map(|h| {
+                let clean_host = h.trim_start_matches('[').trim_end_matches(']').to_string();
+                let port = endpoint_url.port().unwrap_or(80);
+                Arc::new(Http1Pool::new(
+                    clean_host,
+                    port,
+                    Duration::from_secs(cfg.request_timeout_secs.max(10)),
+                ))
+            })
+        } else {
+            None
+        };
+
         let global_sem = Arc::new(Semaphore::new(cfg.max_global_concurrency.max(4)));
         Ok(Self {
             cfg,
             endpoint_url,
             clients,
+            http1_pool,
+            signing_key_cache: RwLock::new(None),
             rr_idx: AtomicUsize::new(0),
             global_sem,
             per_vol_sems: DashMap::new(),
@@ -283,6 +441,66 @@ impl S3Client {
         }
     }
 
+    fn derive_signing_key(&self, date_stamp: &str) -> [u8; 32] {
+        {
+            let guard = self.signing_key_cache.read();
+            if let Some(ref cached) = *guard {
+                if cached.date_stamp == date_stamp {
+                    return cached.k_signing;
+                }
+            }
+        }
+        let k_date = hmac_sha256_arr(
+            format!("AWS4{}", self.cfg.secret_key).as_bytes(),
+            date_stamp.as_bytes(),
+        );
+        let k_region = hmac_sha256_arr(&k_date, self.cfg.region.as_bytes());
+        let k_service = hmac_sha256_arr(&k_region, b"s3");
+        let k_signing = hmac_sha256_arr(&k_service, b"aws4_request");
+        let mut guard = self.signing_key_cache.write();
+        *guard = Some(CachedSigningKey {
+            date_stamp: date_stamp.to_string(),
+            k_signing,
+        });
+        k_signing
+    }
+
+    fn build_http1_get_request(
+        &self,
+        host: &str,
+        canonical_uri: &str,
+        range: Option<(u64, u64)>,
+    ) -> Vec<u8> {
+        let now = Utc::now();
+        let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
+        let date_stamp = now.format("%Y%m%d").to_string();
+        let canonical_request = format!(
+            "GET\n{}\n\nhost:{}\nx-amz-content-sha256:{}\nx-amz-date:{}\n\nhost;x-amz-content-sha256;x-amz-date\n{}",
+            canonical_uri, host, EMPTY_PAYLOAD_SHA256, amz_date, EMPTY_PAYLOAD_SHA256
+        );
+        let scope = format!("{}/{}/s3/aws4_request", date_stamp, self.cfg.region);
+        let req_hash = hex::encode(Sha256::digest(canonical_request.as_bytes()));
+        let string_to_sign = format!(
+            "AWS4-HMAC-SHA256\n{}\n{}\n{}",
+            amz_date, scope, req_hash
+        );
+        let k_signing = self.derive_signing_key(&date_stamp);
+        let sig = hex::encode(hmac_sha256_arr(&k_signing, string_to_sign.as_bytes()));
+
+        let mut req = String::with_capacity(512);
+        use std::fmt::Write as _;
+        let _ = write!(
+            req,
+            "GET {} HTTP/1.1\r\nHost: {}\r\nx-amz-date: {}\r\nx-amz-content-sha256: {}\r\nAuthorization: AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature={}\r\n",
+            canonical_uri, host, amz_date, EMPTY_PAYLOAD_SHA256, self.cfg.access_key, scope, sig
+        );
+        if let Some((start, end)) = range {
+            let _ = write!(req, "Range: bytes={}-{}\r\n", start, end);
+        }
+        req.push_str("Connection: keep-alive\r\n\r\n");
+        req.into_bytes()
+    }
+
     fn sign_headers(
         &self,
         method: &str,
@@ -331,14 +549,8 @@ impl S3Client {
             hex::encode(Sha256::digest(canonical_request.as_bytes()))
         );
 
-        let k_date = hmac_sha256(
-            format!("AWS4{}", self.cfg.secret_key).as_bytes(),
-            date_stamp.as_bytes(),
-        );
-        let k_region = hmac_sha256(&k_date, self.cfg.region.as_bytes());
-        let k_service = hmac_sha256(&k_region, b"s3");
-        let k_signing = hmac_sha256(&k_service, b"aws4_request");
-        let signature = hex::encode(hmac_sha256(&k_signing, string_to_sign.as_bytes()));
+        let k_signing = self.derive_signing_key(&date_stamp);
+        let signature = hex::encode(hmac_sha256_arr(&k_signing, string_to_sign.as_bytes()));
 
         let auth = format!(
             "AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}",
@@ -818,10 +1030,10 @@ impl S3Client {
     ) -> Result<(Bytes, Option<u64>)> {
         let _permits = self.acquire_permits(vol_id).await?;
         let (url, host, uri) = self.build_url_and_uri(bucket, full_key, "")?;
-        let empty_hash = hex::encode(Sha256::digest(b""));
 
         for attempt in 0..MAX_RETRY_ATTEMPTS {
-            let mut headers = self.sign_headers("GET", &host, &uri, "", &empty_hash, &[])?;
+            let mut headers =
+                self.sign_headers("GET", &host, &uri, "", EMPTY_PAYLOAD_SHA256, &[])?;
             headers.insert(
                 RANGE,
                 HeaderValue::from_str(&format!("bytes={}-{}", start, end))?,
@@ -1052,6 +1264,409 @@ impl S3Client {
         Ok(Bytes::from(out))
     }
 
+    /// Zero-copy progressive Range GET streaming directly into `sink` (e.g. a pre-faulted `8 MiB` slab).
+    ///
+    /// Uses the multi-IP HTTP/1.1 keep-alive direct-to-slab fast path for `http://` path-style endpoints
+    /// (zero intermediate `Bytes`/`Vec` allocations or `hyper` chunk copies) and falls back seamlessly to
+    /// `reqwest` `resp.chunk()` streaming for `https://`, virtual-hosted endpoints, or chunked responses.
+    /// On mid-stream disconnects, resumes strictly from `offset + written` so already-published bytes are
+    /// never overwritten.
+    pub async fn stream_range_into<S: RangeStreamSink>(
+        &self,
+        vol_id: &str,
+        key: &str,
+        offset: u64,
+        len: u64,
+        sink: &mut S,
+    ) -> Result<usize> {
+        let full_key = self.scoped_key(key)?;
+        if len == 0 {
+            return Ok(0);
+        }
+        let want_usize = usize::try_from(len).map_err(|_| anyhow!("stream_range len overflow"))?;
+        if want_usize > sink.capacity() {
+            bail!(
+                "stream_range_into len {} exceeds sink capacity {}",
+                want_usize,
+                sink.capacity()
+            );
+        }
+        let end = offset
+            .checked_add(len - 1)
+            .ok_or_else(|| anyhow!("S3 range offset+len overflow"))?;
+        let _permits = self.acquire_permits(vol_id).await?;
+        let (url, host, uri) = self.build_url_and_uri(&self.cfg.bucket, &full_key, "")?;
+        let mut total_written = 0usize;
+        let mut last_published = 0usize;
+
+        if let Some(ref pool) = self.http1_pool {
+            let mut use_fallback = false;
+            for attempt in 0..MAX_RETRY_ATTEMPTS {
+                let cur_start = offset + total_written as u64;
+                if cur_start > end {
+                    break;
+                }
+                match self
+                    .http1_stream_range_once(
+                        pool,
+                        &self.cfg.bucket,
+                        &full_key,
+                        &host,
+                        &uri,
+                        cur_start,
+                        end,
+                        sink,
+                        &mut total_written,
+                        &mut last_published,
+                    )
+                    .await
+                {
+                    Http1Outcome::Done => return Ok(total_written),
+                    Http1Outcome::FallbackReqwest => {
+                        use_fallback = true;
+                        break;
+                    }
+                    Http1Outcome::Fatal(msg) => bail!("{}", msg),
+                    Http1Outcome::Retryable(msg) => {
+                        if attempt + 1 >= MAX_RETRY_ATTEMPTS {
+                            bail!("S3 GET {}/{} failed: {}", self.cfg.bucket, full_key, msg);
+                        }
+                        retry_backoff(attempt).await;
+                    }
+                }
+            }
+            if !use_fallback {
+                bail!(
+                    "S3 GET {}/{} exhausted retries",
+                    self.cfg.bucket,
+                    full_key
+                );
+            }
+        }
+
+        // Reqwest chunked streaming path (HTTPS / custom CA / virtual-hosted / chunked encoding fallback)
+        self.reqwest_stream_range_into(
+            &self.cfg.bucket,
+            &full_key,
+            &url,
+            &host,
+            &uri,
+            offset,
+            end,
+            sink,
+            &mut total_written,
+            &mut last_published,
+        )
+        .await?;
+        Ok(total_written)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn http1_stream_range_once<S: RangeStreamSink>(
+        &self,
+        pool: &Http1Pool,
+        bucket: &str,
+        full_key: &str,
+        host: &str,
+        uri: &str,
+        cur_start: u64,
+        end: u64,
+        sink: &mut S,
+        total_written: &mut usize,
+        last_published: &mut usize,
+    ) -> Http1Outcome {
+        let req_bytes = self.build_http1_get_request(host, uri, Some((cur_start, end)));
+        let expected_rem = (end.saturating_sub(cur_start).saturating_add(1)) as usize;
+
+        // Allow 1 immediate transparent retry if a pooled idle keep-alive socket was closed by server
+        for stale_try in 0..2 {
+            let force_fresh = stale_try > 0;
+            let (addr, mut stream, reused) = match pool.acquire_conn(force_fresh).await {
+                Ok(c) => c,
+                Err(e) => return Http1Outcome::Retryable(e.to_string()),
+            };
+
+            match tokio::time::timeout(pool.io_timeout, stream.write_all(&req_bytes)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    if reused && stale_try == 0 {
+                        continue;
+                    }
+                    return Http1Outcome::Retryable(format!("write error: {}", e));
+                }
+                Err(_) => {
+                    if reused && stale_try == 0 {
+                        continue;
+                    }
+                    return Http1Outcome::Retryable("write timeout".to_string());
+                }
+            }
+
+            // Read HTTP/1.1 response header into stack buffer
+            let mut hdr_buf = [0u8; HTTP1_MAX_HDR_BYTES];
+            let mut hdr_len = 0usize;
+            let mut hdr_end_opt = None;
+            while hdr_len < hdr_buf.len() {
+                let n = match tokio::time::timeout(
+                    pool.io_timeout,
+                    stream.read(&mut hdr_buf[hdr_len..]),
+                )
+                .await
+                {
+                    Ok(Ok(n)) => n,
+                    Ok(Err(e)) => {
+                        if reused && hdr_len == 0 && stale_try == 0 {
+                            hdr_end_opt = None;
+                            hdr_len = usize::MAX; // sentinel for stale-retry
+                            break;
+                        }
+                        return Http1Outcome::Retryable(format!("header read error: {}", e));
+                    }
+                    Err(_) => {
+                        if reused && hdr_len == 0 && stale_try == 0 {
+                            hdr_len = usize::MAX;
+                            break;
+                        }
+                        return Http1Outcome::Retryable("header read timeout".to_string());
+                    }
+                };
+                if n == 0 {
+                    if reused && hdr_len == 0 && stale_try == 0 {
+                        hdr_len = usize::MAX;
+                        break;
+                    }
+                    return Http1Outcome::Retryable("EOF before HTTP response headers".to_string());
+                }
+                let scan_from = hdr_len.saturating_sub(3);
+                hdr_len += n;
+                if let Some(pos) = find_header_end(&hdr_buf[scan_from..hdr_len]) {
+                    hdr_end_opt = Some(scan_from + pos + 4);
+                    break;
+                }
+            }
+            if hdr_len == usize::MAX {
+                continue;
+            }
+            let Some(body_start) = hdr_end_opt else {
+                return Http1Outcome::FallbackReqwest;
+            };
+            let Ok(parsed) = parse_http1_headers(&hdr_buf[..body_start - 4]) else {
+                return Http1Outcome::FallbackReqwest;
+            };
+
+            let status = parsed.status;
+            if (300..=399).contains(&status) {
+                return Http1Outcome::FallbackReqwest;
+            }
+            if status != 206 && status != 200 {
+                if status == 429 || status == 408 || (500..=599).contains(&status) {
+                    return Http1Outcome::Retryable(format!("HTTP {}", status));
+                }
+                return Http1Outcome::Fatal(format!(
+                    "S3 GET {}/{} failed: HTTP {}",
+                    bucket, full_key, status
+                ));
+            }
+            if status != 206 && !(status == 200 && cur_start == 0) {
+                return Http1Outcome::Fatal(format!(
+                    "S3 Range GET {}/{} returned unexpected status {}",
+                    bucket, full_key, status
+                ));
+            }
+            if parsed.chunked {
+                return Http1Outcome::FallbackReqwest;
+            }
+            let Some(cl_u64) = parsed.content_length else {
+                return Http1Outcome::FallbackReqwest;
+            };
+            let Ok(cl) = usize::try_from(cl_u64) else {
+                return Http1Outcome::Fatal(format!(
+                    "S3 Range GET {}/{} invalid Content-Length {}",
+                    bucket, full_key, cl_u64
+                ));
+            };
+            if cl > expected_rem {
+                return Http1Outcome::Fatal(format!(
+                    "S3 Range GET {}/{} returned {} bytes > expected {}",
+                    bucket, full_key, cl, expected_rem
+                ));
+            }
+
+            // Copy any body bytes already read alongside headers
+            let extra = &hdr_buf[body_start..hdr_len];
+            let extra_copy = extra.len().min(cl);
+            let extra_overflow = extra.len() > cl;
+            if extra_copy > 0 {
+                let dst = unsafe { sink.slice_mut_from(*total_written) };
+                if dst.len() < extra_copy {
+                    return Http1Outcome::Fatal("sink capacity exceeded".to_string());
+                }
+                dst[..extra_copy].copy_from_slice(&extra[..extra_copy]);
+                *total_written += extra_copy;
+            }
+
+            let mut body_read = extra_copy;
+            if *total_written - *last_published >= STREAM_PUBLISH_STEP || body_read == cl {
+                sink.publish(*total_written);
+                *last_published = *total_written;
+            }
+
+            // Stream remaining body bytes directly from kernel TCP socket into pre-faulted slab!
+            while body_read < cl {
+                let rem = cl - body_read;
+                let dst = unsafe { sink.slice_mut_from(*total_written) };
+                let to_read = rem.min(dst.len());
+                if to_read == 0 {
+                    return Http1Outcome::Fatal("sink capacity exceeded mid-stream".to_string());
+                }
+                match tokio::time::timeout(pool.io_timeout, stream.read(&mut dst[..to_read])).await
+                {
+                    Ok(Ok(0)) => {
+                        if *total_written > *last_published {
+                            sink.publish(*total_written);
+                            *last_published = *total_written;
+                        }
+                        return Http1Outcome::Retryable(format!(
+                            "premature EOF after {}/{} bytes",
+                            body_read, cl
+                        ));
+                    }
+                    Ok(Ok(n)) => {
+                        body_read += n;
+                        *total_written += n;
+                        if *total_written - *last_published >= STREAM_PUBLISH_STEP
+                            || body_read == cl
+                        {
+                            sink.publish(*total_written);
+                            *last_published = *total_written;
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        if *total_written > *last_published {
+                            sink.publish(*total_written);
+                            *last_published = *total_written;
+                        }
+                        return Http1Outcome::Retryable(format!("body read error: {}", e));
+                    }
+                    Err(_) => {
+                        if *total_written > *last_published {
+                            sink.publish(*total_written);
+                            *last_published = *total_written;
+                        }
+                        return Http1Outcome::Retryable("body read timeout".to_string());
+                    }
+                }
+            }
+
+            if !parsed.conn_close && !extra_overflow {
+                pool.release_conn(addr, stream);
+            }
+            return Http1Outcome::Done;
+        }
+
+        Http1Outcome::Retryable("stale keep-alive retries exhausted".to_string())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn reqwest_stream_range_into<S: RangeStreamSink>(
+        &self,
+        bucket: &str,
+        full_key: &str,
+        url: &str,
+        host: &str,
+        uri: &str,
+        offset: u64,
+        end: u64,
+        sink: &mut S,
+        total_written: &mut usize,
+        last_published: &mut usize,
+    ) -> Result<()> {
+        for attempt in 0..MAX_RETRY_ATTEMPTS {
+            let cur_start = offset + *total_written as u64;
+            if cur_start > end {
+                return Ok(());
+            }
+            let expected_rem = (end.saturating_sub(cur_start).saturating_add(1)) as usize;
+            let mut headers =
+                self.sign_headers("GET", host, uri, "", EMPTY_PAYLOAD_SHA256, &[])?;
+            headers.insert(
+                RANGE,
+                HeaderValue::from_str(&format!("bytes={}-{}", cur_start, end))?,
+            );
+
+            match self.pick_client().get(url).headers(headers).send().await {
+                Ok(mut resp) if resp.status().is_success() => {
+                    let st = resp.status();
+                    if st != StatusCode::PARTIAL_CONTENT && !(st == StatusCode::OK && cur_start == 0)
+                    {
+                        bail!(
+                            "S3 Range GET {}/{} returned unexpected status {}",
+                            bucket,
+                            full_key,
+                            st
+                        );
+                    }
+                    let mut read_this_attempt = 0usize;
+                    let mut stream_err = None;
+                    while let Some(chunk_res) = resp.chunk().await.transpose() {
+                        match chunk_res {
+                            Ok(chunk) => {
+                                if read_this_attempt + chunk.len() > expected_rem {
+                                    bail!(
+                                        "S3 Range GET {}/{} returned {} bytes > expected {}",
+                                        bucket,
+                                        full_key,
+                                        read_this_attempt + chunk.len(),
+                                        expected_rem
+                                    );
+                                }
+                                let dst = unsafe { sink.slice_mut_from(*total_written) };
+                                dst[..chunk.len()].copy_from_slice(&chunk);
+                                read_this_attempt += chunk.len();
+                                *total_written += chunk.len();
+                                if *total_written - *last_published >= STREAM_PUBLISH_STEP {
+                                    sink.publish(*total_written);
+                                    *last_published = *total_written;
+                                }
+                            }
+                            Err(e) => {
+                                stream_err = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    if *total_written > *last_published {
+                        sink.publish(*total_written);
+                        *last_published = *total_written;
+                    }
+                    if let Some(e) = stream_err {
+                        if attempt + 1 < MAX_RETRY_ATTEMPTS {
+                            retry_backoff(attempt).await;
+                            continue;
+                        }
+                        return Err(e.into());
+                    }
+                    return Ok(());
+                }
+                Ok(resp)
+                    if is_retryable_status(resp.status()) && attempt + 1 < MAX_RETRY_ATTEMPTS =>
+                {
+                    retry_backoff(attempt).await;
+                }
+                Ok(resp) => {
+                    let st = resp.status();
+                    let txt = resp.text().await.unwrap_or_default();
+                    bail!("S3 GET {}/{} failed: {} {}", bucket, full_key, st, txt);
+                }
+                Err(_) if attempt + 1 < MAX_RETRY_ATTEMPTS => {
+                    retry_backoff(attempt).await;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        bail!("S3 GET {}/{} exhausted retries", bucket, full_key)
+    }
+
     async fn get_range_raw(
         &self,
         vol_id: &str,
@@ -1061,11 +1676,78 @@ impl S3Client {
     ) -> Result<Bytes> {
         let _permits = self.acquire_permits(vol_id).await?;
         let (url, host, uri) = self.build_url_and_uri(bucket, full_key, "")?;
-        let empty_hash = hex::encode(Sha256::digest(b""));
         let expected_len = range.map(|(s, e)| e.saturating_sub(s).saturating_add(1));
 
+        // Fast multi-IP HTTP/1.1 direct-to-Vec path for bounded Range GETs on plain `http://`
+        if let (Some(ref pool), Some((start, end)), Some(exp_u64)) =
+            (&self.http1_pool, range, expected_len)
+        {
+            if let Ok(exp) = usize::try_from(exp_u64) {
+                if exp <= MAX_INMEM_STRIPED_READ as usize {
+                    struct VecRangeSink {
+                        buf: Vec<u8>,
+                    }
+                    impl RangeStreamSink for VecRangeSink {
+                        fn capacity(&self) -> usize {
+                            self.buf.len()
+                        }
+                        unsafe fn slice_mut_from(&mut self, offset: usize) -> &mut [u8] {
+                            &mut self.buf[offset..]
+                        }
+                        fn publish(&self, _new_filled: usize) {}
+                    }
+
+                    let mut sink = VecRangeSink { buf: vec![0u8; exp] };
+                    let mut total_written = 0usize;
+                    let mut last_published = 0usize;
+                    let mut fell_back = false;
+                    for attempt in 0..MAX_RETRY_ATTEMPTS {
+                        let cur_start = start + total_written as u64;
+                        if cur_start > end {
+                            break;
+                        }
+                        match self
+                            .http1_stream_range_once(
+                                pool,
+                                bucket,
+                                full_key,
+                                &host,
+                                &uri,
+                                cur_start,
+                                end,
+                                &mut sink,
+                                &mut total_written,
+                                &mut last_published,
+                            )
+                            .await
+                        {
+                            Http1Outcome::Done => {
+                                sink.buf.truncate(total_written);
+                                return Ok(Bytes::from(sink.buf));
+                            }
+                            Http1Outcome::FallbackReqwest => {
+                                fell_back = true;
+                                break;
+                            }
+                            Http1Outcome::Fatal(msg) => bail!("{}", msg),
+                            Http1Outcome::Retryable(msg) => {
+                                if attempt + 1 >= MAX_RETRY_ATTEMPTS {
+                                    bail!("S3 GET {}/{} failed: {}", bucket, full_key, msg);
+                                }
+                                retry_backoff(attempt).await;
+                            }
+                        }
+                    }
+                    if !fell_back {
+                        bail!("S3 GET {}/{} exhausted retries", bucket, full_key);
+                    }
+                }
+            }
+        }
+
         for attempt in 0..MAX_RETRY_ATTEMPTS {
-            let mut headers = self.sign_headers("GET", &host, &uri, "", &empty_hash, &[])?;
+            let mut headers =
+                self.sign_headers("GET", &host, &uri, "", EMPTY_PAYLOAD_SHA256, &[])?;
             if let Some((start, end)) = range {
                 headers.insert(
                     RANGE,
@@ -1291,10 +1973,69 @@ fn escape_xml(s: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
+fn hmac_sha256_arr(key: &[u8], data: &[u8]) -> [u8; 32] {
     let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts any key length");
     mac.update(data);
-    mac.finalize().into_bytes().to_vec()
+    let bytes = mac.finalize().into_bytes();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&bytes);
+    out
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+struct ParsedHttp1Headers {
+    status: u16,
+    content_length: Option<u64>,
+    chunked: bool,
+    conn_close: bool,
+}
+
+fn parse_http1_headers(raw: &[u8]) -> Result<ParsedHttp1Headers> {
+    let text = std::str::from_utf8(raw)?;
+    let mut lines = text.split("\r\n");
+    let status_line = lines
+        .next()
+        .ok_or_else(|| anyhow!("empty HTTP status line"))?;
+    let mut parts = status_line.split_whitespace();
+    let version = parts
+        .next()
+        .ok_or_else(|| anyhow!("missing HTTP version"))?;
+    let status: u16 = parts
+        .next()
+        .ok_or_else(|| anyhow!("missing HTTP status code"))?
+        .parse()?;
+    let mut conn_close = version.eq_ignore_ascii_case("HTTP/1.0");
+    let mut content_length = None;
+    let mut chunked = false;
+
+    for line in lines {
+        if let Some((name, val)) = line.split_once(':') {
+            let v = val.trim();
+            if name.eq_ignore_ascii_case("content-length") {
+                content_length = v.parse::<u64>().ok();
+            } else if name.eq_ignore_ascii_case("transfer-encoding") {
+                if v.to_ascii_lowercase().contains("chunked") {
+                    chunked = true;
+                }
+            } else if name.eq_ignore_ascii_case("connection") {
+                let lower = v.to_ascii_lowercase();
+                if lower.contains("close") {
+                    conn_close = true;
+                } else if lower.contains("keep-alive") {
+                    conn_close = false;
+                }
+            }
+        }
+    }
+    Ok(ParsedHttp1Headers {
+        status,
+        content_length,
+        chunked,
+        conn_close,
+    })
 }
 
 fn encode_s3_key(key: &str) -> String {
@@ -1600,5 +2341,159 @@ mod tests {
         )
         .unwrap();
         assert!(tok.is_none());
+    }
+
+    #[test]
+    fn test_parse_http1_headers_variants() {
+        let h206 = parse_http1_headers(
+            b"HTTP/1.1 206 Partial Content\r\nContent-Length: 4096\r\nConnection: keep-alive",
+        )
+        .unwrap();
+        assert_eq!(h206.status, 206);
+        assert_eq!(h206.content_length, Some(4096));
+        assert!(!h206.chunked);
+        assert!(!h206.conn_close);
+
+        let hchunk = parse_http1_headers(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close",
+        )
+        .unwrap();
+        assert_eq!(hchunk.status, 200);
+        assert!(hchunk.chunked);
+        assert!(hchunk.conn_close);
+    }
+
+    #[tokio::test]
+    async fn test_http1_stream_range_keepalive_and_midstream_resume() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let payload: Vec<u8> = (0..(600 * 1024))
+            .map(|i| ((i * 13 + 7) & 0xFF) as u8)
+            .collect();
+        let payload_srv = Arc::new(payload.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let drop_first_half = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let drop_c = drop_first_half.clone();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let p = payload_srv.clone();
+                let dc = drop_c.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        let Ok(n) = sock.read(&mut buf).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let mut start = 0usize;
+                        let mut end = p.len() - 1;
+                        for line in req.lines() {
+                            if let Some(rest) = line.strip_prefix("Range: bytes=") {
+                                let mut sp = rest.trim().split('-');
+                                start = sp.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                                end = sp
+                                    .next()
+                                    .and_then(|v| v.parse().ok())
+                                    .unwrap_or(p.len() - 1);
+                            }
+                        }
+                        let end = end.min(p.len() - 1);
+                        let slice = &p[start..=end];
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nConnection: keep-alive\r\n\r\n",
+                            slice.len(),
+                            start,
+                            end,
+                            p.len()
+                        );
+                        if sock.write_all(hdr.as_bytes()).await.is_err() {
+                            break;
+                        }
+                        // Simulate mid-body disconnect on the very first request after 300 KiB
+                        if dc.swap(false, Ordering::SeqCst) && slice.len() > 300 * 1024 {
+                            let _ = sock.write_all(&slice[..300 * 1024]).await;
+                            let _ = sock.shutdown().await;
+                            break;
+                        }
+                        if sock.write_all(slice).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let cli = S3Client::new(S3Config {
+            endpoint: format!("http://{}", addr),
+            bucket: "test-bkt".into(),
+            prefix: "arcio/".into(),
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        struct TestSink {
+            data: Vec<u8>,
+            published: Arc<AtomicUsize>,
+            pub_events: Arc<AtomicUsize>,
+        }
+        impl RangeStreamSink for TestSink {
+            fn capacity(&self) -> usize {
+                self.data.len()
+            }
+            unsafe fn slice_mut_from(&mut self, offset: usize) -> &mut [u8] {
+                &mut self.data[offset..]
+            }
+            fn publish(&self, new_filled: usize) {
+                let prev = self.published.swap(new_filled, Ordering::SeqCst);
+                assert!(
+                    new_filled >= prev,
+                    "published progress must be strictly monotonic"
+                );
+                self.pub_events.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        // First call triggers mid-stream disconnect at 300 KiB and must seamlessly resume without corrupting [0..300KiB]
+        let pub_bytes = Arc::new(AtomicUsize::new(0));
+        let pub_events = Arc::new(AtomicUsize::new(0));
+        let mut sink = TestSink {
+            data: vec![0u8; payload.len()],
+            published: pub_bytes.clone(),
+            pub_events: pub_events.clone(),
+        };
+        let n = cli
+            .stream_range_into(
+                "vol-1",
+                "volumes/vol-1/large/obj.bin",
+                0,
+                payload.len() as u64,
+                &mut sink,
+            )
+            .await
+            .unwrap();
+        assert_eq!(n, payload.len());
+        assert_eq!(sink.data, payload);
+        assert_eq!(pub_bytes.load(Ordering::SeqCst), payload.len());
+        assert!(pub_events.load(Ordering::Relaxed) >= 2);
+
+        // Second call reuses keep-alive connection from Http1Pool cleanly
+        let sub = cli
+            .get_range("vol-1", "volumes/vol-1/large/obj.bin", 4096, 8192)
+            .await
+            .unwrap();
+        assert_eq!(&sub[..], &payload[4096..4096 + 8192]);
+
+        srv.abort();
     }
 }
