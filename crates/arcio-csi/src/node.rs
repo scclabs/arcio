@@ -290,6 +290,54 @@ impl NodeState {
         }))
     }
 
+    async fn report_mounted_volumes(&self, mounted_vols: Vec<String>) -> Option<HashSet<String>> {
+        if self.cfg.controller_internal_addr.is_empty() {
+            return None;
+        }
+        for &delay_ms in &[50u64, 150, 300, 0] {
+            let Some(ch) = self.get_ctrl_channel().await else {
+                if delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    continue;
+                }
+                break;
+            };
+            let mut cli = ArcioInternalClient::new(ch);
+            let mut req = Request::new(ClaimTieringOwnershipRequest {
+                node_id: self.cfg.node_name.clone(),
+                mounted_volume_ids: mounted_vols.clone(),
+            });
+            if let Some(ref tok) = self.cfg.internal_token {
+                if let Ok(mv) = tok.parse() {
+                    req.metadata_mut().insert(INTERNAL_TOKEN_HEADER, mv);
+                }
+            }
+            match cli.claim_tiering_ownership(req).await {
+                Ok(r) => {
+                    return Some(r.into_inner().owned_volume_ids.into_iter().collect());
+                }
+                Err(status) => {
+                    if matches!(
+                        status.code(),
+                        tonic::Code::FailedPrecondition
+                            | tonic::Code::Unavailable
+                            | tonic::Code::Unknown
+                            | tonic::Code::DeadlineExceeded
+                    ) {
+                        self.apply_leader_redirect(&status);
+                        self.reset_ctrl_channel().await;
+                        if delay_ms > 0 {
+                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        None
+    }
+
     async fn fetch_pvc_annotations(
         &self,
         ns: &str,
@@ -1068,6 +1116,18 @@ impl Node for ArcioNodeSvc {
         self.state
             .stage_locks
             .remove_if(&vol_id, |_, v| Arc::strong_count(v) == 1);
+
+        // Notify controller leader immediately (best-effort, bounded timeout) so active_mounts clears
+        // without waiting up to 15s for the next tiering heartbeat before DeleteVolume can proceed.
+        if !self.state.cfg.controller_internal_addr.is_empty() {
+            let remaining: Vec<String> = self.state.mounts.iter().map(|e| e.key().clone()).collect();
+            let st_notify = self.state.clone();
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                st_notify.report_mounted_volumes(remaining),
+            )
+            .await;
+        }
 
         tracing::info!(vol_id = %vol_id, "CSI NodeUnstageVolume unmounted");
         Ok(Response::new(NodeUnstageVolumeResponse {}))
@@ -1875,56 +1935,13 @@ pub async fn run_node(cfg: NodeConfig) -> Result<()> {
                     .collect()
             };
 
-            let mut rpc_succeeded = false;
-            let owned: HashSet<String> = if !st_tier.cfg.controller_internal_addr.is_empty() {
-                let mut claimed_opt: Option<HashSet<String>> = None;
-                for &delay_ms in &[50u64, 150, 300, 0] {
-                    let Some(ch) = st_tier.get_ctrl_channel().await else {
-                        if delay_ms > 0 {
-                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                            continue;
-                        }
-                        break;
-                    };
-                    let mut cli = ArcioInternalClient::new(ch);
-                    let mut req = Request::new(ClaimTieringOwnershipRequest {
-                        node_id: st_tier.cfg.node_name.clone(),
-                        mounted_volume_ids: mounted_vols.clone(),
-                    });
-                    if let Some(ref tok) = st_tier.cfg.internal_token {
-                        if let Ok(mv) = tok.parse() {
-                            req.metadata_mut().insert(INTERNAL_TOKEN_HEADER, mv);
-                        }
-                    }
-                    match cli.claim_tiering_ownership(req).await {
-                        Ok(r) => {
-                            rpc_succeeded = true;
-                            claimed_opt = Some(r.into_inner().owned_volume_ids.into_iter().collect());
-                            break;
-                        }
-                        Err(status) => {
-                            if matches!(
-                                status.code(),
-                                tonic::Code::FailedPrecondition
-                                    | tonic::Code::Unavailable
-                                    | tonic::Code::Unknown
-                                    | tonic::Code::DeadlineExceeded
-                            ) {
-                                st_tier.apply_leader_redirect(&status);
-                                st_tier.reset_ctrl_channel().await;
-                                if delay_ms > 0 {
-                                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                                    continue;
-                                }
-                            }
-                            break;
-                        }
-                    }
+            let (rpc_succeeded, owned) = if !st_tier.cfg.controller_internal_addr.is_empty() {
+                match st_tier.report_mounted_volumes(mounted_vols).await {
+                    Some(set) => (true, set),
+                    None => (false, rwo_only_fallback()),
                 }
-                claimed_opt.unwrap_or_else(rwo_only_fallback)
             } else {
-                rpc_succeeded = true;
-                rwo_only_fallback()
+                (true, rwo_only_fallback())
             };
             // Only clear `had_mounts` once empty-list unmount notification actually reached Controller Leader!
             if !mounted_info.is_empty() {
