@@ -170,6 +170,9 @@ pub struct ArcFs {
     pub passthrough_enabled: AtomicBool,
     pub io_uring_supported: AtomicBool,
     pub writeback_enabled: AtomicBool,
+    /// When `false` (`ARCIO_WRITEBUF_ENABLED=false`), every `op_write` writes synchronously via `pwrite`
+    /// directly to the backing flash FS so an abrupt `arcio-node` SIGKILL/OOM cannot lose acknowledged writes.
+    pub writebuf_enabled: AtomicBool,
     pub noreplace_supported: AtomicBool,
     pub master_fuse_fd: AtomicU64,
     pub warmup_progress_pct: AtomicU64,
@@ -257,6 +260,10 @@ impl ArcFs {
             trash_ent.update_mode_gid(sys::mode_u32(trash_st.st_mode), trash_st.st_gid);
         }
 
+        let default_writebuf_enabled = std::env::var("ARCIO_WRITEBUF_ENABLED")
+            .map(|v| !(v.eq_ignore_ascii_case("false") || v == "0"))
+            .unwrap_or(true);
+
         Ok(Arc::new(Self {
             vol_id,
             vol_meta,
@@ -285,12 +292,62 @@ impl ArcFs {
             passthrough_enabled: AtomicBool::new(false),
             io_uring_supported: AtomicBool::new(false),
             writeback_enabled: AtomicBool::new(false),
+            writebuf_enabled: AtomicBool::new(default_writebuf_enabled),
             noreplace_supported: AtomicBool::new(cfg!(target_os = "linux")),
             master_fuse_fd: AtomicU64::new(0),
             warmup_progress_pct: AtomicU64::new(100),
             dir_prefetcher: crate::prefetch::HotDirPrefetcher::new(),
             last_warmup_ms: AtomicU64::new(0),
         }))
+    }
+
+    pub fn set_writebuf_enabled(&self, enabled: bool) {
+        self.writebuf_enabled.store(enabled, Ordering::Release);
+    }
+
+    /// Restore negotiated FUSE_INIT flags, monotonic metrics, inodes, open file/dir handles, and locks
+    /// after an SCM_RIGHTS rolling-upgrade handoff. Returns `(restored_inodes, restored_files, restored_dirs)`.
+    pub fn restore_from_handoff_state(
+        &self,
+        state: &crate::session::HandoffMountState,
+        fds: &mut [Option<OwnedFd>],
+    ) -> (usize, usize, usize) {
+        self.passthrough_enabled
+            .store(state.passthrough_enabled, Ordering::Release);
+        self.writeback_enabled
+            .store(state.writeback_enabled, Ordering::Release);
+        self.io_uring_supported
+            .store(state.io_uring_supported, Ordering::Release);
+        self.noreplace_supported
+            .store(state.noreplace_supported, Ordering::Release);
+
+        let mc = state.metric_counters;
+        if mc.iter().any(|&v| v > 0) {
+            self.metrics.meta_ops.store(mc[0], Ordering::Relaxed);
+            self.metrics.read_flash_bytes.store(mc[1], Ordering::Relaxed);
+            self.metrics.read_ram_bytes.store(mc[2], Ordering::Relaxed);
+            self.metrics.read_nvme_bytes.store(mc[3], Ordering::Relaxed);
+            self.metrics.read_s3_bytes.store(mc[4], Ordering::Relaxed);
+            self.metrics.write_bytes.store(mc[5], Ordering::Relaxed);
+            self.metrics
+                .throttled_meta_us
+                .store(mc[6], Ordering::Relaxed);
+            self.metrics
+                .throttled_data_us
+                .store(mc[7], Ordering::Relaxed);
+        }
+
+        self.inodes.restore_handoff_state(
+            &self.data_root,
+            &self.trash_root,
+            &state.inodes,
+            &state.files,
+            &state.dirs,
+            state.locks.clone(),
+            state.next_fh,
+            fds,
+            |spec| self.precompute_cold_s3_key(spec),
+        )
     }
 
     /// Authoritative identifier for S3 prefixes and `.arc_ctrl/blobs/<id>` (survives `pvc-restore --new-vol-id`).
@@ -728,6 +785,7 @@ impl ArcFs {
                 "passthrough_active": self.passthrough_enabled.load(Ordering::Relaxed),
                 "io_uring_supported": self.io_uring_supported.load(Ordering::Relaxed),
                 "writeback_cache": self.writeback_enabled.load(Ordering::Relaxed),
+                "writebuf_enabled": self.writebuf_enabled.load(Ordering::Relaxed),
                 "node_ram_cache_bytes": self.cache.ram_used_bytes(),
                 "node_nvme_l2_bytes": self.cache.nvme_used_bytes(),
                 "warmup_progress_pct": self.warmup_progress_pct.load(Ordering::Relaxed),
@@ -2911,8 +2969,22 @@ impl ArcFs {
             }
         }
 
-        let efd = ent.fd_guard();
-        let st = sys::fstat_empty_path(efd.as_raw_fd())?;
+        let was_cold = ent.has_tier.load(Ordering::Acquire);
+        let mut efd = ent.fd_guard();
+        let mut st = sys::fstat_empty_path(efd.as_raw_fd())?;
+        // If a peer RWX node already CoW-hydrated this cold stub via renameat2 (unlinking the old stub
+        // and replacing the directory entry with a live hot inode), adopt the new hot inode immediately
+        // instead of opening the retired 0-byte unlinked stub!
+        if was_cold && st.st_nlink == 0 && !ent.is_unlinked() {
+            let _hguard = ent.hydrate_lock.lock();
+            let cur_efd = ent.fd_guard();
+            if let Ok(cur_st) = sys::fstat_empty_path(cur_efd.as_raw_fd()) {
+                if cur_st.st_nlink == 0 && self.try_adopt_peer_hydrated_inode(&ent, &cur_st) {
+                    efd = ent.fd_guard();
+                    st = sys::fstat_empty_path(efd.as_raw_fd())?;
+                }
+            }
+        }
         // Security/DoS guard: never block FUSE worker thread opening a FIFO or special device
         let ftype = st.st_mode & libc::S_IFMT;
         if ftype != libc::S_IFREG {
@@ -2973,7 +3045,12 @@ impl ArcFs {
                 let _hguard = ent.hydrate_lock.lock();
                 let cur_efd = ent.fd_guard();
                 let cur_st = sys::fstat_empty_path(cur_efd.as_raw_fd())?;
-                if let Some(cur_spec) = self.detect_tier(cur_efd.as_raw_fd(), &cur_st) {
+                if cur_st.st_nlink == 0
+                    && !ent.is_unlinked()
+                    && self.try_adopt_peer_hydrated_inode(&ent, &cur_st)
+                {
+                    // Adopted peer-hydrated live hot inode; if `is_trunc` is set, the truncate path below will zero it.
+                } else if let Some(cur_spec) = self.detect_tier(cur_efd.as_raw_fd(), &cur_st) {
                     if is_trunc {
                         self.clear_cold_stub_on_truncate(&ent, cur_efd.as_raw_fd(), &cur_spec)?;
                     } else {
@@ -2990,7 +3067,21 @@ impl ArcFs {
             let mut attempt = 0u32;
             loop {
                 let latest_efd = ent.fd_guard();
-                let bfd = self.open_hot_backing_fd(latest_efd.as_raw_fd(), open_in.flags)?;
+                let bfd = match self.open_hot_backing_fd(latest_efd.as_raw_fd(), open_in.flags) {
+                    Ok(fd) => fd,
+                    Err(libc::ESTALE) if attempt < 3 => {
+                        let _hg = ent.hydrate_lock.lock();
+                        let cur_efd = ent.fd_guard();
+                        if let Ok(cur_st) = sys::fstat_empty_path(cur_efd.as_raw_fd()) {
+                            if self.try_adopt_peer_hydrated_inode(&ent, &cur_st) {
+                                attempt += 1;
+                                continue;
+                            }
+                        }
+                        return Err(libc::ESTALE);
+                    }
+                    Err(e) => return Err(e),
+                };
                 if self.s3.is_some() {
                     #[allow(clippy::unnecessary_cast)]
                     match sys::try_ofd_lock(bfd.as_raw_fd(), libc::F_RDLCK as i16) {
@@ -3978,6 +4069,54 @@ impl ArcFs {
         self.hydrate_cold_inode_locked_ex(ent, spec, false, existing_wfd)
     }
 
+    /// If a peer RWX node atomically CoW-hydrated a cold stub via `renameat2`, our cached
+    /// `O_PATH` fd still points to the retired, now-unlinked 0-byte stub (`st_nlink == 0`).
+    /// Re-bind `ent` to the live hydrated inode at `parent/target_name` so reads/writes hit
+    /// the shared hot file instead of an orphaned unlinked stub.
+    fn try_adopt_peer_hydrated_inode(&self, ent: &Arc<InodeEntry>, cur_st: &libc::stat) -> bool {
+        if ent.is_unlinked() {
+            return false;
+        }
+        let Some((pid, target_name)) = ent.parent_name.read().clone() else {
+            return false;
+        };
+        let Some(parent) = self.inodes.get(pid) else {
+            return false;
+        };
+        let pfd = parent.fd_guard();
+        let Ok(pst) = sys::fstatat_nofollow(pfd.as_raw_fd(), &target_name) else {
+            return false;
+        };
+        if (pst.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            return false;
+        }
+        if pst.st_dev == cur_st.st_dev && pst.st_ino == cur_st.st_ino {
+            return false;
+        }
+        let Ok(new_opath) = Self::open_child_opath(pfd.as_raw_fd(), &target_name) else {
+            return false;
+        };
+        let Ok(nst) = sys::fstat_empty_path(new_opath.as_raw_fd()) else {
+            return false;
+        };
+        if (nst.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            return false;
+        }
+        if self.detect_tier(new_opath.as_raw_fd(), &nst).is_some() {
+            return false;
+        }
+        ent.replace_fd(new_opath);
+        #[allow(clippy::unnecessary_cast)]
+        self.inodes
+            .rekey_dev_ino(ent, nst.st_dev as u64, nst.st_ino as u64);
+        ent.set_tier(None);
+        self.inodes.untrack_special_parent(ent);
+        #[allow(clippy::unnecessary_cast)]
+        ent.last_known_size
+            .store(nst.st_size as i64, Ordering::Release);
+        true
+    }
+
     fn hydrate_cold_inode_locked_ex(
         &self,
         ent: &Arc<InodeEntry>,
@@ -3990,11 +4129,59 @@ impl ArcFs {
         let st = sys::fstat_empty_path(efd.as_raw_fd())?;
         let pn = ent.parent_name.read().clone();
 
+        // If a peer RWX node already CoW-hydrated and unlinked our cached stub, adopt its live hot inode!
+        if allow_atomic_rename
+            && st.st_nlink == 0
+            && !ent.is_unlinked()
+            && self.try_adopt_peer_hydrated_inode(ent, &st)
+        {
+            return Ok(());
+        }
+
         // Only use atomic temp-file + rename when permitted, single-linked, AND parent_name still points to the EXACT same (dev, ino)!
         if allow_atomic_rename && st.st_nlink == 1 {
             if let Some((pid, target_name)) = pn {
                 if let Some(parent) = self.inodes.get(pid) {
                     let pfd = parent.fd_guard();
+                    // Acquire cross-node exclusive OFD lock on the original cold stub inode before streaming
+                    // so concurrent RWX writers serialize cleanly and never overwrite each other's hydrated data.
+                    let old_rw_fd = sys::open_proc_fd_owned(efd.as_raw_fd(), libc::O_RDWR).ok();
+                    if let Some(ref rw_fd) = old_rw_fd {
+                        #[allow(clippy::unnecessary_cast)]
+                        for _ in 0..600 {
+                            match sys::try_ofd_lock(rw_fd.as_raw_fd(), libc::F_WRLCK as i16) {
+                                Ok(()) => break,
+                                Err(libc::EAGAIN | libc::EACCES) => {
+                                    // Fast-path exit as soon as peer finishes renaming `target_name`
+                                    if let Ok(pst) =
+                                        sys::fstatat_nofollow(pfd.as_raw_fd(), &target_name)
+                                    {
+                                        if pst.st_dev != st.st_dev || pst.st_ino != st.st_ino {
+                                            break;
+                                        }
+                                    }
+                                    std::thread::sleep(Duration::from_millis(5));
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    }
+
+                    // Re-verify after acquiring cross-node lock whether a peer RWX node ALREADY hydrated `target_name`.
+                    if self.try_adopt_peer_hydrated_inode(ent, &st) {
+                        return Ok(());
+                    }
+                    if let Ok(re_st) = sys::fstat_empty_path(efd.as_raw_fd()) {
+                        if self.detect_tier(efd.as_raw_fd(), &re_st).is_none() {
+                            ent.set_tier(None);
+                            self.inodes.untrack_special_parent(ent);
+                            #[allow(clippy::unnecessary_cast)]
+                            ent.last_known_size
+                                .store(re_st.st_size as i64, Ordering::Release);
+                            return Ok(());
+                        }
+                    }
+
                     let still_same = sys::fstatat_nofollow(pfd.as_raw_fd(), &target_name)
                         .map(|pst| pst.st_dev == st.st_dev && pst.st_ino == st.st_ino)
                         .unwrap_or(false);
@@ -4089,30 +4276,47 @@ impl ArcFs {
                             ) {
                                 let _ = unsafe { libc::fsync(pdir_ro.as_raw_fd()) };
                             }
-                            if let Some(new_opath) = pre_opath
-                                .or_else(|| Self::open_child_opath(pfd.as_raw_fd(), &target_name).ok())
-                            {
-                                ent.replace_fd(new_opath);
-                                #[allow(clippy::unnecessary_cast)]
-                                self.inodes.rekey_dev_ino(
-                                    ent,
-                                    new_st.st_dev as u64,
-                                    new_st.st_ino as u64,
-                                );
+                            // Atomic single-winner stub retirement on the original cold inode:
+                            // guarantees at most ONE node across an RWX cluster emits `-ref_len`
+                            // even if the backing FS does not enforce cross-node OFD locks!
+                            let retire_fd = old_rw_fd
+                                .as_ref()
+                                .map(|f| f.as_raw_fd())
+                                .unwrap_or_else(|| efd.as_raw_fd());
+                            let retired = sys::removexattr_fd(retire_fd, c"user.arc.tier").is_ok();
+                            drop(old_rw_fd);
+
+                            // If a racing peer without cross-node OFD locks replaced target_name after our rename,
+                            // adopt the live on-disk inode rather than our now-unlinked pre_opath.
+                            let adopted_live = self.try_adopt_peer_hydrated_inode(ent, &new_st);
+                            if !adopted_live {
+                                if let Some(new_opath) = pre_opath.or_else(|| {
+                                    Self::open_child_opath(pfd.as_raw_fd(), &target_name).ok()
+                                }) {
+                                    ent.replace_fd(new_opath);
+                                    #[allow(clippy::unnecessary_cast)]
+                                    self.inodes.rekey_dev_ino(
+                                        ent,
+                                        new_st.st_dev as u64,
+                                        new_st.st_ino as u64,
+                                    );
+                                }
+                                ent.set_tier(None);
+                                self.inodes.untrack_special_parent(ent);
+                                ent.last_known_size.store(total as i64, Ordering::Release);
                             }
-                            ent.set_tier(None);
-                            self.inodes.untrack_special_parent(ent);
-                            ent.last_known_size.store(total as i64, Ordering::Release);
-                            if let Some(bid) = spec.managed_blob_id() {
-                                let _ = self.ledger.append_ref_delta(
-                                    self.storage_id(),
-                                    &self.node_name,
-                                    bid,
-                                    -(spec.ref_len() as i64),
-                                );
+                            if retired {
+                                if let Some(bid) = spec.managed_blob_id() {
+                                    let _ = self.ledger.append_ref_delta(
+                                        self.storage_id(),
+                                        &self.node_name,
+                                        bid,
+                                        -(spec.ref_len() as i64),
+                                    );
+                                }
+                                self.quota.add_s3(-(total as i64));
+                                self.quota.add_flash(total as i64);
                             }
-                            self.quota.add_s3(-(total as i64));
-                            self.quota.add_flash(total as i64);
                             return Ok(());
                         }
                     }
@@ -4209,20 +4413,151 @@ impl ArcFs {
             return Ok(0);
         }
 
-        // Untracked by FUSE cache: acquire exclusive OFD lock, re-verify stub, hydrate in-place safely!
-        let wfd = sys::open_proc_fd_owned(opath.as_raw_fd(), libc::O_RDWR)
-            .map_err(|e| anyhow!("open_proc_fd failed errno={}", e))?;
-        #[allow(clippy::unnecessary_cast)]
-        if sys::try_ofd_lock(wfd.as_raw_fd(), libc::F_WRLCK as i16).is_err() {
-            return Ok(0);
+        // Untracked by FUSE cache: prefer crash-atomic CoW `.arc_tmp` + `rename` for single-link files
+        // so an abrupt crash mid-warmup NEVER leaves a half-written file misclassified as hot!
+        let old_rw_fd = sys::open_proc_fd_owned(opath.as_raw_fd(), libc::O_RDWR).ok();
+        if let Some(ref rw_fd) = old_rw_fd {
+            #[allow(clippy::unnecessary_cast)]
+            if sys::try_ofd_lock(rw_fd.as_raw_fd(), libc::F_WRLCK as i16).is_err() {
+                return Ok(0);
+            }
         }
-        let cur_st = sys::fstat_empty_path(wfd.as_raw_fd())
+        let cur_st = sys::fstat_empty_path(opath.as_raw_fd())
             .map_err(|e| anyhow!("fstat locked failed errno={}", e))?;
         if cur_st.st_size > 0 {
             return Ok(0);
         }
-        let Some(cur_spec) = self.detect_tier(wfd.as_raw_fd(), &cur_st) else {
+        let Some(cur_spec) = self.detect_tier(opath.as_raw_fd(), &cur_st) else {
             return Ok(0);
+        };
+
+        if cur_st.st_nlink == 1 {
+            if let Some(fname_os) = clean.file_name() {
+                use std::os::unix::ffi::OsStrExt;
+                if let Ok(target_name) = CString::new(fname_os.as_bytes()) {
+                    let parent_rel = clean.parent().unwrap_or_else(|| std::path::Path::new(""));
+                    if let Ok(pfd) = sys::open_subpath_confined(
+                        &self.data_root,
+                        parent_rel,
+                        libc::O_RDONLY | libc::O_DIRECTORY,
+                    ) {
+                        let still_same = sys::fstatat_nofollow(pfd.as_raw_fd(), &target_name)
+                            .map(|pst| pst.st_dev == cur_st.st_dev && pst.st_ino == cur_st.st_ino)
+                            .unwrap_or(false);
+                        if still_same {
+                            let tmp_name =
+                                CString::new(format!(".arc_tmp.{}", Uuid::new_v4().simple()))
+                                    .unwrap();
+                            if let Ok(tfd) = sys::openat2_no_symlinks_owned(
+                                pfd.as_raw_fd(),
+                                &tmp_name,
+                                (libc::O_CREAT | libc::O_EXCL | libc::O_RDWR) as u64,
+                                0o600,
+                            ) {
+                                let mut tmp_file = File::from(tfd);
+                                if let Err(e) = self.stream_spec_into_file(&cur_spec, &mut tmp_file)
+                                {
+                                    drop(tmp_file);
+                                    let _ = unsafe {
+                                        libc::unlinkat(pfd.as_raw_fd(), tmp_name.as_ptr(), 0)
+                                    };
+                                    return Err(anyhow!("stream hydrate failed errno={}", e));
+                                }
+                                let _ = unsafe {
+                                    libc::fchown(
+                                        tmp_file.as_raw_fd(),
+                                        cur_st.st_uid,
+                                        cur_st.st_gid,
+                                    )
+                                };
+                                let _ = unsafe {
+                                    libc::fchmod(
+                                        tmp_file.as_raw_fd(),
+                                        (cur_st.st_mode & 0o7777) as libc::mode_t,
+                                    )
+                                };
+                                if let Ok(raw_xattrs) = sys::listxattr_fd(opath.as_raw_fd()) {
+                                    for item in raw_xattrs.split(|&b| b == 0) {
+                                        if item.is_empty() {
+                                            continue;
+                                        }
+                                        let xname = String::from_utf8_lossy(item);
+                                        if Self::is_allowed_user_xattr(&xname) {
+                                            if let Ok(cname) = CString::new(item) {
+                                                if let Ok(xval) =
+                                                    sys::getxattr_fd(opath.as_raw_fd(), &cname)
+                                                {
+                                                    let _ = sys::setxattr_fd(
+                                                        tmp_file.as_raw_fd(),
+                                                        &cname,
+                                                        &xval,
+                                                        0,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                let orig_times = [
+                                    libc::timespec {
+                                        tv_sec: cur_st.st_atime,
+                                        tv_nsec: cur_st.st_atime_nsec,
+                                    },
+                                    libc::timespec {
+                                        tv_sec: cur_st.st_mtime,
+                                        tv_nsec: cur_st.st_mtime_nsec,
+                                    },
+                                ];
+                                let _ = unsafe {
+                                    libc::futimens(tmp_file.as_raw_fd(), orig_times.as_ptr())
+                                };
+                                let _ = sys::fdatasync_fd(tmp_file.as_raw_fd());
+                                drop(tmp_file);
+
+                                if let Err(e) = sys::renameat2(
+                                    pfd.as_raw_fd(),
+                                    &tmp_name,
+                                    pfd.as_raw_fd(),
+                                    &target_name,
+                                    0,
+                                ) {
+                                    let _ = unsafe {
+                                        libc::unlinkat(pfd.as_raw_fd(), tmp_name.as_ptr(), 0)
+                                    };
+                                    return Err(anyhow!("warmup CoW rename failed errno={}", e));
+                                }
+                                let _ = unsafe { libc::fsync(pfd.as_raw_fd()) };
+                                let retire_fd = old_rw_fd
+                                    .as_ref()
+                                    .map(|f| f.as_raw_fd())
+                                    .unwrap_or_else(|| opath.as_raw_fd());
+                                if sys::removexattr_fd(retire_fd, c"user.arc.tier").is_ok() {
+                                    if let Some(bid) = cur_spec.managed_blob_id() {
+                                        let _ = self.ledger.append_ref_delta(
+                                            self.storage_id(),
+                                            &self.node_name,
+                                            bid,
+                                            -(cur_spec.ref_len() as i64),
+                                        );
+                                    }
+                                    self.quota.add_s3(-(sz as i64));
+                                    self.quota.add_flash(sz as i64);
+                                }
+                                drop(old_rw_fd);
+                                self.notify_inode_tier_changed(dev, ino, None);
+                                return Ok(sz);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Fallback in-place hydration for hardlinked files (`st_nlink > 1`)
+        let wfd = match old_rw_fd {
+            Some(f) => f,
+            None => sys::open_proc_fd_owned(opath.as_raw_fd(), libc::O_RDWR)
+                .map_err(|e| anyhow!("open_proc_fd failed errno={}", e))?,
         };
         let mut wfile = File::from(wfd);
         if let Err(e) = self.stream_spec_into_file(&cur_spec, &mut wfile) {
@@ -4314,7 +4649,8 @@ impl ArcFs {
             false
         };
 
-        let written = if !fh.is_writable_passthrough
+        let written = if self.writebuf_enabled.load(Ordering::Relaxed)
+            && !fh.is_writable_passthrough
             && !sys::is_o_direct(fh.flags)
             && !is_sync_handle
             && !kill_priv
@@ -4474,46 +4810,50 @@ impl ArcFs {
 
     fn op_fsync(&self, _hdr: &FuseInHeader, body: &[u8]) -> Result<(), i32> {
         let fs = read_struct::<FuseFsyncIn>(body).ok_or(libc::EINVAL)?;
-        if let Some(fh) = self.inodes.files.get(&fs.fh).map(|v| v.clone()) {
-            match fh.kind {
-                FileHandleKind::Hot { ref fd, .. } => {
-                    if let Some(ref ent) = fh.inode {
-                        let flushed = crate::writebuf::flush_inode_sync_ex(
-                            &ent.write_buf,
-                            &ent.has_dirty_writebuf,
-                            true,
-                        )?;
-                        if flushed > 0 && flushed <= 16384 {
-                            ent.sync_write_hint.store(true, Ordering::Relaxed);
-                        }
-                    } else if let Some(ent) = self.inodes.get(fh.nodeid) {
-                        self.flush_inode_writebuf(&ent)?;
+        let fh = self
+            .inodes
+            .files
+            .get(&fs.fh)
+            .map(|v| v.clone())
+            .ok_or(libc::EBADF)?;
+        match fh.kind {
+            FileHandleKind::Hot { ref fd, .. } => {
+                if let Some(ref ent) = fh.inode {
+                    let flushed = crate::writebuf::flush_inode_sync_ex(
+                        &ent.write_buf,
+                        &ent.has_dirty_writebuf,
+                        true,
+                    )?;
+                    if flushed > 0 && flushed <= 16384 {
+                        ent.sync_write_hint.store(true, Ordering::Relaxed);
                     }
+                } else if let Some(ent) = self.inodes.get(fh.nodeid) {
+                    self.flush_inode_writebuf(&ent)?;
+                }
+                let ret = if (fs.fsync_flags & 1) != 0 {
+                    sys::fdatasync_fd(fd.as_raw_fd())
+                } else {
+                    unsafe { libc::fsync(fd.as_raw_fd()) }
+                };
+                if ret != 0 {
+                    return Err(sys::last_errno());
+                }
+            }
+            FileHandleKind::HotLazyRead { ref inode, .. } => {
+                if inode.has_dirty_writebuf.load(Ordering::Acquire) {
+                    self.flush_inode_writebuf(inode)?;
+                    let fd_arc = inode.get_or_open_ro_fd(false)?;
                     let ret = if (fs.fsync_flags & 1) != 0 {
-                        sys::fdatasync_fd(fd.as_raw_fd())
+                        sys::fdatasync_fd(fd_arc.as_raw_fd())
                     } else {
-                        unsafe { libc::fsync(fd.as_raw_fd()) }
+                        unsafe { libc::fsync(fd_arc.as_raw_fd()) }
                     };
                     if ret != 0 {
                         return Err(sys::last_errno());
                     }
                 }
-                FileHandleKind::HotLazyRead { ref inode, .. } => {
-                    if inode.has_dirty_writebuf.load(Ordering::Acquire) {
-                        self.flush_inode_writebuf(inode)?;
-                        let fd_arc = inode.get_or_open_ro_fd(false)?;
-                        let ret = if (fs.fsync_flags & 1) != 0 {
-                            sys::fdatasync_fd(fd_arc.as_raw_fd())
-                        } else {
-                            unsafe { libc::fsync(fd_arc.as_raw_fd()) }
-                        };
-                        if ret != 0 {
-                            return Err(sys::last_errno());
-                        }
-                    }
-                }
-                _ => {}
             }
+            _ => {}
         }
         Ok(())
     }
@@ -4756,9 +5096,13 @@ impl ArcFs {
 
     fn op_fsyncdir(&self, body: &[u8]) -> Result<(), i32> {
         let fs = read_struct::<FuseFsyncIn>(body).ok_or(libc::EINVAL)?;
-        if let Some(dh) = self.inodes.dirs.get(&fs.fh) {
-            dh.stream.lock().fsync()?;
-        }
+        let dh = self
+            .inodes
+            .dirs
+            .get(&fs.fh)
+            .map(|v| v.clone())
+            .ok_or(libc::EBADF)?;
+        dh.stream.lock().fsync()?;
         Ok(())
     }
 

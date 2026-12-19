@@ -118,6 +118,8 @@ enum Command {
         namespace: String,
         #[arg(long, env = "POD_NAME", default_value = "arcio-controller-0")]
         pod_name: String,
+        #[arg(long, env = "POD_IP", default_value = "")]
+        pod_ip: String,
         #[command(flatten)]
         s3: S3Args,
     },
@@ -155,6 +157,14 @@ enum Command {
         nvme_l2_dir: Option<PathBuf>,
         #[arg(long, env = "ARCIO_NVME_L2_GB", default_value_t = 20)]
         nvme_l2_gb: u64,
+        /// Enable userspace write-behind buffer (set false for strict zero-loss on daemon SIGKILL/OOM)
+        #[arg(
+            long,
+            env = "ARCIO_WRITEBUF_ENABLED",
+            default_value_t = true,
+            action = clap::ArgAction::Set
+        )]
+        writebuf_enabled: bool,
         #[command(flatten)]
         s3: S3Args,
     },
@@ -187,9 +197,21 @@ async fn main() -> Result<()> {
             flash_root,
             namespace,
             pod_name,
+            pod_ip,
             s3,
         } => {
             let s3_client = s3.build_client()?;
+            let advertise_addr = {
+                let ip_str = pod_ip.trim();
+                let port = internal_addr
+                    .parse::<std::net::SocketAddr>()
+                    .map(|a| a.port())
+                    .unwrap_or(9107);
+                ip_str
+                    .parse::<std::net::IpAddr>()
+                    .ok()
+                    .map(|ip| std::net::SocketAddr::new(ip, port).to_string())
+            };
             run_controller(ControllerConfig {
                 endpoint,
                 internal_addr,
@@ -197,6 +219,7 @@ async fn main() -> Result<()> {
                 flash_root,
                 namespace,
                 pod_name,
+                advertise_addr,
                 internal_token,
                 s3: s3_client,
             })
@@ -215,6 +238,7 @@ async fn main() -> Result<()> {
             ram_cache_mb,
             nvme_l2_dir,
             nvme_l2_gb,
+            writebuf_enabled,
             s3,
         } => {
             let s3_client = s3.build_client()?;
@@ -233,6 +257,7 @@ async fn main() -> Result<()> {
                 ram_cache_mb,
                 nvme_l2_dir,
                 nvme_l2_gb,
+                writebuf_enabled,
                 s3: s3_client,
             })
             .await
@@ -258,17 +283,21 @@ mod tests {
             "false",
             "--kubelet-dir",
             "/data/kubelet",
+            "--writebuf-enabled",
+            "false",
         ])
         .unwrap();
         match parsed.cmd {
             Command::Node {
                 debug_addr,
                 kubelet_dir,
+                writebuf_enabled,
                 s3,
                 ..
             } => {
                 assert_eq!(debug_addr, "127.0.0.1:9109");
                 assert_eq!(kubelet_dir, PathBuf::from("/data/kubelet"));
+                assert!(!writebuf_enabled);
                 assert!(!s3.s3_path_style);
                 assert!(s3.build_client().unwrap().is_none());
             }

@@ -35,7 +35,7 @@ s3:
   caCertSecretKey: ""
 
 controller:
-  replicas: 1
+  replicas: 2
   runAsNonRoot: true
   runAsUser: 1000
   runAsGroup: 1000
@@ -53,6 +53,9 @@ node:
   ramCacheMb: 1024
   nvmeL2CacheDir: ""
   nvmeL2CacheGb: 20
+  # Set to false to disable userspace RAM write-behind buffering so every acknowledged write()
+  # lands synchronously on the backing flash FS (zero data loss even on abrupt arcio-node SIGKILL/OOM).
+  writeBufEnabled: true
   kubeletDir: /var/lib/kubelet
   debugAddr: "127.0.0.1:9109"
   tolerations:

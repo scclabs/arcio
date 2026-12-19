@@ -221,6 +221,14 @@ impl InodeEntry {
         prev == (INODE_UNLINKED_BIT | 1)
     }
 
+    pub fn is_unlinked(&self) -> bool {
+        (self.open_state.load(Ordering::Acquire) & INODE_UNLINKED_BIT) != 0
+    }
+
+    pub fn set_unlinked_flag(&self) {
+        self.open_state.fetch_or(INODE_UNLINKED_BIT, Ordering::AcqRel);
+    }
+
     /// Mark inode unlinked (`st_nlink == 0`). Returns `true` iff quota should be credited immediately
     /// (no open hot handles exist and not already marked unlinked); returns `false` if an active open handle
     /// will release the authoritative final size when closed in `op_release`.
@@ -305,6 +313,25 @@ impl DirStream {
         })
     }
 
+    pub fn from_owned_fd(fd: OwnedFd) -> Result<Self, i32> {
+        let raw = fd.into_raw_fd();
+        let ptr = unsafe { libc::fdopendir(raw) };
+        if ptr.is_null() {
+            let e = crate::sys::last_errno();
+            unsafe { libc::close(raw) };
+            return Err(e);
+        }
+        Ok(Self {
+            dir_ptr: ptr,
+            // Force first `seek_if_needed` after handoff to issue explicit rewinddir/seekdir
+            last_off: i64::MIN,
+        })
+    }
+
+    pub fn raw_fd(&self) -> RawFd {
+        unsafe { libc::dirfd(self.dir_ptr) }
+    }
+
     pub fn fsync(&self) -> Result<(), i32> {
         let fd = unsafe { libc::dirfd(self.dir_ptr) };
         if fd < 0 {
@@ -373,7 +400,7 @@ unsafe fn errno_location() -> *mut libc::c_int {
 }
 
 /// Serializable inode record for SCM_RIGHTS / memfd hot upgrade handoff
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SerializedInode {
     pub nodeid: u64,
     pub dev: u64,
@@ -383,6 +410,86 @@ pub struct SerializedInode {
     pub rel_path: Option<String>,
     #[serde(default)]
     pub is_pinned: bool,
+    /// Optional SCM_RIGHTS FD index for open-unlinked or actively opened inodes
+    #[serde(default)]
+    pub opath_fd_idx: Option<usize>,
+    #[serde(default)]
+    pub last_known_size: i64,
+    #[serde(default)]
+    pub is_unlinked: bool,
+    #[serde(default)]
+    pub tier: Option<TierSpec>,
+    #[serde(default)]
+    pub parent_nodeid: Option<u64>,
+    #[serde(default)]
+    pub parent_entry_name: Option<Vec<u8>>,
+    #[serde(default)]
+    pub is_special_parent: bool,
+    /// Optional SCM_RIGHTS FD index for materialized `cached_ro_fd` (preserves open-unlinked HotLazyRead)
+    #[serde(default)]
+    pub cached_ro_fd_idx: Option<usize>,
+    #[serde(default)]
+    pub cached_ro_fd_locked: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum SerializedFileHandleKind {
+    Hot {
+        fd_idx: usize,
+        holds_ofd_rdlock: bool,
+    },
+    HotLazyRead {
+        parent_nodeid: u64,
+    },
+    ColdRead {
+        spec: TierSpec,
+        parent_ino: u64,
+    },
+    VirtualStats {
+        snapshot: Vec<u8>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SerializedFileHandle {
+    pub fh: u64,
+    pub nodeid: u64,
+    pub flags: u32,
+    pub kind: SerializedFileHandleKind,
+    pub is_writable_passthrough: bool,
+    pub backing_id: Option<i32>,
+    pub lock_owner: u64,
+    pub last_read_end: u64,
+    pub seq_hits: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SerializedDirHandle {
+    pub dh: u64,
+    pub nodeid: u64,
+    pub fd_idx: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SerializedLockTable {
+    pub posix: Vec<(u64, Vec<RangeLock>)>,
+    pub flock: Vec<(u64, Vec<RangeLock>)>,
+}
+
+/// Pins `Arc<OwnedFd>` and `Arc<DirHandle>` lifetimes while raw FDs are queued for `sendmsg(SCM_RIGHTS)`.
+#[derive(Default)]
+pub struct HandoffFdPins {
+    pub owned_fds: Vec<Arc<OwnedFd>>,
+    pub dir_handles: Vec<Arc<DirHandle>>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct HandoffInodeExport {
+    pub inodes: Vec<SerializedInode>,
+    pub files: Vec<SerializedFileHandle>,
+    pub dirs: Vec<SerializedDirHandle>,
+    pub locks: SerializedLockTable,
+    pub next_fh: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -396,7 +503,7 @@ pub struct LockReq {
     pub is_flock: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RangeLock {
     pub owner: u64,
     pub start: u64,
@@ -504,6 +611,40 @@ impl LockTable {
     pub fn reset_shutdown(&self) {
         let mut g = self.state.lock();
         g.shutting_down = false;
+    }
+
+    pub fn export_locks(&self) -> SerializedLockTable {
+        let g = self.state.lock();
+        SerializedLockTable {
+            posix: g
+                .posix
+                .iter()
+                .map(|(k, v)| (*k, v.clone()))
+                .collect(),
+            flock: g
+                .flock
+                .iter()
+                .map(|(k, v)| (*k, v.clone()))
+                .collect(),
+        }
+    }
+
+    pub fn restore_locks(&self, snap: SerializedLockTable) {
+        let mut g = self.state.lock();
+        g.posix.clear();
+        g.flock.clear();
+        for (k, v) in snap.posix {
+            if !v.is_empty() {
+                g.posix.insert(k, v);
+            }
+        }
+        for (k, v) in snap.flock {
+            if !v.is_empty() {
+                g.flock.insert(k, v);
+            }
+        }
+        self.active_count
+            .store(g.posix.len() + g.flock.len(), Ordering::Release);
     }
 
     pub fn release_owner(&self, nodeid: u64, owner: u64) {
@@ -1085,115 +1226,448 @@ impl InodeTable {
     }
 
     pub fn export_inodes(&self, data_root: &Path, trash_root: &Path) -> Vec<SerializedInode> {
+        let mut dummy_fds = Vec::new();
+        let mut dummy_pins = HandoffFdPins::default();
+        self.export_handoff_state(data_root, trash_root, &mut dummy_fds, &mut dummy_pins, false)
+            .inodes
+    }
+
+    /// Export complete FUSE session state (inodes, open file handles, open dir handles, POSIX/flock locks,
+    /// `next_fh`, and SCM_RIGHTS FDs for open-unlinked / active descriptors).
+    pub fn export_handoff_state(
+        &self,
+        data_root: &Path,
+        trash_root: &Path,
+        fds_out: &mut Vec<RawFd>,
+        pins: &mut HandoffFdPins,
+        include_handle_fds: bool,
+    ) -> HandoffInodeExport {
         let _guards: Vec<_> = self.shards.iter().map(|m| m.lock()).collect();
-        self.by_nodeid
+
+        // Collect all nodeids currently referenced by open file or directory handles so their
+        // exact backing `O_PATH` FDs are transferred via SCM_RIGHTS even if unlinked or renamed!
+        let mut active_handle_nodeids: HashSet<u64> = HashSet::new();
+        if include_handle_fds {
+            for e in self.files.iter() {
+                let nid = e.value().nodeid;
+                if nid >= crate::abi::ARC_FIRST_DYNAMIC_NODEID {
+                    active_handle_nodeids.insert(nid);
+                }
+            }
+            for e in self.dirs.iter() {
+                let nid = e.value().nodeid;
+                if nid >= crate::abi::ARC_FIRST_DYNAMIC_NODEID {
+                    active_handle_nodeids.insert(nid);
+                }
+            }
+        }
+
+        let inodes: Vec<SerializedInode> = self
+            .by_nodeid
             .iter()
             .filter(|e| *e.key() >= crate::abi::ARC_FIRST_DYNAMIC_NODEID)
             .map(|e| {
-                let _ = crate::writebuf::flush_inode_sync(
-                    &e.value().write_buf,
-                    &e.value().has_dirty_writebuf,
-                );
-                let fd_arc = e.value().fd_guard();
-                let is_trash = e.value().is_trash();
+                let ent = e.value();
+                let _ = crate::writebuf::flush_inode_sync(&ent.write_buf, &ent.has_dirty_writebuf);
+                let fd_arc = ent.fd_guard();
+                let is_trash = ent.is_trash();
+                let is_unlinked = ent.is_unlinked();
                 let base = if is_trash { trash_root } else { data_root };
                 let rel_path = std::fs::read_link(format!("/proc/self/fd/{}", fd_arc.as_raw_fd()))
                     .ok()
                     .and_then(|p| {
+                        let s = p.to_string_lossy();
+                        if s.ends_with(" (deleted)") {
+                            return None;
+                        }
                         p.strip_prefix(base)
                             .ok()
                             .map(|r| r.to_string_lossy().into_owned())
                     });
+                let opath_fd_idx = if include_handle_fds
+                    && (is_unlinked
+                        || rel_path.is_none()
+                        || active_handle_nodeids.contains(e.key()))
+                {
+                    let idx = fds_out.len();
+                    fds_out.push(fd_arc.as_raw_fd());
+                    pins.owned_fds.push(fd_arc);
+                    Some(idx)
+                } else {
+                    None
+                };
+                let (parent_nodeid, parent_entry_name) = match *ent.parent_name.read() {
+                    Some((pid, ref cname)) => (Some(pid), Some(cname.as_bytes().to_vec())),
+                    None => (None, None),
+                };
+                let tier = if ent.has_tier.load(Ordering::Acquire) {
+                    ent.tier.read().clone()
+                } else {
+                    None
+                };
+                let (cached_ro_fd_idx, cached_ro_fd_locked) = if include_handle_fds {
+                    let ro_guard = ent.cached_ro_fd.lock();
+                    if let Some((ref ro_fd, has_lock)) = *ro_guard {
+                        let idx = fds_out.len();
+                        fds_out.push(ro_fd.as_raw_fd());
+                        pins.owned_fds.push(ro_fd.clone());
+                        (Some(idx), has_lock)
+                    } else {
+                        (None, false)
+                    }
+                } else {
+                    (None, false)
+                };
                 SerializedInode {
                     nodeid: *e.key(),
-                    dev: e.value().dev_val(),
-                    ino: e.value().ino_val(),
-                    lookup_cnt: e.value().lookup_cnt.load(Ordering::Acquire),
+                    dev: ent.dev_val(),
+                    ino: ent.ino_val(),
+                    lookup_cnt: ent.lookup_cnt.load(Ordering::Acquire),
                     is_trash_tree: is_trash,
                     rel_path,
-                    is_pinned: e.value().pinned(),
+                    is_pinned: ent.pinned(),
+                    opath_fd_idx,
+                    last_known_size: ent.last_known_size.load(Ordering::Acquire),
+                    is_unlinked,
+                    tier,
+                    parent_nodeid,
+                    parent_entry_name,
+                    is_special_parent: ent.is_special_parent.load(Ordering::Acquire),
+                    cached_ro_fd_idx,
+                    cached_ro_fd_locked,
                 }
             })
-            .collect()
+            .collect();
+
+        let mut files = Vec::new();
+        let mut dirs = Vec::new();
+        if include_handle_fds {
+            for e in self.files.iter() {
+                let fh_arc = e.value();
+                let kind = match &fh_arc.kind {
+                    FileHandleKind::Hot {
+                        fd,
+                        holds_ofd_rdlock,
+                    } => {
+                        let idx = fds_out.len();
+                        fds_out.push(fd.as_raw_fd());
+                        pins.owned_fds.push(fd.clone());
+                        SerializedFileHandleKind::Hot {
+                            fd_idx: idx,
+                            holds_ofd_rdlock: *holds_ofd_rdlock,
+                        }
+                    }
+                    FileHandleKind::HotLazyRead { parent_nodeid, .. } => {
+                        SerializedFileHandleKind::HotLazyRead {
+                            parent_nodeid: *parent_nodeid,
+                        }
+                    }
+                    FileHandleKind::ColdRead {
+                        spec, parent_ino, ..
+                    } => SerializedFileHandleKind::ColdRead {
+                        spec: spec.clone(),
+                        parent_ino: *parent_ino,
+                    },
+                    FileHandleKind::VirtualStats { snapshot } => {
+                        SerializedFileHandleKind::VirtualStats {
+                            snapshot: snapshot.clone(),
+                        }
+                    }
+                };
+                files.push(SerializedFileHandle {
+                    fh: fh_arc.fh,
+                    nodeid: fh_arc.nodeid,
+                    flags: fh_arc.flags,
+                    kind,
+                    is_writable_passthrough: fh_arc.is_writable_passthrough,
+                    backing_id: fh_arc.backing_id,
+                    lock_owner: fh_arc.lock_owner.load(Ordering::Acquire),
+                    last_read_end: fh_arc.last_read_end.load(Ordering::Acquire),
+                    seq_hits: fh_arc.seq_hits.load(Ordering::Acquire),
+                });
+            }
+
+            for e in self.dirs.iter() {
+                let dh_arc = e.value().clone();
+                let raw_fd = dh_arc.stream.lock().raw_fd();
+                if raw_fd >= 0 {
+                    let idx = fds_out.len();
+                    fds_out.push(raw_fd);
+                    pins.dir_handles.push(dh_arc.clone());
+                    dirs.push(SerializedDirHandle {
+                        dh: dh_arc.dh,
+                        nodeid: dh_arc.nodeid,
+                        fd_idx: idx,
+                    });
+                }
+            }
+        }
+
+        HandoffInodeExport {
+            inodes,
+            files,
+            dirs,
+            locks: self.locks.export_locks(),
+            next_fh: self.next_fh.load(Ordering::Acquire),
+        }
     }
 
-    /// Restore serialized kernel-referenced inodes after SCM_RIGHTS hot upgrade handoff.
+    /// Restore serialized kernel-referenced inodes after legacy v1 SCM_RIGHTS hot upgrade handoff.
     pub fn restore_inodes(
         &self,
         data_root: &Path,
         trash_root: &Path,
         serialized: &[SerializedInode],
     ) -> usize {
-        let _guards: Vec<_> = self.shards.iter().map(|m| m.lock()).collect();
-        let mut restored = 0usize;
+        let mut empty_fds: Vec<Option<OwnedFd>> = Vec::new();
+        self.restore_handoff_state(
+            data_root,
+            trash_root,
+            serialized,
+            &[],
+            &[],
+            SerializedLockTable::default(),
+            1,
+            &mut empty_fds,
+            |_| None,
+        )
+        .0
+    }
+
+    /// Restore full FUSE inode, open file handle, open dir handle, and lock state from SCM_RIGHTS handoff.
+    /// Returns `(restored_inodes, restored_files, restored_dirs)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn restore_handoff_state<F>(
+        &self,
+        data_root: &Path,
+        trash_root: &Path,
+        serialized_inodes: &[SerializedInode],
+        serialized_files: &[SerializedFileHandle],
+        serialized_dirs: &[SerializedDirHandle],
+        locks: SerializedLockTable,
+        next_fh: u64,
+        fds: &mut [Option<OwnedFd>],
+        precompute_cold_key: F,
+    ) -> (usize, usize, usize)
+    where
+        F: Fn(&TierSpec) -> Option<Arc<str>>,
+    {
+        let mut restored_inodes = 0usize;
         let mut max_nid = crate::abi::ARC_FIRST_DYNAMIC_NODEID;
-        for rec in serialized {
-            if rec.nodeid < crate::abi::ARC_FIRST_DYNAMIC_NODEID || rec.lookup_cnt == 0 {
-                continue;
+        {
+            let _guards: Vec<_> = self.shards.iter().map(|m| m.lock()).collect();
+            for rec in serialized_inodes {
+                if rec.nodeid < crate::abi::ARC_FIRST_DYNAMIC_NODEID || rec.lookup_cnt == 0 {
+                    continue;
+                }
+                max_nid = max_nid.max(rec.nodeid.saturating_add(1));
+
+                let opath = if let Some(idx) = rec.opath_fd_idx {
+                    if let Some(slot) = fds.get_mut(idx) {
+                        slot.take()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                let opath = match opath {
+                    Some(fd) => fd,
+                    None => {
+                        let Some(ref rel) = rec.rel_path else {
+                            continue;
+                        };
+                        let Ok(clean_rel) = arcio_common::validate_relative_subpath(rel) else {
+                            continue;
+                        };
+                        let base = if rec.is_trash_tree {
+                            trash_root
+                        } else {
+                            data_root
+                        };
+                        let Ok(fd) = crate::sys::open_subpath_confined(
+                            base,
+                            &clean_rel,
+                            crate::sys::O_PATH_FLAG | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                        ) else {
+                            continue;
+                        };
+                        fd
+                    }
+                };
+
+                let Ok(st) = crate::sys::fstat_empty_path(opath.as_raw_fd()) else {
+                    continue;
+                };
+                let dev = crate::sys::stat_dev(&st);
+                let ino = crate::sys::stat_ino(&st);
+                // Verify exact (dev, ino) identity so a replaced/deleted file never aliases an existing kernel nodeid
+                if dev != rec.dev || ino != rec.ino {
+                    continue;
+                }
+                if !rec.is_unlinked && self.by_dev_ino.contains_key(&(dev, ino)) {
+                    continue;
+                }
+                let pin_xattr_name = CString::new(arcio_common::XATTR_PIN).unwrap();
+                let is_pinned = rec.is_pinned
+                    || crate::sys::getxattr_fd(opath.as_raw_fd(), &pin_xattr_name)
+                        .map(|v| v == b"1" || v.eq_ignore_ascii_case(b"true"))
+                        .unwrap_or(false);
+                let parent_name = match (rec.parent_nodeid, rec.parent_entry_name.as_ref()) {
+                    (Some(pid), Some(bytes)) => CString::new(bytes.as_slice()).ok().map(|c| (pid, c)),
+                    _ => None,
+                };
+                let has_tier = rec.tier.is_some();
+                let init_size = if has_tier || rec.last_known_size > 0 {
+                    rec.last_known_size
+                } else {
+                    crate::sys::stat_size(&st)
+                };
+                let init_open_state = if rec.is_unlinked {
+                    INODE_UNLINKED_BIT
+                } else {
+                    0
+                };
+                let restored_ro_fd = rec
+                    .cached_ro_fd_idx
+                    .and_then(|idx| fds.get_mut(idx).and_then(|s| s.take()))
+                    .map(|fd| (Arc::new(fd), rec.cached_ro_fd_locked));
+                let ent = Arc::new(InodeEntry {
+                    nodeid: rec.nodeid,
+                    dev: AtomicU64::new(dev),
+                    ino: AtomicU64::new(ino),
+                    opath_fd: RwLock::new(Arc::new(opath)),
+                    lookup_cnt: AtomicU64::new(rec.lookup_cnt),
+                    is_trash_tree: AtomicBool::new(rec.is_trash_tree),
+                    is_pinned: AtomicBool::new(is_pinned),
+                    has_tier: AtomicBool::new(has_tier),
+                    is_special_parent: AtomicBool::new(false),
+                    has_dirty_writebuf: AtomicBool::new(false),
+                    sync_write_hint: AtomicBool::new(false),
+                    last_known_size: AtomicI64::new(init_size),
+                    cached_ctime_ns: AtomicU64::new(0),
+                    hydrate_lock: Mutex::new(()),
+                    cached_mode: AtomicU32::new(crate::sys::mode_u32(st.st_mode)),
+                    cached_gid: AtomicU32::new(st.st_gid),
+                    open_lazy_readers: AtomicU32::new(0),
+                    open_state: AtomicU32::new(init_open_state),
+                    cached_ro_fd: Mutex::new(restored_ro_fd),
+                    write_buf: Mutex::new(None),
+                    tier: RwLock::new(rec.tier.clone()),
+                    parent_name: RwLock::new(parent_name),
+                });
+                if rec.is_special_parent {
+                    if let (Some(pid), Some(bytes)) =
+                        (rec.parent_nodeid, rec.parent_entry_name.as_ref())
+                    {
+                        self.track_special_parent(&ent, pid, bytes);
+                    }
+                }
+                self.by_nodeid.insert(rec.nodeid, ent);
+                if !rec.is_unlinked {
+                    self.by_dev_ino.insert((dev, ino), rec.nodeid);
+                }
+                restored_inodes += 1;
             }
-            max_nid = max_nid.max(rec.nodeid.saturating_add(1));
-            let Some(ref rel) = rec.rel_path else {
-                continue;
-            };
-            let Ok(clean_rel) = arcio_common::validate_relative_subpath(rel) else {
-                continue;
-            };
-            let base = if rec.is_trash_tree {
-                trash_root
-            } else {
-                data_root
-            };
-            let Ok(opath) = crate::sys::open_subpath_confined(
-                base,
-                &clean_rel,
-                crate::sys::O_PATH_FLAG | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            ) else {
-                continue;
-            };
-            let Ok(st) = crate::sys::fstat_empty_path(opath.as_raw_fd()) else {
-                continue;
-            };
-            let dev = crate::sys::stat_dev(&st);
-            let ino = crate::sys::stat_ino(&st);
-            // Verify exact (dev, ino) identity so a replaced/deleted file never aliases an existing kernel nodeid
-            if dev != rec.dev || ino != rec.ino || self.by_dev_ino.contains_key(&(dev, ino)) {
-                continue;
-            }
-            let pin_xattr_name = CString::new(arcio_common::XATTR_PIN).unwrap();
-            let is_pinned = rec.is_pinned
-                || crate::sys::getxattr_fd(opath.as_raw_fd(), &pin_xattr_name)
-                    .map(|v| v == b"1" || v.eq_ignore_ascii_case(b"true"))
-                    .unwrap_or(false);
-            let ent = Arc::new(InodeEntry {
-                nodeid: rec.nodeid,
-                dev: AtomicU64::new(dev),
-                ino: AtomicU64::new(ino),
-                opath_fd: RwLock::new(Arc::new(opath)),
-                lookup_cnt: AtomicU64::new(rec.lookup_cnt),
-                is_trash_tree: AtomicBool::new(rec.is_trash_tree),
-                is_pinned: AtomicBool::new(is_pinned),
-                has_tier: AtomicBool::new(false),
-                is_special_parent: AtomicBool::new(false),
-                has_dirty_writebuf: AtomicBool::new(false),
-                sync_write_hint: AtomicBool::new(false),
-                last_known_size: AtomicI64::new(crate::sys::stat_size(&st)),
-                cached_ctime_ns: AtomicU64::new(0),
-                hydrate_lock: Mutex::new(()),
-                cached_mode: AtomicU32::new(crate::sys::mode_u32(st.st_mode)),
-                cached_gid: AtomicU32::new(st.st_gid),
-                open_lazy_readers: AtomicU32::new(0),
-                open_state: AtomicU32::new(0),
-                cached_ro_fd: Mutex::new(None),
-                write_buf: Mutex::new(None),
-                tier: RwLock::new(None),
-                parent_name: RwLock::new(None),
-            });
-            self.by_nodeid.insert(rec.nodeid, ent);
-            self.by_dev_ino.insert((dev, ino), rec.nodeid);
-            restored += 1;
+            self.next_nodeid.fetch_max(max_nid, Ordering::AcqRel);
         }
-        self.next_nodeid.fetch_max(max_nid, Ordering::AcqRel);
-        restored
+
+        let mut max_fh = next_fh.max(1);
+        let mut restored_files = 0usize;
+        for sfh in serialized_files {
+            max_fh = max_fh.max(sfh.fh.saturating_add(1));
+            let ent_opt = if sfh.nodeid == crate::abi::ARC_STATS_NODEID {
+                None
+            } else {
+                self.get(sfh.nodeid)
+            };
+            let kind = match &sfh.kind {
+                SerializedFileHandleKind::Hot {
+                    fd_idx,
+                    holds_ofd_rdlock,
+                } => {
+                    let Some(owned) = fds.get_mut(*fd_idx).and_then(|s| s.take()) else {
+                        continue;
+                    };
+                    if let Some(ref ent) = ent_opt {
+                        ent.inc_open_handle();
+                    }
+                    FileHandleKind::Hot {
+                        fd: Arc::new(owned),
+                        holds_ofd_rdlock: *holds_ofd_rdlock,
+                    }
+                }
+                SerializedFileHandleKind::HotLazyRead { parent_nodeid } => {
+                    let Some(ref ent) = ent_opt else {
+                        continue;
+                    };
+                    ent.open_lazy_readers.fetch_add(1, Ordering::AcqRel);
+                    ent.inc_open_handle();
+                    FileHandleKind::HotLazyRead {
+                        inode: ent.clone(),
+                        parent_nodeid: *parent_nodeid,
+                    }
+                }
+                SerializedFileHandleKind::ColdRead { spec, parent_ino } => {
+                    let Some(ref ent) = ent_opt else {
+                        continue;
+                    };
+                    let s3_key = precompute_cold_key(spec);
+                    FileHandleKind::ColdRead {
+                        spec: spec.clone(),
+                        parent_ino: *parent_ino,
+                        backing_opath: ent.fd_guard(),
+                        s3_key,
+                    }
+                }
+                SerializedFileHandleKind::VirtualStats { snapshot } => {
+                    FileHandleKind::VirtualStats {
+                        snapshot: snapshot.clone(),
+                    }
+                }
+            };
+            self.files.insert(
+                sfh.fh,
+                Arc::new(FileHandle {
+                    fh: sfh.fh,
+                    nodeid: sfh.nodeid,
+                    inode: ent_opt,
+                    flags: sfh.flags,
+                    kind,
+                    is_writable_passthrough: sfh.is_writable_passthrough,
+                    backing_id: sfh.backing_id,
+                    lock_owner: AtomicU64::new(sfh.lock_owner),
+                    last_read_end: AtomicU64::new(sfh.last_read_end),
+                    seq_hits: AtomicU32::new(sfh.seq_hits),
+                }),
+            );
+            restored_files += 1;
+        }
+
+        let mut restored_dirs = 0usize;
+        for sdh in serialized_dirs {
+            max_fh = max_fh.max(sdh.dh.saturating_add(1));
+            let Some(owned) = fds.get_mut(sdh.fd_idx).and_then(|s| s.take()) else {
+                continue;
+            };
+            let Ok(stream) = DirStream::from_owned_fd(owned) else {
+                continue;
+            };
+            self.dirs.insert(
+                sdh.dh,
+                Arc::new(DirHandle {
+                    dh: sdh.dh,
+                    nodeid: sdh.nodeid,
+                    stream: Mutex::new(stream),
+                }),
+            );
+            restored_dirs += 1;
+        }
+
+        self.next_fh.fetch_max(max_fh, Ordering::AcqRel);
+        self.locks.restore_locks(locks);
+        (restored_inodes, restored_files, restored_dirs)
     }
 }
 
@@ -1350,6 +1824,7 @@ mod tests {
                 is_trash_tree: false,
                 rel_path: Some("cold_a.bin".into()),
                 is_pinned: true,
+                ..Default::default()
             }],
         );
         assert_eq!(restored, 1);

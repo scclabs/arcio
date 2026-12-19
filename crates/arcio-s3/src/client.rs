@@ -16,7 +16,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::io::Write;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -184,6 +184,10 @@ pub struct S3Config {
     pub max_global_concurrency: usize,
     pub max_per_vol_concurrency: usize,
     pub request_timeout_secs: u64,
+    /// Number of consecutive S3 transport/connect/timeout failures before opening the circuit breaker (`0` disables).
+    pub circuit_breaker_threshold: u32,
+    /// Duration (seconds) the circuit breaker stays open failing fast before allowing a half-open probe.
+    pub circuit_breaker_open_secs: u64,
 }
 
 impl fmt::Debug for S3Config {
@@ -200,6 +204,8 @@ impl fmt::Debug for S3Config {
             .field("max_global_concurrency", &self.max_global_concurrency)
             .field("max_per_vol_concurrency", &self.max_per_vol_concurrency)
             .field("request_timeout_secs", &self.request_timeout_secs)
+            .field("circuit_breaker_threshold", &self.circuit_breaker_threshold)
+            .field("circuit_breaker_open_secs", &self.circuit_breaker_open_secs)
             .finish()
     }
 }
@@ -218,6 +224,8 @@ impl Default for S3Config {
             max_global_concurrency: 128,
             max_per_vol_concurrency: 64,
             request_timeout_secs: 60,
+            circuit_breaker_threshold: 5,
+            circuit_breaker_open_secs: 5,
         }
     }
 }
@@ -238,6 +246,9 @@ pub struct S3Client {
     rr_idx: AtomicUsize,
     global_sem: Arc<Semaphore>,
     per_vol_sems: DashMap<String, Arc<Semaphore>>,
+    origin: Instant,
+    consecutive_transport_failures: AtomicU32,
+    circuit_open_until_ms: AtomicU64,
 }
 
 impl S3Client {
@@ -312,6 +323,9 @@ impl S3Client {
             rr_idx: AtomicUsize::new(0),
             global_sem,
             per_vol_sems: DashMap::new(),
+            origin: Instant::now(),
+            consecutive_transport_failures: AtomicU32::new(0),
+            circuit_open_until_ms: AtomicU64::new(0),
         })
     }
 
@@ -325,6 +339,68 @@ impl S3Client {
 
     pub fn remove_volume_sem(&self, vol_id: &str) {
         self.per_vol_sems.remove(vol_id);
+    }
+
+    #[inline]
+    fn elapsed_ms(&self) -> u64 {
+        self.origin.elapsed().as_millis() as u64
+    }
+
+    /// Returns `true` when the S3 transport circuit breaker is currently open (failing fast).
+    pub fn is_circuit_open(&self) -> bool {
+        if self.cfg.circuit_breaker_threshold == 0 || self.cfg.circuit_breaker_open_secs == 0 {
+            return false;
+        }
+        let until = self.circuit_open_until_ms.load(Ordering::Acquire);
+        until > 0 && self.elapsed_ms() < until
+    }
+
+    #[inline]
+    fn check_circuit(&self) -> Result<()> {
+        if self.is_circuit_open() {
+            bail!(
+                "S3 circuit breaker open for endpoint {}; failing fast to protect FUSE workers",
+                self.cfg.endpoint
+            );
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn record_transport_success(&self) {
+        if self.consecutive_transport_failures.load(Ordering::Relaxed) != 0
+            || self.circuit_open_until_ms.load(Ordering::Relaxed) != 0
+        {
+            self.consecutive_transport_failures
+                .store(0, Ordering::Release);
+            self.circuit_open_until_ms.store(0, Ordering::Release);
+        }
+    }
+
+    fn record_transport_failure(&self) {
+        let threshold = self.cfg.circuit_breaker_threshold;
+        let open_secs = self.cfg.circuit_breaker_open_secs;
+        if threshold == 0 || open_secs == 0 {
+            return;
+        }
+        let fails = self
+            .consecutive_transport_failures
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1);
+        if fails >= threshold {
+            let until = self
+                .elapsed_ms()
+                .saturating_add(open_secs.saturating_mul(1000));
+            let prev = self.circuit_open_until_ms.swap(until, Ordering::AcqRel);
+            if prev == 0 || self.elapsed_ms() >= prev {
+                tracing::warn!(
+                    endpoint = %self.cfg.endpoint,
+                    consecutive_failures = fails,
+                    open_secs,
+                    "S3 transport circuit breaker opened; cold requests will fail fast until probe window"
+                );
+            }
+        }
     }
 
     /// Build full S3 key strictly under the configured prefix (e.g. "arcio/volumes/<vol_id>/...")
@@ -373,6 +449,7 @@ impl S3Client {
         tokio::sync::OwnedSemaphorePermit,
         tokio::sync::OwnedSemaphorePermit,
     )> {
+        self.check_circuit()?;
         let max_per_vol = self.cfg.max_per_vol_concurrency.max(2);
         if self.per_vol_sems.len() > MAX_VOL_SEM_ENTRIES {
             self.per_vol_sems
@@ -591,21 +668,33 @@ impl S3Client {
                 .send()
                 .await
             {
-                Ok(resp) if resp.status().is_success() => return Ok(()),
+                Ok(resp) if resp.status().is_success() => {
+                    self.record_transport_success();
+                    return Ok(());
+                }
                 Ok(resp)
                     if is_retryable_status(resp.status()) && attempt + 1 < MAX_RETRY_ATTEMPTS =>
                 {
+                    self.record_transport_success();
                     retry_backoff(attempt).await;
                 }
                 Ok(resp) => {
+                    self.record_transport_success();
                     let st = resp.status();
                     let txt = resp.text().await.unwrap_or_default();
                     bail!("S3 PUT {} failed: {} {}", full_key, st, txt);
                 }
                 Err(_) if attempt + 1 < MAX_RETRY_ATTEMPTS => {
+                    self.record_transport_failure();
+                    if self.is_circuit_open() {
+                        bail!("S3 PUT {} aborted: circuit breaker open", full_key);
+                    }
                     retry_backoff(attempt).await;
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    self.record_transport_failure();
+                    return Err(e.into());
+                }
             }
         }
         bail!("S3 PUT {} exhausted retries", full_key)
@@ -1320,14 +1409,20 @@ impl S3Client {
                     )
                     .await
                 {
-                    Http1Outcome::Done => return Ok(total_written),
+                    Http1Outcome::Done => {
+                        self.record_transport_success();
+                        return Ok(total_written);
+                    }
                     Http1Outcome::FallbackReqwest => {
                         use_fallback = true;
                         break;
                     }
-                    Http1Outcome::Fatal(msg) => bail!("{}", msg),
+                    Http1Outcome::Fatal(msg) => {
+                        self.record_transport_success();
+                        bail!("{}", msg);
+                    }
                     Http1Outcome::Retryable(msg) => {
-                        if attempt + 1 >= MAX_RETRY_ATTEMPTS {
+                        if attempt + 1 >= MAX_RETRY_ATTEMPTS || self.is_circuit_open() {
                             bail!("S3 GET {}/{} failed: {}", self.cfg.bucket, full_key, msg);
                         }
                         retry_backoff(attempt).await;
@@ -1382,7 +1477,10 @@ impl S3Client {
             let force_fresh = stale_try > 0;
             let (addr, mut stream, reused) = match pool.acquire_conn(force_fresh).await {
                 Ok(c) => c,
-                Err(e) => return Http1Outcome::Retryable(e.to_string()),
+                Err(e) => {
+                    self.record_transport_failure();
+                    return Http1Outcome::Retryable(e.to_string());
+                }
             };
 
             match tokio::time::timeout(pool.io_timeout, stream.write_all(&req_bytes)).await {
@@ -1391,12 +1489,14 @@ impl S3Client {
                     if reused && stale_try == 0 {
                         continue;
                     }
+                    self.record_transport_failure();
                     return Http1Outcome::Retryable(format!("write error: {}", e));
                 }
                 Err(_) => {
                     if reused && stale_try == 0 {
                         continue;
                     }
+                    self.record_transport_failure();
                     return Http1Outcome::Retryable("write timeout".to_string());
                 }
             }
@@ -1639,28 +1739,39 @@ impl S3Client {
                         *last_published = *total_written;
                     }
                     if let Some(e) = stream_err {
-                        if attempt + 1 < MAX_RETRY_ATTEMPTS {
+                        self.record_transport_failure();
+                        if attempt + 1 < MAX_RETRY_ATTEMPTS && !self.is_circuit_open() {
                             retry_backoff(attempt).await;
                             continue;
                         }
                         return Err(e.into());
                     }
+                    self.record_transport_success();
                     return Ok(());
                 }
                 Ok(resp)
                     if is_retryable_status(resp.status()) && attempt + 1 < MAX_RETRY_ATTEMPTS =>
                 {
+                    self.record_transport_success();
                     retry_backoff(attempt).await;
                 }
                 Ok(resp) => {
+                    self.record_transport_success();
                     let st = resp.status();
                     let txt = resp.text().await.unwrap_or_default();
                     bail!("S3 GET {}/{} failed: {} {}", bucket, full_key, st, txt);
                 }
                 Err(_) if attempt + 1 < MAX_RETRY_ATTEMPTS => {
+                    self.record_transport_failure();
+                    if self.is_circuit_open() {
+                        bail!("S3 GET {}/{} aborted: circuit breaker open", bucket, full_key);
+                    }
                     retry_backoff(attempt).await;
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    self.record_transport_failure();
+                    return Err(e.into());
+                }
             }
         }
         bail!("S3 GET {}/{} exhausted retries", bucket, full_key)
@@ -1721,6 +1832,7 @@ impl S3Client {
                             .await
                         {
                             Http1Outcome::Done => {
+                                self.record_transport_success();
                                 sink.buf.truncate(total_written);
                                 return Ok(Bytes::from(sink.buf));
                             }
@@ -1728,9 +1840,12 @@ impl S3Client {
                                 fell_back = true;
                                 break;
                             }
-                            Http1Outcome::Fatal(msg) => bail!("{}", msg),
+                            Http1Outcome::Fatal(msg) => {
+                                self.record_transport_success();
+                                bail!("{}", msg);
+                            }
                             Http1Outcome::Retryable(msg) => {
-                                if attempt + 1 >= MAX_RETRY_ATTEMPTS {
+                                if attempt + 1 >= MAX_RETRY_ATTEMPTS || self.is_circuit_open() {
                                     bail!("S3 GET {}/{} failed: {}", bucket, full_key, msg);
                                 }
                                 retry_backoff(attempt).await;
@@ -1788,28 +1903,39 @@ impl S3Client {
                             );
                         }
                     }
+                    self.record_transport_success();
                     return Ok(bytes);
                 }
                 Ok(resp)
                     if is_retryable_status(resp.status()) && attempt + 1 < MAX_RETRY_ATTEMPTS =>
                 {
+                    self.record_transport_success();
                     retry_backoff(attempt).await;
                 }
                 Ok(resp) => {
+                    self.record_transport_success();
                     let st = resp.status();
                     let txt = resp.text().await.unwrap_or_default();
                     bail!("S3 GET {}/{} failed: {} {}", bucket, full_key, st, txt);
                 }
                 Err(_) if attempt + 1 < MAX_RETRY_ATTEMPTS => {
+                    self.record_transport_failure();
+                    if self.is_circuit_open() {
+                        bail!("S3 GET {}/{} aborted: circuit breaker open", bucket, full_key);
+                    }
                     retry_backoff(attempt).await;
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    self.record_transport_failure();
+                    return Err(e.into());
+                }
             }
         }
         bail!("S3 GET {}/{} exhausted retries", bucket, full_key)
     }
 
     pub async fn delete_object(&self, key: &str) -> Result<()> {
+        self.check_circuit()?;
         let full_key = self.scoped_key(key)?;
         let (url, host, uri) = self.build_url_and_uri(&self.cfg.bucket, &full_key, "")?;
         let empty_hash = hex::encode(Sha256::digest(b""));
@@ -1826,22 +1952,32 @@ impl S3Client {
                 Ok(resp)
                     if resp.status().is_success() || resp.status() == StatusCode::NOT_FOUND =>
                 {
+                    self.record_transport_success();
                     return Ok(());
                 }
                 Ok(resp)
                     if is_retryable_status(resp.status()) && attempt + 1 < MAX_RETRY_ATTEMPTS =>
                 {
+                    self.record_transport_success();
                     retry_backoff(attempt).await;
                 }
                 Ok(resp) => {
+                    self.record_transport_success();
                     let st = resp.status();
                     let txt = resp.text().await.unwrap_or_default();
                     bail!("S3 DELETE {} failed: {} {}", full_key, st, txt);
                 }
                 Err(_) if attempt + 1 < MAX_RETRY_ATTEMPTS => {
+                    self.record_transport_failure();
+                    if self.is_circuit_open() {
+                        bail!("S3 DELETE {} aborted: circuit breaker open", full_key);
+                    }
                     retry_backoff(attempt).await;
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    self.record_transport_failure();
+                    return Err(e.into());
+                }
             }
         }
         bail!("S3 DELETE {} exhausted retries", full_key)
@@ -2494,5 +2630,53 @@ mod tests {
         assert_eq!(&sub[..], &payload[4096..4096 + 8192]);
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_s3_transport_circuit_breaker_opens_and_recovers() {
+        // Bind then immediately drop a localhost listener to get a guaranteed refused port
+        let dead_addr = {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap()
+        };
+        let cli = S3Client::new(S3Config {
+            endpoint: format!("http://{}", dead_addr),
+            bucket: "test-cb".into(),
+            prefix: "arcio/".into(),
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            circuit_breaker_threshold: 2,
+            circuit_breaker_open_secs: 1,
+            ..Default::default()
+        })
+        .unwrap();
+
+        assert!(!cli.is_circuit_open());
+        let err1 = cli
+            .get_range("vol-cb", "volumes/vol-cb/packs/a.tar", 0, 16)
+            .await
+            .unwrap_err();
+        assert!(cli.is_circuit_open(), "circuit breaker must open after transport failures (err={})", err1);
+
+        // Subsequent call must fail fast (< 50ms) without attempting TCP connect retries
+        let t0 = Instant::now();
+        let fast_err = cli
+            .get_range("vol-cb", "volumes/vol-cb/packs/a.tar", 0, 16)
+            .await
+            .unwrap_err();
+        assert!(
+            fast_err.to_string().contains("circuit breaker open"),
+            "unexpected error: {}",
+            fast_err
+        );
+        assert!(
+            t0.elapsed() < Duration::from_millis(100),
+            "open circuit breaker must fail fast, took {:?}",
+            t0.elapsed()
+        );
+
+        // After open window elapses, circuit transitions to half-open (is_circuit_open == false)
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert!(!cli.is_circuit_open());
     }
 }

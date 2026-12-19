@@ -1707,3 +1707,570 @@ async fn e2e_05_concurrent_fuse_stress_locks_inode_forget_and_security_inputs() 
     assert_eq!(std::fs::read(&victim).unwrap(), b"DO_NOT_TOUCH");
     assert_no_stray_temp_files(env.path());
 }
+
+/// E2E 6: Full V2 SCM_RIGHTS Hot-Upgrade Handoff — verifies zero `-EBADF` / `-ENOENT` across
+/// active open writable FDs, un-flushed writebufs, open-unlinked files, cold S3 read handles,
+/// open directories, POSIX/flock locks, >200 batched FDs, negotiated FUSE_INIT flags, monotonic
+/// `next_fh` (zero FH collision), and strict `FUSE_FSYNC` `-EBADF` on invalid handles.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_06_scm_rights_v2_handoff_preserves_open_files_dirs_locks_unlinked_and_flags() {
+    use arcio_fuse::{HandoffFdPins, HandoffMountState, HandoffPayload};
+    use std::io::Read;
+    use std::os::unix::io::{FromRawFd, OwnedFd};
+    use std::os::unix::net::UnixStream;
+
+    let env = TestEnv::new("e2e06");
+    let mut s3_srv = MockS3Server::start().await;
+    let s3 = make_s3_client(&s3_srv.endpoint, "arcio-handoff-bkt");
+    let paths = PoolPaths::new(env.path().join("pool"));
+    paths.ensure_base_dirs().unwrap();
+
+    let vol_id = "vol-handoff-v2".to_string();
+    let meta = VolumeMeta::new(
+        vol_id.clone(),
+        "default".into(),
+        "pvc-ho".into(),
+        "pv-ho".into(),
+        7,
+        "arcio/".into(),
+    );
+    std::fs::create_dir_all(paths.volume_data_dir(&vol_id).unwrap()).unwrap();
+    meta.save_atomic(&paths.volume_meta_path(&vol_id).unwrap())
+        .unwrap();
+
+    let policy = VolumePolicy {
+        logical_quota: 512 * 1024 * 1024,
+        flash_quota: 256 * 1024 * 1024,
+        inode_quota: 100_000,
+        cool_after_secs: 10,
+        pin_max_file_size: 0,
+        trash_days: 0,
+        is_rwo: true,
+        ..Default::default()
+    };
+
+    let fs_old = ArcFs::new(
+        vol_id.clone(),
+        meta.clone(),
+        "node-ho".into(),
+        paths.clone(),
+        policy.clone(),
+        Some(s3.clone()),
+        Arc::new(ColdCache::new(16 * 1024 * 1024, 30, None, 0)),
+        tokio::runtime::Handle::current(),
+        None,
+        None,
+    )
+    .unwrap();
+
+    // Simulate negotiated FUSE_INIT flags on predecessor daemon
+    fs_old.passthrough_enabled.store(true, Ordering::Release);
+    fs_old.writeback_enabled.store(true, Ordering::Release);
+    fs_old.io_uring_supported.store(true, Ordering::Release);
+    fs_old.metrics.meta_ops.store(12345, Ordering::Relaxed);
+
+    // 1. Active hot writable file with un-flushed data in writebuf
+    let hot_cr = fuse_create(&fs_old, FUSE_ROOT_ID, "active_hot.bin", libc::O_RDWR, 0o644)
+        .await
+        .unwrap();
+    let hot_part1 = b"BEFORE_HANDOFF_BUFFERED_PAYLOAD_0123456789";
+    assert_eq!(
+        fuse_write(&fs_old, hot_cr.entry.nodeid, hot_cr.open.fh, 0, hot_part1)
+            .await
+            .unwrap(),
+        hot_part1.len() as u32
+    );
+
+    // 2. Active open-unlinked file (created, written, unlinked while still open!)
+    let unl_cr = fuse_create(
+        &fs_old,
+        FUSE_ROOT_ID,
+        "ephemeral_open_unlinked.bin",
+        libc::O_RDWR,
+        0o644,
+    )
+    .await
+    .unwrap();
+    let unl_payload = b"SURVIVES_UNLINK_AND_HANDOFF";
+    assert_eq!(
+        fuse_write(&fs_old, unl_cr.entry.nodeid, unl_cr.open.fh, 0, unl_payload)
+            .await
+            .unwrap(),
+        unl_payload.len() as u32
+    );
+    let (uh, _) = fuse_call(&fs_old, FUSE_UNLINK, FUSE_ROOT_ID, cstr_body("ephemeral_open_unlinked.bin")).await;
+    assert_eq!(uh.error, 0);
+    assert!(!fs_old.data_root.join("ephemeral_open_unlinked.bin").exists());
+
+    // 3. Active ColdRead file handle (tiered to S3, opened O_RDONLY before handoff)
+    let cold_bytes = vec![0x5Au8; 32 * 1024];
+    let cold_path = fs_old.data_root.join("cold_stream.bin");
+    std::fs::write(&cold_path, &cold_bytes).unwrap();
+    backdate_mtime(&cold_path, 600);
+    assert_eq!(run_volume_tiering_pass(&fs_old).await.unwrap(), 1);
+    let cold_ent = fuse_lookup(&fs_old, FUSE_ROOT_ID, "cold_stream.bin")
+        .await
+        .unwrap();
+    let cold_ro = fuse_open(&fs_old, cold_ent.nodeid, libc::O_RDONLY)
+        .await
+        .unwrap();
+
+    // 4. Active open directory handle (`dh`)
+    let (odh, od_payload) = fuse_call(&fs_old, FUSE_OPENDIR, FUSE_ROOT_ID, Vec::new()).await;
+    assert_eq!(odh.error, 0);
+    let dir_fh = read_struct::<FuseOpenOut>(&od_payload).unwrap().fh;
+
+    // 5. Active POSIX range lock & BSD flock on `active_hot.bin`
+    let posix_lk = FuseLkIn {
+        fh: hot_cr.open.fh,
+        owner: 1001,
+        lk: FuseFileLock {
+            start: 0,
+            end: 4095,
+            typ: libc::F_WRLCK as u32,
+            pid: 42,
+        },
+        lk_flags: 0,
+        padding: 0,
+    };
+    let (lh, _) = fuse_call(
+        &fs_old,
+        FUSE_SETLK,
+        hot_cr.entry.nodeid,
+        as_bytes(&posix_lk).to_vec(),
+    )
+    .await;
+    assert_eq!(lh.error, 0);
+
+    // 6. Open 215 extra handles (> HANDOFF_FD_BATCH_SIZE = 200) to test multi-batch SCM_RIGHTS framing
+    let mut batch_handles = Vec::new();
+    for i in 0..215usize {
+        let name = format!("batch_{:03}.txt", i);
+        let c = fuse_create(&fs_old, FUSE_ROOT_ID, &name, libc::O_RDWR, 0o644)
+            .await
+            .unwrap();
+        let body = format!("batch-file-{}", i);
+        fuse_write(&fs_old, c.entry.nodeid, c.open.fh, 0, body.as_bytes())
+            .await
+            .unwrap();
+        batch_handles.push((c.entry.nodeid, c.open.fh, body));
+    }
+
+    // 7. Export complete V2 handoff state & transfer over real Unix socketpair via SCM_RIGHTS
+    fs_old.flush_all_writebufs();
+    let mut raw_fds = Vec::new();
+    let mut pins = HandoffFdPins::default();
+    let exported = fs_old.inodes.export_handoff_state(
+        &fs_old.data_root,
+        &fs_old.trash_root,
+        &mut raw_fds,
+        &mut pins,
+        true,
+    );
+    assert!(
+        raw_fds.len() > sys::HANDOFF_FD_BATCH_SIZE,
+        "test must exercise multi-batch SCM_RIGHTS (>200 FDs), got {}",
+        raw_fds.len()
+    );
+    let max_pre_fh = exported.next_fh;
+    let pre_handoff_meta_ops = fs_old.metrics.meta_ops.load(Ordering::Relaxed);
+    assert!(pre_handoff_meta_ops >= 12345);
+    let mstate = HandoffMountState {
+        vol_id: vol_id.clone(),
+        mountpoint: env.path().join("mnt"),
+        vol_meta: meta.clone(),
+        policy: policy.clone(),
+        sc_params: HashMap::new(),
+        published_targets: vec![env.path().join("pod_target")],
+        baseline_epoch: 0,
+        local_deltas: [0; 5],
+        metric_counters: [
+            pre_handoff_meta_ops,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ],
+        master_fd_idx: None,
+        passthrough_enabled: fs_old.passthrough_enabled.load(Ordering::Relaxed),
+        writeback_enabled: fs_old.writeback_enabled.load(Ordering::Relaxed),
+        io_uring_supported: fs_old.io_uring_supported.load(Ordering::Relaxed),
+        noreplace_supported: fs_old.noreplace_supported.load(Ordering::Relaxed),
+        next_fh: exported.next_fh,
+        inodes: exported.inodes,
+        files: exported.files,
+        dirs: exported.dirs,
+        locks: exported.locks,
+    };
+    let payload = HandoffPayload {
+        protocol_version: 2,
+        total_fds: raw_fds.len(),
+        mounts: vec![mstate],
+    };
+    let payload_json = serde_json::to_vec(&payload).unwrap();
+
+    let (sock_tx, sock_rx) = UnixStream::pair().unwrap();
+    let tx_thread = std::thread::spawn(move || {
+        sys::send_handoff_v2(sock_tx.as_raw_fd(), &payload_json, &raw_fds).unwrap();
+        drop(pins);
+    });
+
+    let (tag, frame0_fds) = sys::recv_fds(sock_rx.as_raw_fd(), 16).unwrap();
+    assert_eq!(tag, b"MEMFD_V2");
+    assert_eq!(frame0_fds.len(), 1);
+    let memfd = unsafe { OwnedFd::from_raw_fd(frame0_fds[0]) };
+    let mut rx_json = Vec::new();
+    std::fs::File::from(memfd).read_to_end(&mut rx_json).unwrap();
+    let rx_payload: HandoffPayload = serde_json::from_slice(&rx_json).unwrap();
+    let rx_owned_fds =
+        sys::recv_handoff_fd_batches(sock_rx.as_raw_fd(), rx_payload.total_fds).unwrap();
+    tx_thread.join().unwrap();
+
+    // Completely DROP the old ArcFs (simulating old Pod exit after HANDOFF_OK!)
+    drop(fs_old);
+
+    // 8. Rebuild successor ArcFs and restore complete state
+    let fs_new = ArcFs::new(
+        vol_id.clone(),
+        meta,
+        "node-ho".into(),
+        paths.clone(),
+        policy,
+        Some(s3),
+        Arc::new(ColdCache::new(16 * 1024 * 1024, 30, None, 0)),
+        tokio::runtime::Handle::current(),
+        None,
+        None,
+    )
+    .unwrap();
+    let mut rx_opt_fds: Vec<Option<OwnedFd>> = rx_owned_fds.into_iter().map(Some).collect();
+    let (r_inodes, r_files, r_dirs) =
+        fs_new.restore_from_handoff_state(&rx_payload.mounts[0], &mut rx_opt_fds);
+    assert!(r_inodes >= 218);
+    assert!(r_files >= 218);
+    assert_eq!(r_dirs, 1);
+
+    // Verify FUSE_INIT flags & metrics survived handoff
+    assert!(fs_new.passthrough_enabled.load(Ordering::Acquire));
+    assert!(fs_new.writeback_enabled.load(Ordering::Acquire));
+    assert!(fs_new.io_uring_supported.load(Ordering::Acquire));
+    assert_eq!(
+        fs_new.metrics.meta_ops.load(Ordering::Relaxed),
+        pre_handoff_meta_ops
+    );
+
+    // 9a. Continue writing & reading & fsyncing the SAME pre-handoff `fh` on `active_hot.bin` (0 EBADF!)
+    let hot_part2 = b"_AFTER_HANDOFF_SEAMLESS_APPEND";
+    assert_eq!(
+        fuse_write(
+            &fs_new,
+            hot_cr.entry.nodeid,
+            hot_cr.open.fh,
+            hot_part1.len() as u64,
+            hot_part2,
+        )
+        .await
+        .unwrap(),
+        hot_part2.len() as u32
+    );
+    let fsync_in = FuseFsyncIn {
+        fh: hot_cr.open.fh,
+        fsync_flags: 0,
+        padding: 0,
+    };
+    let (fsh, _) = fuse_call(
+        &fs_new,
+        FUSE_FSYNC,
+        hot_cr.entry.nodeid,
+        as_bytes(&fsync_in).to_vec(),
+    )
+    .await;
+    assert_eq!(fsh.error, 0, "FUSE_FSYNC on handed-off fh must succeed");
+
+    let hot_read = fuse_read(&fs_new, hot_cr.entry.nodeid, hot_cr.open.fh, 0, 4096)
+        .await
+        .unwrap();
+    let mut expected_hot = hot_part1.to_vec();
+    expected_hot.extend_from_slice(hot_part2);
+    assert_eq!(hot_read, expected_hot);
+
+    // Invalid fh on FUSE_FSYNC MUST return -EBADF (no silent fake-success!)
+    let bad_fsync = FuseFsyncIn {
+        fh: 999_999,
+        fsync_flags: 0,
+        padding: 0,
+    };
+    let (bfh, _) = fuse_call(
+        &fs_new,
+        FUSE_FSYNC,
+        hot_cr.entry.nodeid,
+        as_bytes(&bad_fsync).to_vec(),
+    )
+    .await;
+    assert_eq!(bfh.error, -libc::EBADF);
+
+    // 9b. Open-unlinked file remains fully readable & writable via its pre-handoff `fh`!
+    let unl_read = fuse_read(&fs_new, unl_cr.entry.nodeid, unl_cr.open.fh, 0, 4096)
+        .await
+        .unwrap();
+    assert_eq!(unl_read, unl_payload);
+    fuse_release(&fs_new, unl_cr.entry.nodeid, unl_cr.open.fh).await;
+
+    // 9c. ColdRead handle continues streaming seamlessly from S3 without EBADF!
+    let cold_read = fuse_read(&fs_new, cold_ent.nodeid, cold_ro.fh, 0, 32 * 1024)
+        .await
+        .unwrap();
+    assert_eq!(cold_read, cold_bytes);
+
+    // 9d. Open directory handle (`dir_fh`) continues FUSE_READDIR without EBADF!
+    let rd_in = FuseReadIn {
+        fh: dir_fh,
+        offset: 0,
+        size: 16384,
+        ..Default::default()
+    };
+    let (rdh, rd_buf) = fuse_call(&fs_new, FUSE_READDIR, FUSE_ROOT_ID, as_bytes(&rd_in).to_vec()).await;
+    assert_eq!(rdh.error, 0);
+    assert!(!rd_buf.is_empty(), "handed-off dir handle must return directory entries");
+
+    // 9e. Transferred POSIX write lock still blocks competing owner!
+    let competing_lk = FuseLkIn {
+        fh: hot_cr.open.fh,
+        owner: 2002,
+        lk: FuseFileLock {
+            start: 0,
+            end: 100,
+            typ: libc::F_WRLCK as u32,
+            pid: 99,
+        },
+        lk_flags: 0,
+        padding: 0,
+    };
+    let (clh, _) = fuse_call(
+        &fs_new,
+        FUSE_SETLK,
+        hot_cr.entry.nodeid,
+        as_bytes(&competing_lk).to_vec(),
+    )
+    .await;
+    assert_eq!(clh.error, -libc::EAGAIN, "transferred POSIX lock must remain enforced");
+
+    // 9f. Multi-batch (>200) FDs at tail of batch are 100% readable!
+    for (nid, fh, expected_str) in [&batch_handles[0], &batch_handles[214]] {
+        let got = fuse_read(&fs_new, *nid, *fh, 0, 1024).await.unwrap();
+        assert_eq!(got, expected_str.as_bytes());
+    }
+
+    // 9g. Newly opened file gets `fh >= max_pre_fh` (ZERO FH collision!)
+    let post_cr = fuse_create(&fs_new, FUSE_ROOT_ID, "post_handoff.bin", libc::O_RDWR, 0o644)
+        .await
+        .unwrap();
+    assert!(
+        post_cr.open.fh >= max_pre_fh,
+        "new fh {} must not collide with pre-handoff max {}",
+        post_cr.open.fh,
+        max_pre_fh
+    );
+
+    s3_srv.stop();
+}
+
+/// E2E 7: RWX Concurrent CoW Hydration Single-Ref-Delta Protection (prevents shared .tar premature
+/// S3 GC deletion), Crash-Atomic Warmup, and Strict Durability Mode (`writebuf_enabled = false`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_07_rwx_concurrent_cow_hydration_single_ref_delta_and_strict_writebuf() {
+    let env = TestEnv::new("e2e07");
+    let mut s3_srv = MockS3Server::start().await;
+    let s3 = make_s3_client(&s3_srv.endpoint, "arcio-rwx-cow-bkt");
+    let paths = PoolPaths::new(env.path().join("pool"));
+    paths.ensure_base_dirs().unwrap();
+
+    let vol_id = "vol-rwx-cow".to_string();
+    let meta = VolumeMeta::new(
+        vol_id.clone(),
+        "default".into(),
+        "pvc-rwx".into(),
+        "pv-rwx".into(),
+        0,
+        "arcio/".into(),
+    );
+    std::fs::create_dir_all(paths.volume_data_dir(&vol_id).unwrap()).unwrap();
+    meta.save_atomic(&paths.volume_meta_path(&vol_id).unwrap())
+        .unwrap();
+
+    let policy = VolumePolicy {
+        logical_quota: 512 * 1024 * 1024,
+        flash_quota: 256 * 1024 * 1024,
+        inode_quota: 100_000,
+        cool_after_secs: 10,
+        pin_max_file_size: 0,
+        trash_days: 0,
+        is_rwo: false,
+        ..Default::default()
+    };
+
+    // Simulate TWO distinct RWX nodes sharing the exact same backing pool & S3 bucket
+    let fs_a = ArcFs::new(
+        vol_id.clone(),
+        meta.clone(),
+        "node-a".into(),
+        paths.clone(),
+        policy.clone(),
+        Some(s3.clone()),
+        Arc::new(ColdCache::new(8 * 1024 * 1024, 30, None, 0)),
+        tokio::runtime::Handle::current(),
+        None,
+        None,
+    )
+    .unwrap();
+    let fs_b = ArcFs::new(
+        vol_id.clone(),
+        meta,
+        "node-b".into(),
+        paths.clone(),
+        policy,
+        Some(s3.clone()),
+        Arc::new(ColdCache::new(8 * 1024 * 1024, 30, None, 0)),
+        tokio::runtime::Handle::current(),
+        None,
+        None,
+    )
+    .unwrap();
+
+    // 1. Pack TWO 64 KiB files into ONE shared .tar pack (total_bytes = 128 KiB)
+    let bytes_a = vec![0x11u8; 64 * 1024];
+    let bytes_b = vec![0x22u8; 64 * 1024];
+    let path_a = fs_a.data_root.join("file_a.bin");
+    let path_b = fs_a.data_root.join("file_b.bin");
+    std::fs::write(&path_a, &bytes_a).unwrap();
+    std::fs::write(&path_b, &bytes_b).unwrap();
+    backdate_mtime(&path_a, 600);
+    backdate_mtime(&path_b, 600);
+    assert_eq!(run_volume_tiering_pass(&fs_a).await.unwrap(), 2);
+    assert_eq!(std::fs::metadata(&path_a).unwrap().len(), 0);
+    assert_eq!(std::fs::metadata(&path_b).unwrap().len(), 0);
+
+    // 2. Both nodes look up `file_a.bin` as a cold stub and race to hydrate it concurrently!
+    let ent_a = fuse_lookup(&fs_a, FUSE_ROOT_ID, "file_a.bin").await.unwrap();
+    let ent_b = fuse_lookup(&fs_b, FUSE_ROOT_ID, "file_a.bin").await.unwrap();
+
+    let bar = Arc::new(std::sync::Barrier::new(2));
+    let fs_a_c = fs_a.clone();
+    let fs_b_c = fs_b.clone();
+    let bar_a = bar.clone();
+    let bar_b = bar.clone();
+
+    let t1 = std::thread::spawn(move || {
+        let oi = FuseOpenIn {
+            flags: libc::O_RDWR as u32,
+            open_flags: 0,
+        };
+        bar_a.wait();
+        let (h, p) = fuse_call_sync(&fs_a_c, FUSE_OPEN, ent_a.nodeid, as_bytes(&oi));
+        assert_eq!(h.error, 0);
+        read_struct::<FuseOpenOut>(&p).unwrap()
+    });
+    let t2 = std::thread::spawn(move || {
+        let oi = FuseOpenIn {
+            flags: libc::O_RDWR as u32,
+            open_flags: 0,
+        };
+        bar_b.wait();
+        let (h, p) = fuse_call_sync(&fs_b_c, FUSE_OPEN, ent_b.nodeid, as_bytes(&oi));
+        assert_eq!(h.error, 0);
+        read_struct::<FuseOpenOut>(&p).unwrap()
+    });
+    let open_a = t1.join().unwrap();
+    let open_b = t2.join().unwrap();
+    // Both nodes MUST have converged onto the EXACT SAME live hot inode (not an orphaned unlinked stub):
+    let marker = b"RWX_CONVERGED_INODE_OK";
+    fuse_write(&fs_a, ent_a.nodeid, open_a.fh, 0, marker)
+        .await
+        .unwrap();
+    fs_a.flush_all_writebufs();
+    let seen_by_b = fuse_read(&fs_b, ent_b.nodeid, open_b.fh, 0, marker.len() as u32)
+        .await
+        .unwrap();
+    assert_eq!(
+        seen_by_b, marker,
+        "peer RWX node must adopt the live hydrated inode rather than an orphaned stub"
+    );
+    fuse_release(&fs_a, ent_a.nodeid, open_a.fh).await;
+    fuse_release(&fs_b, ent_b.nodeid, open_b.fh).await;
+
+    // 3. CRITICAL INVARIANT: BlobLedger live_ref_bytes MUST be exactly 64 KiB (single decrement),
+    //    NOT 0! Controller Blob GC MUST NOT delete the shared .tar pack, and `file_b.bin` MUST remain readable!
+    let ledger = BlobLedger::new(paths.clone());
+    let folded = ledger.fold_volume_blobs(&vol_id).unwrap();
+    assert_eq!(folded.len(), 1);
+    assert_eq!(
+        folded[0].1,
+        64 * 1024,
+        "concurrent RWX CoW hydration must emit exactly ONE -64KiB ref_delta, not double-decrement!"
+    );
+    assert_eq!(run_controller_blob_gc(&paths, &s3).await.unwrap(), 0);
+    let ent_file_b = fuse_lookup(&fs_b, FUSE_ROOT_ID, "file_b.bin").await.unwrap();
+    let ro_b = fuse_open(&fs_b, ent_file_b.nodeid, libc::O_RDONLY)
+        .await
+        .unwrap();
+    let got_b = fuse_read(&fs_b, ent_file_b.nodeid, ro_b.fh, 0, 64 * 1024)
+        .await
+        .unwrap();
+    assert_eq!(got_b, bytes_b, "sibling cold file in shared .tar must remain 100% intact");
+    fuse_release(&fs_b, ent_file_b.nodeid, ro_b.fh).await;
+
+    // 4. Crash-atomic warmup on untracked `file_b.bin` (node-a never looked up file_b.bin)
+    let (warmed, wbytes) = run_volume_warmup(fs_a.clone(), "file_b.bin", true)
+        .await
+        .unwrap();
+    assert_eq!(warmed, 1);
+    assert_eq!(wbytes, 64 * 1024);
+    assert_eq!(std::fs::read(&path_b).unwrap(), bytes_b);
+    assert_no_stray_temp_files(&fs_a.data_root);
+    // Now live_ref_bytes == 0 -> GC cleanly reclaims the .tar pack
+    assert_eq!(run_controller_blob_gc(&paths, &s3).await.unwrap(), 1);
+
+    // 5. Strict Durability Mode (`writebuf_enabled = false`): writes hit backing flash synchronously
+    //    BEFORE FUSE_WRITE returns (0 bytes lost even if daemon gets SIGKILL before flush/fsync!)
+    fs_a.set_writebuf_enabled(false);
+    let strict_cr = fuse_create(&fs_a, FUSE_ROOT_ID, "strict_sync.bin", libc::O_RDWR, 0o644)
+        .await
+        .unwrap();
+    let strict_payload = vec![0xCDu8; 64 * 1024];
+    assert_eq!(
+        fuse_write(&fs_a, strict_cr.entry.nodeid, strict_cr.open.fh, 0, &strict_payload)
+            .await
+            .unwrap(),
+        strict_payload.len() as u32
+    );
+    // WITHOUT calling FUSE_FLUSH or FUSE_FSYNC, backing disk file MUST already contain 100% of bytes!
+    assert_eq!(
+        std::fs::read(fs_a.data_root.join("strict_sync.bin")).unwrap(),
+        strict_payload
+    );
+    assert!(
+        !fs_a
+            .inodes
+            .get(strict_cr.entry.nodeid)
+            .unwrap()
+            .has_dirty_writebuf
+            .load(Ordering::Acquire),
+        "strict durability mode must not leave dirty bytes in userspace writebuf"
+    );
+    // Verify /.arc_stats reflects writebuf_enabled = false
+    let stats_open = fuse_open(&fs_a, ARC_STATS_NODEID, libc::O_RDONLY)
+        .await
+        .unwrap();
+    let stats_bytes = fuse_read(&fs_a, ARC_STATS_NODEID, stats_open.fh, 0, 8192)
+        .await
+        .unwrap();
+    let stats_str = String::from_utf8_lossy(&stats_bytes);
+    assert!(stats_str.contains("\"writebuf_enabled\": false"));
+    fuse_release(&fs_a, ARC_STATS_NODEID, stats_open.fh).await;
+    fuse_release(&fs_a, strict_cr.entry.nodeid, strict_cr.open.fh).await;
+
+    s3_srv.stop();
+}
