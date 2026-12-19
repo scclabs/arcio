@@ -642,6 +642,11 @@ impl Controller for ArcioControllerSvc {
         }
         self.state.tier_owners.remove(&vol_id);
         self.state.active_mounts.remove(&vol_id);
+        drop(_vguard);
+        drop(vlock);
+        self.state
+            .vol_op_locks
+            .remove_if(&vol_id, |_, lk| Arc::strong_count(lk) == 1);
         Ok(Response::new(DeleteVolumeResponse {}))
     }
 
@@ -1299,7 +1304,11 @@ async fn try_acquire_k8s_lease(
                 .unwrap_or(lease_dur_secs)
                 .max(5) as u64;
 
-            let can_acquire = if cur_holder.as_deref() == Some(holder) {
+            let can_acquire = if cur_holder
+                .as_deref()
+                .map(|h| h.is_empty() || h == holder)
+                .unwrap_or(true)
+            {
                 true
             } else {
                 let mut obs = observer.lock();
@@ -1917,6 +1926,24 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+
+        // Once node-2 also unmounts, DeleteVolume succeeds and cleans up vol_op_locks (no map leak)
+        let mut r_unmount2 = Request::new(ClaimTieringOwnershipRequest {
+            node_id: "node-2".into(),
+            mounted_volume_ids: vec![],
+        });
+        r_unmount2
+            .metadata_mut()
+            .insert(INTERNAL_TOKEN_HEADER, "tok".parse().unwrap());
+        int_svc.claim_tiering_ownership(r_unmount2).await.unwrap();
+        ctrl_svc
+            .delete_volume(Request::new(DeleteVolumeRequest {
+                volume_id: "vol-rwx".into(),
+                secrets: HashMap::new(),
+            }))
+            .await
+            .unwrap();
+        assert!(!state.vol_op_locks.contains_key("vol-rwx"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

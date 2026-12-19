@@ -800,12 +800,42 @@ async fn e2e_02_cold_tiering_pack_and_large_reads_cache_cow_warmup_and_gc() {
         .await
         .unwrap();
     assert_eq!(head, &large_data[..128 * 1024]);
+    let big_stat = String::from_utf8(fuse_getxattr(&fs, big_ent.nodeid, XATTR_STAT).await.unwrap())
+        .unwrap();
+    assert!(
+        big_stat.contains("tier=COLD_LARGE") && big_stat.contains("cached_in_ram=true"),
+        "expected COLD_LARGE cached_in_ram=true after read, got {}",
+        big_stat
+    );
     let tail_off = (large_len - 64 * 1024) as u64;
     let tail = fuse_read(&fs, big_ent.nodeid, big_open.fh, tail_off, 64 * 1024)
         .await
         .unwrap();
     assert_eq!(tail, &large_data[tail_off as usize..]);
     fuse_release(&fs, big_ent.nodeid, big_open.fh).await;
+
+    // O_RDONLY | O_CREAT on an existing cold stub MUST NOT hydrate it and MUST serve ColdRead!
+    let ro_cr = fuse_create(
+        &fs,
+        small_ent.nodeid,
+        "f1.bin",
+        libc::O_CREAT | libc::O_RDONLY,
+        0o644,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        fuse_read(&fs, ro_cr.entry.nodeid, ro_cr.open.fh, 0, 32 * 1024)
+            .await
+            .unwrap(),
+        expected_small["f1.bin"]
+    );
+    fuse_release(&fs, ro_cr.entry.nodeid, ro_cr.open.fh).await;
+    assert_eq!(
+        std::fs::metadata(small_dir.join("f1.bin")).unwrap().len(),
+        0,
+        "O_RDONLY|O_CREAT on cold stub must keep backing file 0B"
+    );
 
     // 3. Populate ColdCache L1 + NVMe L2 & verify cold read serves from cache even when S3 fails!
     let pack_key = keys
@@ -853,6 +883,56 @@ async fn e2e_02_cold_tiering_pack_and_large_reads_cache_cow_warmup_and_gc() {
     let (ch, cp) = fuse_call(&fs, FUSE_COPY_FILE_RANGE, f2_ent.nodeid, as_bytes(&cfr).to_vec()).await;
     assert_eq!(ch.error, 0);
     assert_eq!(read_struct::<FuseWriteOut>(&cp).unwrap().size, 32 * 1024);
+    // 4b. Zero-copy cold clone followed IMMEDIATELY by pwrite on the SAME open Hot handle
+    //     MUST hydrate in-place so written bytes persist on the live file (never lost to unlinked inode!)
+    let clone_rw_cr = fuse_create(
+        &fs,
+        small_ent.nodeid,
+        "f2_clone_rw.bin",
+        libc::O_CREAT | libc::O_RDWR,
+        0o644,
+    )
+    .await
+    .unwrap();
+    let cfr_rw = FuseCopyFileRangeIn {
+        fh_in: f2_open.fh,
+        off_in: 0,
+        nodeid_out: clone_rw_cr.entry.nodeid,
+        fh_out: clone_rw_cr.open.fh,
+        off_out: 0,
+        len: 32 * 1024,
+        flags: 0,
+    };
+    let (ch_rw, cp_rw) =
+        fuse_call(&fs, FUSE_COPY_FILE_RANGE, f2_ent.nodeid, as_bytes(&cfr_rw).to_vec()).await;
+    assert_eq!(ch_rw.error, 0);
+    assert_eq!(read_struct::<FuseWriteOut>(&cp_rw).unwrap().size, 32 * 1024);
+    assert_eq!(
+        std::fs::metadata(small_dir.join("f2_clone_rw.bin"))
+            .unwrap()
+            .len(),
+        0,
+        "zero-copy clone must start as 0B cold stub"
+    );
+    // Write directly onto the SAME open handle without reopening
+    fuse_write(
+        &fs,
+        clone_rw_cr.entry.nodeid,
+        clone_rw_cr.open.fh,
+        64,
+        b"INPLACE_CLONE_WRITE",
+    )
+    .await
+    .unwrap();
+    fuse_release(&fs, clone_rw_cr.entry.nodeid, clone_rw_cr.open.fh).await;
+    let mut exp_clone_rw = expected_small["f2.bin"].clone();
+    exp_clone_rw[64..64 + 19].copy_from_slice(b"INPLACE_CLONE_WRITE");
+    assert_eq!(
+        std::fs::read(small_dir.join("f2_clone_rw.bin")).unwrap(),
+        exp_clone_rw,
+        "write on same Hot handle after zero-copy cold clone must persist on disk!"
+    );
+
     fuse_release(&fs, f2_ent.nodeid, f2_open.fh).await;
     fuse_release(&fs, clone_cr.entry.nodeid, clone_cr.open.fh).await;
 

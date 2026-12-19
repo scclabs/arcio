@@ -13,6 +13,8 @@ use std::time::Duration;
 pub type DirEntryTuple = (u64, i64, u8, Vec<u8>);
 
 const INODE_INDEX_SHARDS: usize = 64;
+const INODE_UNLINKED_BIT: u32 = 1u32 << 31;
+const INODE_OPEN_COUNT_MASK: u32 = !INODE_UNLINKED_BIT;
 
 #[inline]
 fn dev_ino_shard(dev: u64, ino: u64) -> usize {
@@ -58,6 +60,8 @@ pub struct InodeEntry {
     pub cached_gid: AtomicU32,
     /// Active lazy read-only open handle count + shared lazily opened `(O_RDONLY fd, has_ofd_rdlock)`
     pub open_lazy_readers: AtomicU32,
+    /// Active hot open handle count (bits 0..30) + deferred-unlink bit (bit 31) for exact open-unlinked quota release
+    pub open_state: AtomicU32,
     pub cached_ro_fd: Mutex<Option<(Arc<OwnedFd>, bool)>>,
     /// Optional userspace coalescing write-behind buffer (`None` on idle / read-only inodes = 0 extra RAM)
     pub write_buf: Mutex<Option<Box<crate::writebuf::InodeWriteBuf>>>,
@@ -203,6 +207,27 @@ impl InodeEntry {
                 *g = None;
             }
         }
+    }
+
+    #[inline]
+    pub fn inc_open_handle(&self) {
+        self.open_state.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Decrement open hot handle count; returns `true` iff this was the LAST open handle on an unlinked inode.
+    #[inline]
+    pub fn dec_open_handle_and_take_unlinked(&self) -> bool {
+        let prev = self.open_state.fetch_sub(1, Ordering::AcqRel);
+        prev == (INODE_UNLINKED_BIT | 1)
+    }
+
+    /// Mark inode unlinked (`st_nlink == 0`). Returns `true` iff quota should be credited immediately
+    /// (no open hot handles exist and not already marked unlinked); returns `false` if an active open handle
+    /// will release the authoritative final size when closed in `op_release`.
+    #[inline]
+    pub fn mark_unlinked_and_check_immediate_credit(&self) -> bool {
+        let prev = self.open_state.fetch_or(INODE_UNLINKED_BIT, Ordering::AcqRel);
+        (prev & INODE_UNLINKED_BIT) == 0 && (prev & INODE_OPEN_COUNT_MASK) == 0
     }
 }
 
@@ -356,6 +381,8 @@ pub struct SerializedInode {
     pub lookup_cnt: u64,
     pub is_trash_tree: bool,
     pub rel_path: Option<String>,
+    #[serde(default)]
+    pub is_pinned: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -655,6 +682,7 @@ impl InodeTable {
             cached_mode: AtomicU32::new(0),
             cached_gid: AtomicU32::new(0),
             open_lazy_readers: AtomicU32::new(0),
+            open_state: AtomicU32::new(0),
             cached_ro_fd: Mutex::new(None),
             write_buf: Mutex::new(None),
             tier: RwLock::new(None),
@@ -682,6 +710,7 @@ impl InodeTable {
             cached_mode: AtomicU32::new(0),
             cached_gid: AtomicU32::new(0),
             open_lazy_readers: AtomicU32::new(0),
+            open_state: AtomicU32::new(0),
             cached_ro_fd: Mutex::new(None),
             write_buf: Mutex::new(None),
             tier: RwLock::new(None),
@@ -729,16 +758,28 @@ impl InodeTable {
 
     /// Track a symlink or cold stub's `(parent_nodeid, name)` so same-dir `op_rename` updates it in 0 syscalls.
     pub fn track_special_parent(&self, ent: &InodeEntry, parent_id: u64, name: &[u8]) {
-        if ent.is_special_parent.load(Ordering::Acquire) {
-            if let Some((old_pid, ref old_cname)) = *ent.parent_name.read() {
-                let old_bytes = old_cname.as_bytes();
-                if (old_pid != parent_id || old_bytes != name)
-                    && self
-                        .special_parents
-                        .remove_if(&(old_pid, old_bytes.to_vec()), |_, &v| v == ent.nodeid)
-                        .is_some()
-                {
-                    self.special_parent_count.fetch_sub(1, Ordering::Relaxed);
+        {
+            let mut pn_w = ent.parent_name.write();
+            if ent.is_special_parent.load(Ordering::Acquire) {
+                if let Some((old_pid, ref old_cname)) = *pn_w {
+                    let old_bytes = old_cname.as_bytes();
+                    if (old_pid != parent_id || old_bytes != name)
+                        && self
+                            .special_parents
+                            .remove_if(&(old_pid, old_bytes.to_vec()), |_, &v| v == ent.nodeid)
+                            .is_some()
+                    {
+                        self.special_parent_count.fetch_sub(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            let same = pn_w
+                .as_ref()
+                .map(|(pid, c)| *pid == parent_id && c.as_bytes() == name)
+                .unwrap_or(false);
+            if !same {
+                if let Ok(cname) = CString::new(name) {
+                    *pn_w = Some((parent_id, cname));
                 }
             }
         }
@@ -901,7 +942,11 @@ impl InodeTable {
                         ent.cached_ctime_ns.store(spec.ctime_ns, Ordering::Release);
                     }
                     if let Some(pn) = spec.parent_name {
-                        *ent.parent_name.write() = Some(pn);
+                        if ent.is_special_parent.load(Ordering::Acquire) {
+                            self.track_special_parent(ent.value(), pn.0, pn.1.as_bytes());
+                        } else {
+                            *ent.parent_name.write() = Some(pn);
+                        }
                     }
                     return ent.value().clone();
                 }
@@ -927,6 +972,7 @@ impl InodeTable {
             cached_mode: AtomicU32::new(0),
             cached_gid: AtomicU32::new(0),
             open_lazy_readers: AtomicU32::new(0),
+            open_state: AtomicU32::new(0),
             cached_ro_fd: Mutex::new(None),
             write_buf: Mutex::new(None),
             tier: RwLock::new(spec.tier),
@@ -1065,6 +1111,7 @@ impl InodeTable {
                     lookup_cnt: e.value().lookup_cnt.load(Ordering::Acquire),
                     is_trash_tree: is_trash,
                     rel_path,
+                    is_pinned: e.value().pinned(),
                 }
             })
             .collect()
@@ -1112,6 +1159,11 @@ impl InodeTable {
             if dev != rec.dev || ino != rec.ino || self.by_dev_ino.contains_key(&(dev, ino)) {
                 continue;
             }
+            let pin_xattr_name = CString::new(arcio_common::XATTR_PIN).unwrap();
+            let is_pinned = rec.is_pinned
+                || crate::sys::getxattr_fd(opath.as_raw_fd(), &pin_xattr_name)
+                    .map(|v| v == b"1" || v.eq_ignore_ascii_case(b"true"))
+                    .unwrap_or(false);
             let ent = Arc::new(InodeEntry {
                 nodeid: rec.nodeid,
                 dev: AtomicU64::new(dev),
@@ -1119,7 +1171,7 @@ impl InodeTable {
                 opath_fd: RwLock::new(Arc::new(opath)),
                 lookup_cnt: AtomicU64::new(rec.lookup_cnt),
                 is_trash_tree: AtomicBool::new(rec.is_trash_tree),
-                is_pinned: AtomicBool::new(false),
+                is_pinned: AtomicBool::new(is_pinned),
                 has_tier: AtomicBool::new(false),
                 is_special_parent: AtomicBool::new(false),
                 has_dirty_writebuf: AtomicBool::new(false),
@@ -1130,6 +1182,7 @@ impl InodeTable {
                 cached_mode: AtomicU32::new(crate::sys::mode_u32(st.st_mode)),
                 cached_gid: AtomicU32::new(st.st_gid),
                 open_lazy_readers: AtomicU32::new(0),
+                open_state: AtomicU32::new(0),
                 cached_ro_fd: Mutex::new(None),
                 write_buf: Mutex::new(None),
                 tier: RwLock::new(None),
@@ -1228,6 +1281,80 @@ mod tests {
         // Oversized forget must saturate to 0 and cleanly remove without underflow
         tbl.forget(ids[0], 100);
         assert!(tbl.get(ids[0]).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_special_parents_no_leak_on_parent_update_and_restore_preserves_pinned() {
+        let dir = std::env::temp_dir().join(format!("arcio_sp_test_{}", uuid::Uuid::new_v4()));
+        let trash = dir.join(".trash");
+        std::fs::create_dir_all(&trash).unwrap();
+        let file_p = dir.join("cold_a.bin");
+        std::fs::write(&file_p, b"").unwrap();
+        let f1 = std::fs::File::open(&dir).unwrap();
+        let f2 = std::fs::File::open(&trash).unwrap();
+        let tbl = InodeTable::new(f1.into(), 1, 1, f2.into(), 1, 2);
+
+        let md = std::fs::metadata(&file_p).unwrap();
+        use std::os::unix::fs::MetadataExt;
+        let ent = tbl.get_or_insert(InodeInsertSpec {
+            dev: md.dev(),
+            ino: md.ino(),
+            opath_fd: std::fs::File::open(&file_p).unwrap().into(),
+            size: 0,
+            ctime_ns: 0,
+            is_trash_tree: false,
+            is_pinned: true,
+            tier: None,
+            parent_name: Some((crate::abi::FUSE_ROOT_ID, CString::new("cold_a.bin").unwrap())),
+        });
+        tbl.track_special_parent(&ent, crate::abi::FUSE_ROOT_ID, b"cold_a.bin");
+        assert_eq!(tbl.special_parents.len(), 1);
+
+        // Re-inserting same (dev, ino) under a new parent_name must move special_parents without leaking!
+        let _ = tbl.get_or_insert(InodeInsertSpec {
+            dev: md.dev(),
+            ino: md.ino(),
+            opath_fd: std::fs::File::open(&file_p).unwrap().into(),
+            size: 0,
+            ctime_ns: 0,
+            is_trash_tree: false,
+            is_pinned: true,
+            tier: None,
+            parent_name: Some((crate::abi::FUSE_ROOT_ID, CString::new("cold_b.bin").unwrap())),
+        });
+        assert_eq!(tbl.special_parents.len(), 1);
+        assert!(tbl
+            .special_parents
+            .contains_key(&(crate::abi::FUSE_ROOT_ID, b"cold_b.bin".to_vec())));
+        tbl.untrack_special_parent(&ent);
+        assert_eq!(tbl.special_parents.len(), 0);
+
+        // Restore serialized pinned inode preserves `is_pinned`
+        let tbl2 = InodeTable::new(
+            std::fs::File::open(&dir).unwrap().into(),
+            1,
+            1,
+            std::fs::File::open(&trash).unwrap().into(),
+            1,
+            2,
+        );
+        let restored = tbl2.restore_inodes(
+            &dir,
+            &trash,
+            &[SerializedInode {
+                nodeid: ent.nodeid,
+                dev: md.dev(),
+                ino: md.ino(),
+                lookup_cnt: 1,
+                is_trash_tree: false,
+                rel_path: Some("cold_a.bin".into()),
+                is_pinned: true,
+            }],
+        );
+        assert_eq!(restored, 1);
+        assert!(tbl2.get(ent.nodeid).unwrap().pinned());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

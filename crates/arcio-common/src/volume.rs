@@ -11,6 +11,7 @@ use xxhash_rust::xxh3::xxh3_64;
 
 const MAX_WARMUP_PATHS: usize = 32;
 const MAX_TRASH_DAYS: u64 = 365;
+const MAX_TRASH_MIN_AGE_SECS: u64 = 86_400;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VolumeMeta {
@@ -186,7 +187,7 @@ impl VolumePolicy {
         }
         if let Some(v) = params.get("trashMinAge") {
             if let Ok(s) = parse_duration_secs(v) {
-                p.trash_min_age_secs = s;
+                p.trash_min_age_secs = s.min(MAX_TRASH_MIN_AGE_SECS);
             }
         }
         if let Some(v) = params.get("volTrashDays") {
@@ -296,7 +297,7 @@ impl VolumePolicy {
         }
         if let Some(v) = ann.get("arcio.io/trash-min-age") {
             if let Ok(s) = parse_duration_secs(v) {
-                self.trash_min_age_secs = s;
+                self.trash_min_age_secs = s.min(MAX_TRASH_MIN_AGE_SECS);
             }
         }
         if let Some(v) = ann.get("arcio.io/warmup-paths") {
@@ -503,6 +504,7 @@ mod tests {
         evil_ann.insert("arcio.io/data-iops".into(), "999999".into());
         evil_ann.insert("arcio.io/cool-after".into(), "disabled".into());
         evil_ann.insert("arcio.io/trash-days".into(), "999".into());
+        evil_ann.insert("arcio.io/trash-min-age".into(), "9999999d".into());
         evil_ann.insert(
             "arcio.io/warmup-paths".into(),
             "../../victim/data, valid/sub".into(),
@@ -517,6 +519,7 @@ mod tests {
         assert_eq!(p.data_iops, 1000);
         assert_eq!(p.cool_after_secs, 24 * 3600);
         assert_eq!(p.trash_days, 7);
+        assert_eq!(p.trash_min_age_secs, MAX_TRASH_MIN_AGE_SECS);
         assert_eq!(p.warmup_paths, vec!["valid/sub".to_string()]);
     }
 

@@ -52,7 +52,7 @@ spec:
             - name: RUST_LOG
               value: "info"
             - name: ARCIO_CONTROL_GID
-              value: {{ .Values.controller.fsGroup | default 1000 | quote }}
+              value: {{ if not (kindIs "invalid" .Values.controller.fsGroup) }}{{ .Values.controller.fsGroup | quote }}{{ else }}"1000"{{ end }}
             - name: ARCIO_INTERNAL_TOKEN
               valueFrom:
                 secretKeyRef:

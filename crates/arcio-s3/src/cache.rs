@@ -447,14 +447,16 @@ impl LargeChunkSlot {
         }
         let need_end = off.saturating_add(dst.len()).min(self.expected_len);
 
-        // Lock-free fast path (L3 cache hit or already-arrived progressive prefix)
-        let avail = self.filled.load(Ordering::Acquire);
+        // Lock-free fast path (L3 cache hit or already-arrived progressive prefix).
+        // Load `state` BEFORE `filled` (paired with `mark_complete`'s `filled` then `state` stores)
+        // so observing `STATE_COMPLETE` guarantees `avail` reflects `final_len` (no spurious 0B EOF!).
         let st = self.state.load(Ordering::Acquire);
-        if avail >= need_end || st == STATE_COMPLETE {
-            return Ok(self.copy_ready_and_mark(off, dst, avail, now_ms));
-        }
         if st == STATE_FAILED {
             return Err(libc::EIO);
+        }
+        let avail = self.filled.load(Ordering::Acquire);
+        if avail >= need_end || st == STATE_COMPLETE {
+            return Ok(self.copy_ready_and_mark(off, dst, avail, now_ms));
         }
 
         // Progressive wait path (Dekker/SeqCst prevents lost wakeup with zero mutex on uncontended publish)
@@ -463,19 +465,22 @@ impl LargeChunkSlot {
         let deadline = Instant::now() + timeout;
         let mut g = self.wait_mu.lock();
         loop {
-            let avail = self.filled.load(Ordering::SeqCst);
             let st = self.state.load(Ordering::SeqCst);
+            if st == STATE_FAILED {
+                return Err(libc::EIO);
+            }
+            let avail = self.filled.load(Ordering::SeqCst);
             if avail >= need_end || st == STATE_COMPLETE {
                 drop(g);
                 return Ok(self.copy_ready_and_mark(off, dst, avail, now_ms));
             }
-            if st == STATE_FAILED {
-                return Err(libc::EIO);
-            }
             let wait_res = self.wait_cv.wait_until(&mut g, deadline);
             if wait_res.timed_out() {
-                let avail2 = self.filled.load(Ordering::SeqCst);
                 let st2 = self.state.load(Ordering::SeqCst);
+                if st2 == STATE_FAILED {
+                    return Err(libc::EIO);
+                }
+                let avail2 = self.filled.load(Ordering::SeqCst);
                 if avail2 >= need_end || st2 == STATE_COMPLETE {
                     drop(g);
                     return Ok(self.copy_ready_and_mark(off, dst, avail2, now_ms));
@@ -665,10 +670,10 @@ impl ColdCache {
         let origin = Instant::now();
         let ram_limit = ram_limit_bytes.max(4096);
         let idle_secs = idle_reclaim_secs.max(5);
-        // Cap `COLD_LARGE` streaming cache at min(ram_limit / 2, 384 MiB) = up to 48 warm 8 MiB slabs:
-        // plenty for 4+ streams x 6 lookahead (192 MiB) while staying far below 2 GiB container limit!
-        let large_limit_bytes = (ram_limit / 2).clamp(64 * 1024 * 1024, 384 * 1024 * 1024);
-        let max_warm_slabs = (large_limit_bytes / (LARGE_COLD_CHUNK_BYTES as usize)).max(8);
+        // Cap `COLD_LARGE` streaming cache at min(ram_limit / 2, 384 MiB), without exceeding small `ram_limit`.
+        let large_min = ram_limit.min(64 * 1024 * 1024);
+        let large_limit_bytes = (ram_limit / 2).min(384 * 1024 * 1024).max(large_min);
+        let max_warm_slabs = (large_limit_bytes / (LARGE_COLD_CHUNK_BYTES as usize)).max(1);
         let prefetch_conc = std::env::var("ARCIO_S3_LARGE_PREFETCH_CONCURRENCY")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
@@ -798,7 +803,10 @@ impl ColdCache {
             let Some(k) = cand else {
                 break;
             };
-            if let Some((_, slot)) = self.large_slots.remove(&k) {
+            if let Some((_, slot)) = self
+                .large_slots
+                .remove_if(&k, |_, s| s.marked_consumed.load(Ordering::Acquire))
+            {
                 self.large_bytes
                     .fetch_sub(slot.expected_len, Ordering::Relaxed);
             }
@@ -818,16 +826,11 @@ impl ColdCache {
             let Some(k) = cand else {
                 break;
             };
-            let removable = self
-                .large_slots
-                .get(&k)
-                .map(|s| s.state.load(Ordering::Acquire) != STATE_DOWNLOADING)
-                .unwrap_or(false);
-            if removable {
-                if let Some((_, slot)) = self.large_slots.remove(&k) {
-                    self.large_bytes
-                        .fetch_sub(slot.expected_len, Ordering::Relaxed);
-                }
+            if let Some((_, slot)) = self.large_slots.remove_if(&k, |_, s| {
+                s.state.load(Ordering::Acquire) != STATE_DOWNLOADING
+            }) {
+                self.large_bytes
+                    .fetch_sub(slot.expected_len, Ordering::Relaxed);
             } else if self.large_slots.contains_key(&k) {
                 self.large_order.lock().push_back(k);
             }
@@ -875,6 +878,9 @@ impl ColdCache {
         let chunk_start = chunk_idx * LARGE_COLD_CHUNK_BYTES;
         let chunk_len =
             (total_size.saturating_sub(chunk_start)).min(LARGE_COLD_CHUNK_BYTES) as usize;
+        if chunk_len == 0 {
+            anyhow::bail!("empty large cold chunk requested for {}#c{}", s3_key, chunk_idx);
+        }
         let now_ms = self.now_ms();
 
         // Optional NVMe L2 check before hitting S3
@@ -887,7 +893,7 @@ impl ColdCache {
                     let slab = self.slab_pool.acquire()?;
                     let dst = unsafe { std::slice::from_raw_parts_mut(slab.ptr, chunk_len) };
                     if let Ok(got) = read_all_at(&f, dst, payload_start) {
-                        if got > 0 {
+                        if got == chunk_len {
                             let slot = Arc::new(LargeChunkSlot::new(slab, chunk_len, now_ms));
                             slot.mark_complete(got);
                             let inserted = self.insert_large_slot(key, slot.clone());
@@ -895,6 +901,8 @@ impl ColdCache {
                         }
                     }
                 }
+                // Corrupt or truncated NVMe L2 entry: remove and fall back to S3
+                let _ = std::fs::remove_file(&p);
             }
         }
 
@@ -975,25 +983,27 @@ impl ColdCache {
         slot: Arc<LargeChunkSlot>,
     ) -> Arc<LargeChunkSlot> {
         let len = slot.expected_len;
-        let out = match self.large_slots.entry(key.clone()) {
+        let (out, pushed) = match self.large_slots.entry(key.clone()) {
             dashmap::mapref::entry::Entry::Occupied(mut occ) => {
                 if occ.get().is_failed() {
                     let old_len = occ.get().expected_len;
                     occ.insert(slot.clone());
                     self.large_bytes.fetch_sub(old_len, Ordering::Relaxed);
                     self.large_bytes.fetch_add(len, Ordering::Relaxed);
-                    slot
+                    (slot, true)
                 } else {
-                    occ.get().clone()
+                    (occ.get().clone(), false)
                 }
             }
             dashmap::mapref::entry::Entry::Vacant(vac) => {
                 vac.insert(slot.clone());
                 self.large_bytes.fetch_add(len, Ordering::Relaxed);
-                slot
+                (slot, true)
             }
         };
-        self.large_order.lock().push_back(key);
+        if pushed {
+            self.large_order.lock().push_back(key);
+        }
         out
     }
 
@@ -1665,5 +1675,51 @@ mod tests {
         assert_eq!(freed, LARGE_COLD_CHUNK_BYTES as usize);
         assert_eq!(pool_zero_idle.warm_free_count(), 0);
         assert_eq!(pool_zero_idle.allocated_bytes.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn test_large_chunk_slot_concurrent_mark_complete_never_returns_spurious_eof() {
+        let origin = Instant::now();
+        let pool = ColdSlabPool::new(origin, LARGE_COLD_CHUNK_BYTES as usize, 4, 5_000);
+        for iter in 0..500usize {
+            let slab = pool.acquire().unwrap();
+            let slot = Arc::new(LargeChunkSlot::new(slab, 65536, 0));
+            let w_slot = slot.clone();
+            let pattern = ((iter & 0xFF) as u8).wrapping_add(1);
+            let writer = std::thread::spawn(move || {
+                unsafe {
+                    std::slice::from_raw_parts_mut(w_slot.slab.ptr, 65536).fill(pattern);
+                }
+                w_slot.mark_complete(65536);
+            });
+            let mut dst = vec![0u8; 65536];
+            let (n, _) = slot
+                .read_into_blocking(0, &mut dst, 1, Duration::from_secs(5))
+                .unwrap();
+            writer.join().unwrap();
+            assert_eq!(n, 65536, "iteration {} observed truncated/EOF read", iter);
+            assert!(dst.iter().all(|&b| b == pattern));
+        }
+    }
+
+    #[test]
+    fn test_large_consumed_stale_entry_does_not_evict_active_reinserted_slot() {
+        let cache = ColdCache::new(16 * 1024 * 1024, 30, None, 0);
+        // Small RAM limit must NOT exceed ram_limit_bytes in large_limit_bytes
+        assert!(cache.large_limit_bytes <= cache.ram_limit_bytes);
+
+        let key: Arc<str> = Arc::from("arcio/volumes/v/large/l_1");
+        let slab1 = cache.slab_pool.acquire().unwrap();
+        let active_slot = Arc::new(LargeChunkSlot::new(slab1, LARGE_COLD_CHUNK_BYTES as usize, 0));
+        // Insert an actively downloading (unconsumed) slot
+        cache.insert_large_slot((key.clone(), 0), active_slot.clone());
+        // Simulate a stale entry remaining in `large_consumed` from an earlier eviction of the same key
+        cache.mark_large_chunk_consumed(&key, 0);
+        // Trigger room reclamation — MUST NOT evict `active_slot` because its `marked_consumed` is false!
+        cache.make_room_for_large_slot(cache.large_limit_bytes);
+        assert!(
+            cache.get_large_slot(&key, 0).is_some(),
+            "stale large_consumed entry must not evict actively downloading re-inserted slot"
+        );
     }
 }

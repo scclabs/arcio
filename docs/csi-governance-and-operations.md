@@ -26,16 +26,19 @@ ArcIO 编译为单一轻量 Rust 二进制 `arcd`（辅以运维工具 `arcctl`�
 
 | 参数名 | 默认值 | 说明 |
 | :--- | :---: | :--- |
-| `poolName` | `"default"` | 对应 `arcio-system` 中绑定的全闪 Backing PVC + S3 存储池名称（支持一套集群划分多个混闪池） |
 | `pathPattern` | `"${.PVC.namespace}-${.PVC.name}-${.PV.name}"` | `CreateVolume` 时直接渲染为 CSI `volume_id`（`volumeHandle`）与底层 `/mnt/flash/volumes/<vol_id>` 目录名，实现全闪目录、S3 前缀与 K8s PV 1:1 零查表可读对齐 |
 | `flashRatio` | `"0.20"` | 默认分配给该 PVC 的全闪物理热驻留水位比例（例如申请 `10Ti` PVC 默认分配 `2Ti` 全闪热水位） |
 | `coolAfter` | `"72h"` | 文件未访问超过该时长后允许后台打包卸载至 S3（设为 `"disabled"` 时可作为纯全闪 Quota/QoS CSI 运行） |
 | `pinMaxFileSize` | `"16Ki"` | 小于该阈值的微型元数据/配置/索引文件默认永驻全闪不下沉，保障目录扫描与随机点查零冷读抖动 |
 | `trashDays` | `"7"` | 业务 Pod 内 `/.trash` 文件回收站保留天数（设为 `"0"` 关闭文件级软删） |
-| `trashMinAge` | `"5m"` | 短命临时文件过滤阈值：存活不足 `5m`（或匹配 `*.tmp / *.lock`）的临时文件删除时直接物理释放，防止训练/编译中间垃圾塞满回收站 |
+| `trashMinAge` | `"5m"` | 短命临时文件过滤阈值（上限 `24h`）：存活不足该阈值（或匹配 `*.tmp / *.lock`）的临时文件删除时直接物理释放，防止训练/编译中间垃圾塞满回收站 |
 | `volTrashDays` | `"7"` | 删除 PVC 后整卷移入 `.vol_trash` 保留天数（防误删 PVC 导致生产事故） |
 | `countTrashInQuota` | `"true"` | `/.trash` 文件计入逻辑配额，但当正常写入触及配额上限前会**自动按 FIFO 优先淘汰旧垃圾腾出空间**，绝不阻塞在线业务 |
 | `defaultMaxInodes` | `"20000000"` | 单 PVC 默认最大文件与目录 Inode 上限 |
+| `metaIops` | `"0"` | StorageClass 级默认元数据 OPS 上限（`0` 表示不限制） |
+| `readBw` | `"0"` | StorageClass 级默认读带宽上限（支持 K8s 容量单位，如 `4Gi`） |
+| `writeBw` | `"0"` | StorageClass 级默认写带宽上限（支持 K8s 容量单位，如 `1Gi`） |
+| `dataIops` | `"0"` | StorageClass 级默认数据读写总 IOPS 上限（`0` 表示不限制） |
 
 #### PVC 在线动态注解（支持运行中 `kubectl annotate` 热更新，4 秒内收敛；按安全最小权限原则仅允许向 StorageClass 基线之下收紧，不允许租户借注解突破集群配额或关闭限流）
 
@@ -47,7 +50,10 @@ ArcIO 编译为单一轻量 Rust 二进制 `arcd`（辅以运维工具 `arcctl`�
 | `arcio.io/read-bw` | `"4Gi"` | 该 PVC 的每秒最大读取带宽（未设置且未设 `data-iops` 时，热文件只读自动启用 `FUSE Passthrough`） |
 | `arcio.io/write-bw` | `"1Gi"` | 该 PVC 的每秒最大写入带宽（未设置、未设 `data-iops` 且配额余量充足时，热文件写入亦自动启用 `FUSE Passthrough`） |
 | `arcio.io/data-iops` | `"30000"` | 该 PVC 的数据读写总 IOPS 上限 |
-| `arcio.io/warmup-paths` | `"/train,/val"` | Pod 挂载就绪时自动触发后台异步并发预热的子目录列表 |
+| `arcio.io/cool-after` | `"24h"` | 在不弱化 StorageClass `coolAfter` 的前提下收紧冷化时长（若 SC 关闭冷化，租户可通过该注解按需开启） |
+| `arcio.io/trash-days` | `"3"` | 在不超过 StorageClass `trashDays` 的前提下缩短文件级回收站保留天数（设为 `"0"` 关闭） |
+| `arcio.io/trash-min-age` | `"30s"` | 调整该 PVC 的短命临时文件过滤阈值（上限钳制为 `24h`） |
+| `arcio.io/warmup-paths` | `"train,val"` | Pod 挂载就绪时自动触发后台异步并发预热的子目录相对路径列表 |
 
 ### 1.3 平滑迁移与跨团队共享套件（取代 JuiceFS 割接利器）
 
@@ -68,7 +74,7 @@ ArcIO 编译为单一轻量 Rust 二进制 `arcd`（辅以运维工具 `arcctl`�
 
 每个 PVC 会话在内存中维护三维原子账本，并通过 `FUSE_STATFS` 原生暴露给业务容器：
 1. **总逻辑容量配额（`logical_quota`）**：取自 PVC `spec.resources.requests.storage`（执行 K8s 在线扩容修改 PVC `storage` 时，`ControllerExpandVolume` 即时上调该阈值）。`logical_used = 全闪热文件字节 + S3 冷存根逻辑字节`。写入超限时立即返回 **`-EDQUOT`（Disk quota exceeded）**；容器内执行 `df -h` 直接显示该 PVC 的 `logical_used / logical_quota`。
-2. **全闪热驻留配额（`flash_quota`）**：管控该 PVC 在昂贵全闪底座 `/mnt/flash` 上实际占用的物理字节数。**超出 `flash_quota` 时绝不向业务报错**，而是立即置位该 PVC 的高水位标志，唤醒后台 `Tiering Worker` 优先将该 PVC 内的温冷文件打包卸载至 S3 并 `ftruncate(0)` 释放全闪块（仅当集群未配置后端 S3 时作为硬上限返回 `-EDQUOT`）。
+2. **全闪热驻留配额（`flash_quota`）**：管控该 PVC 在昂贵全闪底座 `/mnt/flash` 上实际占用的物理字节数。**超出 `flash_quota` 时绝不向业务报错**（硬上限由 `logical_quota` 与 `inode_quota` 强制执行），而是立即置位该 PVC 的高水位标志，唤醒后台 `Tiering Worker` 优先将该 PVC 内的温冷文件打包卸载至 S3 并 `ftruncate(0)` 释放全闪块。
 3. **最大文件数配额（`inode_quota`）**：在 `create / mkdir / symlink / link` 时原子校验，超限返回 `-EDQUOT`；容器内执行 `df -i` 直接显示该 PVC 的 `inodes_used / inode_quota`。
 
 ### 2.2 RWO 零协同与 RWX 满额预支收紧算法
@@ -99,7 +105,7 @@ ArcIO 编译为单一轻量 Rust 二进制 `arcd`（辅以运维工具 `arcctl`�
 ### 4.1 双层零闪存负担防误删回收站（`/.trash` + `.vol_trash`）
 
 1. **文件级容器内自助回收站（`/.trash` —— 防垃圾撑爆配额双保险）**：
-   * 业务 Pod 在正常目录下执行 `unlink` 或 `rmdir` 时：若目标为存活时间 `< trashMinAge`（默认 `5m`）或匹配 `*.tmp / *.lock` 的短命临时文件则直接物理释放（过滤 90% 编译与原子写中间垃圾）；否则自动在同 PVC 底层创建 `.trash/<YYYY-MM-DD-HH>/<原相对父路径>/` 并执行 `O(1)` 原子 `rename`（耗时 `< 0.05ms`，**0 数据拷贝**）。
+   * 业务 Pod 在正常目录下执行 `unlink` 或 `rmdir` 时：若目标为存活时间 `< trashMinAge`（默认 `5m`）或匹配 `*.tmp / *.lock` 的短命临时文件则直接物理释放（过滤 90% 编译与原子写中间垃圾）；否则自动在同 PVC 底层创建按 UID 隔离的 `0o700` 目录 `.trash/<YYYY-MM-DD-HH>/u_<uid>/` 并执行 `O(1)` 原子 `rename` 为 `<filename>.<uuid8>`（耗时 `< 0.05ms`，**0 数据拷贝**，杜绝跨用户误窥回收站文件）。
    * **满额自动 FIFO 腾退（Trash Auto-Eviction）**：当高频保存/删除百 GB Checkpoint 导致 PVC 逼近 `logical_quota` 满额时，若 `/.trash` 内占用有空间，`arcio-node` 自动按最早删除顺序（FIFO）提前物理清理旧垃圾释放配额，**确保回收站永远不会引发在线训练任务 `-EDQUOT` 报错中断**。
    * **容器内零门槛恢复**：业务容器挂载根目录下直接呈现 `/.trash` 目录，研发人员在 Pod 内直接执行标准 `mv /.trash/... ./` 即可秒级原位恢复（在 `/.trash` 内再次执行 `rm` 则立即物理清除）。
 2. **整卷级防误删兜底（`.vol_trash`）**：
@@ -109,7 +115,7 @@ ArcIO 编译为单一轻量 Rust 二进制 `arcd`（辅以运维工具 `arcctl`�
 
 ### 4.2 数据集并发预热（`warmup`）、热钉住（`pin`）与秒级零拷贝克隆
 
-* **训练前并发预热与 `initContainer` 阻塞就绪范式**：在大规模分布式训练启动前，支持通过 PVC 注解 `arcio.io/warmup-paths`、`arcctl warmup --vol-id <vol_id> --subpath <dir> --to-flash true` 或在无 GPU 的轻量 `initContainer` 中触发 `setfattr -n user.arc.warmup -v "1" ./dataset` 并轮询 `cat /.arc_stats` 等待 `warmup_progress == 100%` 后再拉起昂贵的多卡 GPU 主容器，避免 GPU 空转等待 S3 下载。
+* **训练前并发预热与 `initContainer` 阻塞就绪范式**：在大规模分布式训练启动前，支持通过 PVC 注解 `arcio.io/warmup-paths`、`arcctl warmup --vol-id <vol_id> --subpath <dir> --to-flash true` 或在无 GPU 的轻量 `initContainer` 中触发 `setfattr -n user.arc.warmup -v "1" ./dataset` 并轮询 `cat /.arc_stats` 等待 `engine.warmup_progress_pct == 100` 后再拉起昂贵的多卡 GPU 主容器，避免 GPU 空转等待 S3 下载。
 * **核心目录热钉住**：对高频随机访问的 Tokenizer、小样本索引或底座模型目录执行 `setfattr -n user.arc.pin -v "1" <dir>`（叠加 StorageClass `pinMaxFileSize: "16Ki"` 自动保护），即可免疫一切水位淘汰永驻全闪。
 * **目录/文件秒级零拷贝克隆**：研发人员在容器内直接执行标准 `cp -r --reflink=auto base_dataset exp_branch`，热文件走底层 Reflink/服务端拷贝，冷存根文件仅复制 `0` 字节空壳 Inode 并递增 S3 包引用计数，**百 TB 数据集秒级拉出独立可写实验副本且零 S3 传输**。
 
