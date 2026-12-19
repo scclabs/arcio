@@ -77,7 +77,7 @@ ArcIO 编译为单一轻量 Rust 二进制 `arcd`（辅以运维工具 `arcctl`�
 ### 2.1 三维配额语义与容器内原生 `df` 体验
 
 每个 PVC 会话在内存中维护三维原子账本，并通过 `FUSE_STATFS` 原生暴露给业务容器：
-1. **总逻辑容量配额（`logical_quota`）**：取自 PVC `spec.resources.requests.storage`（执行 K8s 在线扩容修改 PVC `storage` 时，`ControllerExpandVolume` 持久化更新 `.meta.json` 并返回 `node_expansion_required: true`，由 `csi-resizer` 立即触发 `NodeExpandVolume` 实时上调节点 FUSE 阈值）。`logical_used = 全闪热文件字节 + S3 冷存根逻辑字节`。写入超限时立即返回 **`-EDQUOT`（Disk quota exceeded）**；容器内执行 `df -h` 直接显示该 PVC 的 `logical_used / logical_quota`。
+1. **总逻辑容量配额（`logical_quota`）**：取自 PVC `status.capacity.storage` / `spec.resources.requests.storage`（执行 K8s 在线扩容修改 PVC `storage` 时，`ControllerExpandVolume` 持久化更新 `.meta.json` 并返回 `node_expansion_required: false`，`csi-resizer` 立即提交 PV/PVC 新容量，无需等待 kubelet 60s 周期，所有 RWX 挂载节点在 4 秒内热更新 FUSE 配额阈值；同时保留 `NodeExpandVolume` 兼容直接调用）。`logical_used = 全闪热文件字节 + S3 冷存根逻辑字节`。写入超限时立即返回 **`-EDQUOT`（Disk quota exceeded）**；容器内执行 `df -h` 直接显示该 PVC 的 `logical_used / logical_quota`。
 2. **全闪热驻留配额（`flash_quota`）**：管控该 PVC 在昂贵全闪底座 `/mnt/flash` 上实际占用的物理字节数。**超出 `flash_quota` 时绝不向业务报错**（硬上限由 `logical_quota` 与 `inode_quota` 强制执行），而是立即置位该 PVC 的高水位标志，唤醒后台 `Tiering Worker` 优先将该 PVC 内的温冷文件打包卸载至 S3 并 `ftruncate(0)` 释放全闪块。
 3. **最大文件数配额（`inode_quota`）**：在 `create / mkdir / symlink / link` 时原子校验，超限返回 `-EDQUOT`；容器内执行 `df -i` 直接显示该 PVC 的 `inodes_used / inode_quota`。
 

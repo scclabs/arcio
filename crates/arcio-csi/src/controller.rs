@@ -1140,8 +1140,10 @@ impl Controller for ArcioControllerSvc {
         );
         Ok(Response::new(ControllerExpandVolumeResponse {
             capacity_bytes: cap,
-            // Trigger immediate CSI NodeExpandVolume so mounted pods see updated df/quota immediately
-            node_expansion_required: true,
+            // Quota-driven FUSE volumes have no block-device resize step on nodes; returning
+            // false lets csi-resizer commit PV & PVC status.capacity immediately (online,
+            // offline, and across all RWX nodes without stalling on kubelet's 60s sync loop).
+            node_expansion_required: false,
         }))
     }
 }
@@ -2517,7 +2519,7 @@ mod tests {
             state: state.clone(),
         };
 
-        // 1. CreateVolume persists capacity_bytes & ControllerExpandVolume updates .meta.json + requires node expansion
+        // 1. CreateVolume persists capacity_bytes & ControllerExpandVolume updates .meta.json (controller-side quota expansion)
         let mount_cap = VolumeCapability {
             access_type: Some(volume_capability::AccessType::Mount(
                 volume_capability::MountVolume::default(),
@@ -2561,7 +2563,7 @@ mod tests {
             .unwrap()
             .into_inner();
         assert_eq!(exp.capacity_bytes, 2000);
-        assert!(exp.node_expansion_required);
+        assert!(!exp.node_expansion_required);
         let meta2 = VolumeMeta::load(&paths.volume_meta_path(&vol_id).unwrap()).unwrap();
         assert_eq!(meta2.capacity_bytes, 2000);
 
