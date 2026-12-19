@@ -136,15 +136,27 @@ if [ "$HAS_ARCIO_COLD" -eq 1 ]; then
   echo "  Waiting for ArcIO Cold PVC large files (4 x 512MiB) to tier to S3 COLD_LARGE..."
   sleep 2
   kubectl -n "$NS" annotate pvc bench-arcio-cold-pvc arcio.io/cool-after="1s" --overwrite >/dev/null
-  for _ in $(seq 1 45); do
-    ST=$(kubectl -n "$NS" exec "$WRITER" -- getfattr --only-values -n user.arc.stat /bench/arcio-cold/fair_fio/seq.3.0 2>/dev/null || true)
-    if echo "$ST" | grep -q "tier=COLD_LARGE"; then
-      echo "  ArcIO Cold large files tiered! ($ST)"
+  COLD_LARGE_OK=0
+  for _ in $(seq 1 90); do
+    ALL_LARGE=1
+    for k in 0 1 2 3; do
+      ST=$(kubectl -n "$NS" exec "$WRITER" -- getfattr --only-values -n user.arc.stat "/bench/arcio-cold/fair_fio/seq.${k}.0" 2>/dev/null || true)
+      if ! echo "$ST" | grep -q "tier=COLD_LARGE"; then
+        ALL_LARGE=0
+        break
+      fi
+    done
+    if [ "$ALL_LARGE" -eq 1 ]; then
+      echo "  ArcIO Cold large files (4 x 512MiB) 100% tiered! ($ST)"
+      COLD_LARGE_OK=1
       break
     fi
     sleep 2
   done
   kubectl -n "$NS" annotate pvc bench-arcio-cold-pvc arcio.io/cool-after="disabled" --overwrite >/dev/null
+  if [ "$COLD_LARGE_OK" -ne 1 ]; then
+    echo "  WARNING: ArcIO Cold large files did not finish tiering within 180s; skipping false cold read!" >&2
+  fi
 fi
 
 echo "  --- Epoch 1: Node B First Read (100% Cold: zero page cache & zero local NVMe cache on Node B) ---"
@@ -152,7 +164,7 @@ for entry in "${TARGETS[@]}"; do
   lbl="${entry%|*}"; path="${entry#*|}"
   run_fio_json "$READER" "$lbl" "$path" 0 --name=seq --rw=read --bs=1M --size=512M --numjobs=4 --invalidate=0
 done
-if [ "$HAS_ARCIO_COLD" -eq 1 ]; then
+if [ "$HAS_ARCIO_COLD" -eq 1 ] && [ "${COLD_LARGE_OK:-0}" -eq 1 ]; then
   run_fio_json "$READER" "ArcIO (Cold S3)" /bench/arcio-cold 0 --name=seq --rw=read --bs=1M --size=512M --numjobs=4 --invalidate=0
 fi
 
@@ -161,7 +173,7 @@ for entry in "${TARGETS[@]}"; do
   lbl="${entry%|*}"; path="${entry#*|}"
   run_fio_json "$READER" "$lbl" "$path" 1 --name=seq --rw=read --bs=1M --size=512M --numjobs=4 --invalidate=0
 done
-if [ "$HAS_ARCIO_COLD" -eq 1 ]; then
+if [ "$HAS_ARCIO_COLD" -eq 1 ] && [ "${COLD_LARGE_OK:-0}" -eq 1 ]; then
   run_fio_json "$READER" "ArcIO (Cold S3)" /bench/arcio-cold 1 --name=seq --rw=read --bs=1M --size=512M --numjobs=4 --invalidate=0
 fi
 

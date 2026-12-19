@@ -148,8 +148,18 @@ async fn tier_directory_tree(
         if over_watermark && !lc.age_eligible && fs.quota.flash_used() <= low_watermark {
             continue;
         }
-        if tier_single_large(fs, s3, &lc).await.unwrap_or(false) {
-            total_tiered += 1;
+        match tier_single_large(fs, s3, &lc).await {
+            Ok(true) => total_tiered += 1,
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!(
+                    vol_id = %fs.vol_id,
+                    path = %lc.rel_str,
+                    size = lc.size,
+                    error = %e,
+                    "large file cold tiering skipped/failed"
+                );
+            }
         }
     }
     Ok(total_tiered)
@@ -547,28 +557,37 @@ async fn pack_and_stub_batch(
 }
 
 async fn tier_single_large(fs: &Arc<ArcFs>, s3: &Arc<S3Client>, c: &TierCandidate) -> Result<bool> {
-    // Open confined fd and hold F_RDLCK across multipart upload to guard against concurrent writers
+    // Open confined fd, verify NO active open handle holds an OFD lock (probing F_WRLCK BEFORE uploading
+    // prevents wasting S3 multipart bandwidth when a file is still open!), then downgrade to F_RDLCK for upload.
     let c_clone = c.clone();
     let fs_pre = fs.clone();
     let confined_fd = tokio::task::spawn_blocking(move || {
         if let Some(ent) = fs_pre.inodes.find_by_dev_ino(c_clone.dev, c_clone.ino) {
             if ent.has_dirty_writebuf.load(Ordering::Acquire) {
-                anyhow::bail!("large file has dirty writebuf");
+                return Ok::<Option<OwnedFd>, anyhow::Error>(None);
             }
         }
-        let fd = sys::open_subpath_confined(&c_clone.base_dir, &c_clone.rel_path, libc::O_RDONLY)
+        let fd = sys::open_subpath_confined(&c_clone.base_dir, &c_clone.rel_path, libc::O_RDWR)
             .map_err(|e| anyhow::anyhow!("confined open failed errno={}", e))?;
         #[allow(clippy::unnecessary_cast)]
+        if sys::try_ofd_lock(fd.as_raw_fd(), libc::F_WRLCK as i16).is_err() {
+            // An active FUSE reader/writer holds an OFD lock on this inode; skip upload until closed.
+            return Ok(None);
+        }
+        #[allow(clippy::unnecessary_cast)]
         sys::try_ofd_lock(fd.as_raw_fd(), libc::F_RDLCK as i16)
-            .map_err(|e| anyhow::anyhow!("large file busy/locked errno={}", e))?;
+            .map_err(|e| anyhow::anyhow!("downgrade OFD lock to F_RDLCK failed errno={}", e))?;
         let st = sys::fstat_empty_path(fd.as_raw_fd())
             .map_err(|e| anyhow::anyhow!("fstat failed errno={}", e))?;
         if !matches_candidate(&st, &c_clone) {
-            anyhow::bail!("large file modified before upload");
+            return Ok(None);
         }
-        Ok::<OwnedFd, anyhow::Error>(fd)
+        Ok(Some(fd))
     })
     .await??;
+    let Some(confined_fd) = confined_fd else {
+        return Ok(false);
+    };
 
     let storage_id = fs.storage_id().to_string();
     let blob_id = format!("l_{}", &Uuid::new_v4().simple().to_string()[..12]);

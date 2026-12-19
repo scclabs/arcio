@@ -193,6 +193,37 @@ def _(d):
     assert conn.execute("SELECT COUNT(*) FROM kv").fetchone()[0] == 500
     conn.close()
 
+@test("cp_preserve_utimens_before_close")
+def _(d):
+    # Regression guard for `cp -p` / `tar -xf` / `rsync`:
+    # write -> futimens(historical_mtime) -> close -> immediate stat & read (no sleep!)
+    # must observe full file content AND preserved mtime (never stale size=0 or clobbered mtime).
+    src = os.path.join(d, "src_p.txt")
+    dst = os.path.join(d, "dst_p.txt")
+    payload = b"preserve-mtime-and-size-check!\n"
+    with open(src, "wb") as f:
+        f.write(payload)
+    hist_ts = 1700000123
+    os.utime(src, (hist_ts, hist_ts))
+
+    # 1. Explicit fd-level write + futimens before close
+    fd = os.open(dst, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o644)
+    os.write(fd, payload)
+    os.utime(fd, (hist_ts, hist_ts))
+    os.close(fd)
+    st = os.stat(dst)
+    assert st.st_size == len(payload), f"stale size after futimens+close: {st.st_size}"
+    assert int(st.st_mtime) == hist_ts, f"mtime clobbered: got {int(st.st_mtime)}, expected {hist_ts}"
+    assert open(dst, "rb").read() == payload
+
+    # 2. Shell `cp -p` followed immediately by stat & read
+    dst2 = os.path.join(d, "dst_cp.txt")
+    subprocess.run(["cp", "-p", src, dst2], check=True)
+    st2 = os.stat(dst2)
+    assert st2.st_size == len(payload), f"stale size after cp -p: {st2.st_size}"
+    assert int(st2.st_mtime) == hist_ts, f"cp -p mtime clobbered: got {int(st2.st_mtime)}, expected {hist_ts}"
+    assert open(dst2, "rb").read() == payload
+
 @test("git_repo_workflow")
 def _(d):
     if shutil.which("git") is None:
