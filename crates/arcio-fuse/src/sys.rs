@@ -1590,3 +1590,249 @@ fn write_all_and_rewind(owned: &OwnedFd, data: &[u8]) -> io::Result<()> {
 pub fn memfd_write(_name: &str, _data: &[u8]) -> io::Result<OwnedFd> {
     Err(io::Error::from_raw_os_error(libc::ENOSYS))
 }
+
+/// Outcome of attempting a zero-copy `splice(backing_fd -> pipe -> /dev/fuse)` FUSE read reply.
+pub enum SpliceReadOutcome {
+    /// Successfully spliced `n` payload bytes directly to `/dev/fuse` (reply already sent).
+    Sent(usize),
+    /// Backing file returned 0 bytes at requested offset (caller may check cold stub or send empty reply).
+    Eof,
+    /// Splice is unsupported or pipe could not be sized; caller should fall back to `pread` + `write`.
+    Unsupported,
+    /// Backing file I/O error before any bytes were sent to `/dev/fuse`.
+    Error(i32),
+}
+
+#[cfg(target_os = "linux")]
+pub struct SplicePipes {
+    data_rd: OwnedFd,
+    data_wr: OwnedFd,
+    out_rd: OwnedFd,
+    out_wr: OwnedFd,
+    max_payload: usize,
+}
+
+#[cfg(target_os = "linux")]
+impl SplicePipes {
+    fn make_sized_pipe(target_bytes: usize) -> Option<(OwnedFd, OwnedFd, usize)> {
+        let mut fds = [-1i32; 2];
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+            return None;
+        }
+        let rd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let wr = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        let _ = unsafe { libc::fcntl(fds[1], libc::F_SETPIPE_SZ, target_bytes as libc::c_int) };
+        let actual = unsafe { libc::fcntl(fds[1], libc::F_GETPIPE_SZ) };
+        if actual < 256 * 1024 {
+            return None;
+        }
+        Some((rd, wr, actual as usize))
+    }
+
+    pub fn new() -> Option<Self> {
+        let target = 1024 * 1024 + 65536;
+        let (data_rd, data_wr, cap1) = Self::make_sized_pipe(target)?;
+        let (out_rd, out_wr, cap2) = Self::make_sized_pipe(target)?;
+        // Reserve 16 KiB headroom for the 16-byte FuseOutHeader + page rounding so splice never blocks
+        let max_payload = cap1.min(cap2).saturating_sub(16 * 1024);
+        if max_payload < 128 * 1024 {
+            return None;
+        }
+        Some(Self {
+            data_rd,
+            data_wr,
+            out_rd,
+            out_wr,
+            max_payload,
+        })
+    }
+
+    fn reset(&mut self) {
+        if let Some(fresh) = Self::new() {
+            *self = fresh;
+        }
+    }
+
+    pub fn try_splice_read_reply(
+        &mut self,
+        fuse_fd: RawFd,
+        backing_fd: RawFd,
+        offset: u64,
+        want_len: usize,
+        unique: u64,
+    ) -> SpliceReadOutcome {
+        use std::os::unix::io::AsRawFd;
+        if want_len == 0 || want_len > self.max_payload {
+            return SpliceReadOutcome::Unsupported;
+        }
+
+        // Step 1: splice backing_fd -> data_pipe (determines exact byte count before writing FuseOutHeader)
+        let mut file_off = offset as libc::loff_t;
+        let mut total = 0usize;
+        while total < want_len {
+            let n = unsafe {
+                libc::splice(
+                    backing_fd,
+                    &mut file_off,
+                    self.data_wr.as_raw_fd(),
+                    std::ptr::null_mut(),
+                    want_len - total,
+                    libc::SPLICE_F_MOVE,
+                )
+            };
+            if n < 0 {
+                let err = last_errno();
+                if err == libc::EINTR {
+                    continue;
+                }
+                if total == 0 {
+                    if err == libc::EINVAL || err == libc::ENOSYS || err == libc::EOPNOTSUPP {
+                        return SpliceReadOutcome::Unsupported;
+                    }
+                    return SpliceReadOutcome::Error(err);
+                }
+                self.reset();
+                return SpliceReadOutcome::Unsupported;
+            }
+            if n == 0 {
+                break;
+            }
+            total += n as usize;
+        }
+
+        if total == 0 {
+            return SpliceReadOutcome::Eof;
+        }
+
+        // Step 2: write 16-byte FuseOutHeader into out_pipe, then zero-copy move data_pipe -> out_pipe
+        let hdr = crate::abi::FuseOutHeader {
+            len: (std::mem::size_of::<crate::abi::FuseOutHeader>() + total) as u32,
+            error: 0,
+            unique,
+        };
+        let hdr_bytes = crate::abi::as_bytes(&hdr);
+        let mut h_off = 0usize;
+        while h_off < hdr_bytes.len() {
+            let w = unsafe {
+                libc::write(
+                    self.out_wr.as_raw_fd(),
+                    hdr_bytes[h_off..].as_ptr() as *const libc::c_void,
+                    hdr_bytes.len() - h_off,
+                )
+            };
+            if w < 0 {
+                if last_errno() == libc::EINTR {
+                    continue;
+                }
+                self.reset();
+                return SpliceReadOutcome::Unsupported;
+            }
+            h_off += w as usize;
+        }
+
+        let mut moved = 0usize;
+        while moved < total {
+            let m = unsafe {
+                libc::splice(
+                    self.data_rd.as_raw_fd(),
+                    std::ptr::null_mut(),
+                    self.out_wr.as_raw_fd(),
+                    std::ptr::null_mut(),
+                    total - moved,
+                    libc::SPLICE_F_MOVE,
+                )
+            };
+            if m < 0 {
+                if last_errno() == libc::EINTR {
+                    continue;
+                }
+                self.reset();
+                return SpliceReadOutcome::Unsupported;
+            }
+            if m == 0 {
+                self.reset();
+                return SpliceReadOutcome::Unsupported;
+            }
+            moved += m as usize;
+        }
+
+        // Step 3: atomic single splice(out_pipe -> /dev/fuse) via kernel fuse_dev_splice_write
+        let total_frame = hdr_bytes.len() + total;
+        loop {
+            let s = unsafe {
+                libc::splice(
+                    self.out_rd.as_raw_fd(),
+                    std::ptr::null_mut(),
+                    fuse_fd,
+                    std::ptr::null_mut(),
+                    total_frame,
+                    libc::SPLICE_F_MOVE,
+                )
+            };
+            if s < 0 {
+                let err = last_errno();
+                if err == libc::EINTR {
+                    continue;
+                }
+                self.reset();
+                if err == libc::ENOENT {
+                    // Kernel request was interrupted while reading; reply already abandoned
+                    return SpliceReadOutcome::Sent(total);
+                }
+                return SpliceReadOutcome::Unsupported;
+            }
+            if (s as usize) != total_frame {
+                self.reset();
+            }
+            return SpliceReadOutcome::Sent(total);
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub struct SplicePipes;
+
+#[cfg(not(target_os = "linux"))]
+impl SplicePipes {
+    pub fn new() -> Option<Self> {
+        None
+    }
+
+    pub fn try_splice_read_reply(
+        &mut self,
+        _fuse_fd: RawFd,
+        _backing_fd: RawFd,
+        _offset: u64,
+        _want_len: usize,
+        _unique: u64,
+    ) -> SpliceReadOutcome {
+        SpliceReadOutcome::Unsupported
+    }
+}
+
+/// Create a Linux `eventfd` (`EFD_CLOEXEC`), used by USRBIO SQ/CQ notifications.
+#[cfg(target_os = "linux")]
+pub fn eventfd_create() -> io::Result<OwnedFd> {
+    let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) };
+    if fd < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+}
+
+/// Create a sized anonymous `memfd` (`MFD_CLOEXEC`) truncated to `size` bytes, used by USRBIO.
+#[cfg(target_os = "linux")]
+pub fn memfd_create_sized(name: &str, size: usize) -> io::Result<OwnedFd> {
+    const MFD_CLOEXEC: u32 = 0x0001;
+    let cname = CString::new(name)?;
+    let fd = unsafe { libc::syscall(libc::SYS_memfd_create, cname.as_ptr(), MFD_CLOEXEC) } as RawFd;
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    if unsafe { libc::ftruncate(fd, size as libc::off_t) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(owned)
+}

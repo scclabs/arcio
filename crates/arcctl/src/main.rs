@@ -178,6 +178,30 @@ enum Command {
     },
     /// Print cluster summary from `/mnt/flash/.arc_ctrl/stats/cluster_summary.bin`
     Info,
+    /// Benchmark the zero-FUSE USRBIO shared-memory I/O ring on a mounted ArcIO volume
+    BenchUsrbio {
+        /// Mounted ArcIO volume path (containing hidden `.arc_usrbio` virtual socket)
+        #[arg(long)]
+        mount: PathBuf,
+        /// Relative file path inside the volume
+        #[arg(long, default_value = "usrbio_bench.bin")]
+        file: String,
+        /// Mode: "write" or "read"
+        #[arg(long, default_value = "write")]
+        mode: String,
+        /// Total bytes to transfer in MiB
+        #[arg(long, default_value_t = 6144)]
+        size_mb: u64,
+        /// Per-IO block size in KiB
+        #[arg(long, default_value_t = 1024)]
+        bs_kb: u64,
+        /// Queue depth (in-flight SQEs)
+        #[arg(long, default_value_t = 1)]
+        qd: usize,
+        /// Issue end_fsync after writes complete
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        fsync: bool,
+    },
 }
 
 #[tokio::main]
@@ -283,7 +307,151 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&sum)?);
             Ok(())
         }
+        Command::BenchUsrbio {
+            mount,
+            file,
+            mode,
+            size_mb,
+            bs_kb,
+            qd,
+            fsync,
+        } => cmd_bench_usrbio(&mount, &file, &mode, size_mb, bs_kb, qd, fsync),
     }
+}
+
+fn cmd_bench_usrbio(
+    mount: &Path,
+    file: &str,
+    mode: &str,
+    size_mb: u64,
+    bs_kb: u64,
+    qd: usize,
+    do_fsync: bool,
+) -> Result<()> {
+    use arcio_fuse::usrbio::{
+        UsrbioClient, UsrbioCqe, UsrbioSqe, USRBIO_OP_READ, USRBIO_OP_WRITE, USRBIO_O_CREAT,
+        USRBIO_O_RDONLY, USRBIO_O_RDWR, USRBIO_O_TRUNC,
+    };
+
+    let bs = (bs_kb.max(4) * 1024) as usize;
+    let qd = qd.clamp(1, 64);
+    let total_bytes = size_mb.max(1) * 1024 * 1024;
+    let total_ios = total_bytes.div_ceil(bs as u64) as usize;
+    let shm_bytes = (bs * qd).clamp(4 * 1024 * 1024, 128 * 1024 * 1024);
+    let is_write = match mode {
+        "write" => true,
+        "read" => false,
+        other => bail!("unsupported mode '{}': use 'write' or 'read'", other),
+    };
+
+    let mut client = UsrbioClient::connect(mount, (qd * 4).clamp(64, 1024) as u32, shm_bytes)?;
+    if is_write {
+        // Fill shared-memory write slots with non-zero pattern (avoids sparse/dedup bias)
+        let buf = client.data_buf_mut();
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = ((i >> 12) ^ (i & 0xFF)) as u8 | 1;
+        }
+    }
+
+    let open_flags = if is_write {
+        USRBIO_O_RDWR | USRBIO_O_CREAT | USRBIO_O_TRUNC
+    } else {
+        USRBIO_O_RDONLY
+    };
+    let (hid, _) = client.open(file, open_flags, 0o644)?;
+
+    let mut inflight_slots: Vec<usize> = (0..qd).collect();
+    let mut submit_ts: Vec<std::time::Instant> = vec![std::time::Instant::now(); qd];
+    let mut latencies_us: Vec<u64> = Vec::with_capacity(total_ios);
+    let mut cqes: Vec<UsrbioCqe> = Vec::with_capacity(qd);
+    let mut sqes: Vec<UsrbioSqe> = Vec::with_capacity(qd);
+
+    let mut next_io = 0usize;
+    let mut completed = 0usize;
+    let mut transferred = 0u64;
+
+    let t_start = std::time::Instant::now();
+    while completed < total_ios {
+        sqes.clear();
+        while next_io < total_ios && !inflight_slots.is_empty() {
+            let slot = inflight_slots.pop().unwrap();
+            let file_off = (next_io as u64) * (bs as u64);
+            let len = (total_bytes - file_off).min(bs as u64) as u32;
+            submit_ts[slot] = std::time::Instant::now();
+            sqes.push(UsrbioSqe {
+                user_data: slot as u64,
+                file_offset: file_off,
+                buf_offset: (slot * bs) as u64,
+                len,
+                handle_id: hid,
+                opcode: if is_write {
+                    USRBIO_OP_WRITE
+                } else {
+                    USRBIO_OP_READ
+                },
+                flags: 0,
+                reserved: [0; 3],
+            });
+            next_io += 1;
+        }
+        if !sqes.is_empty() {
+            client.submit(&sqes)?;
+        }
+        cqes.clear();
+        client.wait_completions(1, &mut cqes, Duration::from_secs(60))?;
+        let now = std::time::Instant::now();
+        for cqe in &cqes {
+            if cqe.res < 0 {
+                bail!("USRBIO I/O error errno={}", -cqe.res);
+            }
+            let slot = cqe.user_data as usize;
+            latencies_us.push(now.duration_since(submit_ts[slot]).as_micros() as u64);
+            transferred += cqe.res as u64;
+            completed += 1;
+            inflight_slots.push(slot);
+        }
+    }
+    let io_dur = t_start.elapsed();
+    if is_write && do_fsync {
+        client.fsync(hid)?;
+    }
+    let e2e_dur = t_start.elapsed();
+    client.close(hid)?;
+
+    latencies_us.sort_unstable();
+    let avg_us = if latencies_us.is_empty() {
+        0.0
+    } else {
+        latencies_us.iter().sum::<u64>() as f64 / latencies_us.len() as f64
+    };
+    let p50_us = latencies_us
+        .get(latencies_us.len() / 2)
+        .copied()
+        .unwrap_or(0);
+    let p99_us = latencies_us
+        .get((latencies_us.len() * 99) / 100)
+        .copied()
+        .unwrap_or(0);
+    let mib = transferred as f64 / (1024.0 * 1024.0);
+    let io_mib_s = mib / io_dur.as_secs_f64();
+    let e2e_mib_s = mib / e2e_dur.as_secs_f64();
+
+    println!(
+        "USRBIO {} | size={:.1} MiB bs={} KiB qd={} fsync={} | io={:.1} MiB/s ({:.2}s) | e2e={:.1} MiB/s ({:.2}s) | clat avg={:.1} us p50={} us p99={} us",
+        mode,
+        mib,
+        bs / 1024,
+        qd,
+        is_write && do_fsync,
+        io_mib_s,
+        io_dur.as_secs_f64(),
+        e2e_mib_s,
+        e2e_dur.as_secs_f64(),
+        avg_us,
+        p50_us,
+        p99_us,
+    );
+    Ok(())
 }
 
 struct MigrateFileMeta {

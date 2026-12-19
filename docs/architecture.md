@@ -70,7 +70,8 @@
 | :--- | :---: | :--- | :--- |
 | `user.arc.tier` | 物理持久化 | `pack://p_9f8a.tar?off=512&len=14200&sz=14200&xxh3=9a8f12c4`<br/>`large://10a4_1?sz=536870912&xxh3=7c1e00b2`<br/>`ext://s3://lake-bkt/key?sz=104857600` | 存在此属性且底层物理块为 0 表示文件处于 **COLD（冷存根态）**：`pack://` 与 `large://` 受 `blobs/<vol_id>/` 引用账本与 GC 纳管；**`ext://` 表示 `import-s3` 挂载的外部只读数据湖对象（本地删除存根时绝不删除外部桶原对象）** |
 | `user.arc.pin` | 物理持久化（可选） | `"1"` | 标记文件或子目录**永驻全闪层**，后台冷化扫描直接跳过 |
-| **`/.arc_stats`** | **FUSE 虚拟只读文件** | **`cat /mnt/data/.arc_stats`**（无需安装 `attr` 包） | **容器内零依赖实时面板**（可读文本/JSON）：展示当前 PVC 三元配额进度、各存储层（`flash/ram/nvme/s3`）命中率、生效 QoS 与**累计被限流秒数**及 `warmup` 实时百分比 |
+| **`/.arc_stats`** | **FUSE 虚拟只读文件** | **`cat /mnt/data/.arc_stats`**（无需安装 `attr` 包） | **容器内零依赖实时面板**（可读文本/JSON）：展示当前 PVC 三元配额进度、各存储层（`flash/ram/nvme/s3`）命中率、生效 QoS 与**累计被限流秒数**、I/O 引擎模式（`io_profile` / `wronly_direct_io` / `usrbio_active`）及 `warmup` 实时百分比 |
+| **`/.arc_usrbio`** | **FUSE 虚拟节点本地 Socket** | **`arcctl bench-usrbio --mount /mnt/data`** / USRBIO 客户端连接 | **零 FUSE 数据面高速通道入口**（仅驻留本机内核 VFS Inode `ARC_USRBIO_NODEID=4`，**不落盘底层全闪**，多节点 RWX 零冲突；挂载路径超 108B 时通过 `/proc/self/fd/<dirfd>/.arc_usrbio` 绑定） |
 | `user.arc.stat` | FUSE 虚拟只读 | `tier=COLD_PACK,size=14200,cached_in_ram=true` | 容器内查询单个文件的精确存储层级与本地缓存命中状态，不落盘 |
 | `user.arc.warmup` | FUSE 虚拟触发 | `setfattr -n user.arc.warmup -v "1" <dir>` | 容器或 `initContainer` 内免管理面权限触发目录异步并发预热，不落盘 |
 
@@ -111,12 +112,13 @@ flowchart LR
     * **热文件克隆**：直接下推底层 `/mnt/flash` 的 `ioctl(FICLONE)`（支持 Reflink 的全闪瞬时零空间克隆）或服务端 `copy_file_range`（零宿主机网卡流量）；
     * **冷存根文件零拷贝克隆（无需快照状态机）**：克隆已下沉的冷文件（含 `pack://` 小文件与 `large://` 大对象）或百 TB 冷数据集目录时，**0 S3 下载、0 S3 拷贝**——仅在本地新建 `0` 字节空壳 Inode 复制原文件的 `user.arc.tier` 属性，同步累加该 PVC 的 `logical_used`、`s3_used` 与 `inodes_used`（防无限克隆配额放大，而 `flash_used` 与物理 S3 增量为 `0`），并向 `blobs/<storage_id>/ref_deltas_<node>_YYYYMMDD.log` 顺序追加一条引用增量 `<blob_id> +<len>`（任一克隆副本后续被删或写时转热仅扣减 `-<len>`，直至对象净存活字节归零才删除 S3 对象），容器内执行 `cp -r --reflink=auto src_dir exp_dir` 即可秒级拉出独立可写实验副本。
 
-### 3.2 通路二：限流与满额收紧期受控代理（`splice` + 零双缓存 + `mmap` 兼容）
+### 3.2 通路二：限流、满额收紧期与 Linux `< 6.9` 用户态 FUSE 极速代理
 
-* **准入时机**：当文件所属 PVC 配置了对应方向的 Data QoS（`read-bw / write-bw / data-iops`），或可写打开时 PVC 已处于临近满额的配额收紧窗口（剩余 `<= 4 GiB` 或全局已用 `>= 95%`）时启用。
-* **零拷贝代理、单层缓存与 Linux 5.15 写回防坑**：
-  1. **默认采用 `FUSE_BIG_WRITES` + `max_pages=256 (1MiB)` 直通全闪页池（规避 `BDI_CAP_STRICTLIMIT` 写回退化）**：在 Linux `< 6.9` 内核上，`FUSE_WRITEBACK_CACHE` 会被内核施加 `BDI_CAP_STRICTLIMIT`（`max_ratio=1`），在 `fsync` 负载后极易触发 `balance_dirty_pages` EWMA 带宽估计死亡螺旋导致大文件顺序写暴跌。因 ArcIO 底层已是高速全闪共享文件系统（如 GPFS / CephFS），默认关闭 `FUSE_WRITEBACK_CACHE`（可通过 `ARCIO_WRITEBACK_CACHE=true` 按需开启），让大块写直接按 `1 MiB` 聚合落入底层全闪页池，并配合 4096 字节页对齐的零清零收发缓冲（`AlignedOutBuf`）支撑零拷贝 `O_DIRECT` 与逐笔精确 `-EDQUOT` 配额拦截和令牌桶限速；实测细节见 [docs/benchmarks.md](benchmarks.md)。
-  2. **兼容 `mmap` 且保留读页缓存**：**绝不启用 `FOPEN_DIRECT_IO`**（在 Linux FUSE 中开启 `FOPEN_DIRECT_IO` 会导致 PyTorch `safetensors` / `numpy.memmap` 等 `mmap` 调用报错 `-ENODEV`），普通文件打开统一置位 `FOPEN_KEEP_CACHE` 保障暖缓存读取（实测跨节点暖 4KB 随机读达 4.28M IOPS、单节点大文件暖顺序读达 28.2 GiB/s），只读句柄同步置位 `FOPEN_NOFLUSH` 消除 `close()` 同步陷入。
+* **准入时机**：当宿主机内核尚不支持 `FUSE Passthrough`（如 Linux `5.15`），或文件所属 PVC 配置了对应方向的 Data QoS（`read-bw / write-bw / data-iops`），或可写打开时 PVC 已处于临近满额的配额收紧窗口（剩余 `<= 4 GiB` 或全局已用 `>= 95%`）时启用。
+* **借鉴 3FS 的零拷贝写流水线与按需 I/O 策略**：
+  1. **零拷贝 `MmapInBuf` 换页 + `4 MiB` `pwritev` + `PageArena` `io_uring` 批量刷盘**：FUSE worker 使用页对齐可复用 `MmapInBuf`（`1 MiB + 64 KiB`）；`>= 256 KiB` 顺序写直接 **0-byte 拷贝转移所有权**至 `InodeWriteBuf::owned_chunks`，聚合成 `4 MiB` `pwritev` 由单文件独占后台刷盘线程异步写入底层全闪；对 Linux `max_pages=256` 拆出的非页对齐 `<= 64 KiB` 连续尾部直接原地拼回前块预留尾部消除同步停顿；4KB 随机覆写由 `PageArena` 在 `4 MiB` Slab 内 O(1) 合并并通过 `io_uring` `IORING_OP_WRITEV` 批量提交；后台 `periodic_sync`（默认 `2000ms`）异步刷盘削平 `close/fsync` 尾延迟。
+  2. **自动 `O_WRONLY` `FOPEN_DIRECT_IO` 与 `mmap` 兼容平衡**：Linux 禁止对 `O_WRONLY` 句柄调用 `mmap`（返回 `-EACCES`），因此默认模式自动对 `O_WRONLY` 热写句柄（覆盖 `cp`、`tar -xf`、`dd`、`torch.save` 等）在 FUSE 侧启用 `FOPEN_DIRECT_IO | FOPEN_PARALLEL_DIRECT_WRITES`，跳过内核 `fuse_fill_write_pages` 的 256×4KB 缺页与前景拷贝（底层全闪仍走异步 `writebuf`），单流写实测跃升至 **`1,269~1,424 MiB/s`**；而 `O_RDWR` 句柄默认保持 `FOPEN_KEEP_CACHE` 以 100% 兼容 `mmap(MAP_SHARED)` 与 SQLite WAL（跨节点暖 4KB 随机读达 **`4.37M IOPS / 17.1 GiB/s`**、暖顺序读达 **`10.8 GiB/s`**）。
+  3. **per-PVC `io-profile: stream-direct` 与 `writeback-cache` 策略**：对无需 `mmap(MAP_SHARED)` 的高吞吐 Checkpoint/流式写入 PVC，支持在线热切换 `arcio.io/io-profile: "stream-direct"` 对 `O_RDWR` 亦开启 `FOPEN_DIRECT_IO`（实测 8 路并发写达 **`5,418 MiB/s`、e2e `2,730 MiB/s` 反超纯 GPFS 且 `p99 383 us`**，单流 `fio` 提升 `+81%` 至 **`906 MiB/s`**）；亦支持通过 `arcio.io/writeback-cache: "true"` 按卷启用内核 `FUSE_WRITEBACK_CACHE`（默认关闭以规避 `O_DIRECT` `-EINVAL` 与 `BDI_CAP_STRICTLIMIT` 写回抖动）。实测细节见 [docs/benchmarks.md](benchmarks.md)。
 
 ### 3.3 通路三：冷存根流式读取、L1 内存预取、可选 L2 本地 NVMe 缓存与稀疏防护
 
@@ -129,10 +131,18 @@ flowchart LR
    * **ArcIO 修复机制**：`getattr` 对冷存根统一按 `(sz + 511) / 512` 虚拟上报 `st_blocks`（真实全闪占用通过监控与 `user.arc.stat` 暴露），并**显式拦截 `FUSE_LSEEK`**，对冷存根始终报告 `[0, sz)` 区间为 `SEEK_DATA`。
 3. **同目录 `.tar` 自适应 L1 内存整包预取 + 可选 L2 本地 NVMe 只读缓存**：
    * **顺序度检测器（Sequential Detector）**：某父目录下的首次孤立冷小文件读取仅发送精准字节区间 `Range: bytes=off-(off+len-1)`；一旦 `10s` 滑动窗口内同一父目录连续命中 `>= 2` 个冷小文件，立即异步用 **1 次 S3 GET** 将整个 `64MiB .tar` 拉入本机 **L1 弹性内存预取池**，后续数千相邻小文件（打包时已按目录序排列）**100% 在本机内存以 `0.01ms` 顺序命中返回**。
-   * **可选宿主机本地 NVMe L2 不可变缓存（零一致性代价）**：由于下沉至 S3 的 `.tar` 包与冷大对象均以唯一 UUID / 代次命名、**内容 100% 永久不可变（Content-Immutable）**，当 GPU/计算节点配置了本地闲置 NVMe 缓存目录时，从 L1 内存池淘汰的冷包/冷块通过 `io_uring` 异步落入本地 NVMe 定长环形缓存文件——**无需任何跨节点缓存失效协议、宕机随时丢弃无损、不占一分共享全闪 `flash_quota`**，使百 GB\~数 TB 冷数据集从第 2 个训练 Epoch 起直接跑出本机 PCIe NVMe `10~20 GiB/s` 吞吐。
+   * **可选宿主机本地 NVMe L2 不可变环形块缓存（零一致性代价）**：由于下沉至 S3 的 `.tar` 包与冷大对象均以唯一 UUID / 代次命名、**内容 100% 永久不可变（Content-Immutable）**，当 GPU/计算节点配置了本地闲置 NVMe 缓存目录时，从 L1 内存池淘汰的冷包/冷块通过 `NvmeRingStore` 写入单一预分配的 `arcio_l2_ring.dat` 环形文件（4096B 对齐 `O_DIRECT` + `io_uring`，消除每对象小文件 ext4 元数据风暴与宿主机页缓存污染；附带 XXH3-64 校验、重启索引自恢复与无锁乐观 `seq_no` 防撕裂读）——**无需任何跨节点缓存失效协议、宕机随时丢弃无损、不占一分共享全闪 `flash_quota`**，使百 GB\~数 TB 冷数据集从第 2 个训练 Epoch 起直接跑出本机 PCIe NVMe 极速。
 4. **无锁崩溃安全写时转热（Crash-Atomic CoW Hydration）**：
    * 若以 `O_TRUNC` 打开覆写：直接移除 `user.arc.tier` 属性并登记旧包失效墓碑，瞬间转为普通全闪热文件（`0` S3 下载）；
    * 若为局部随机改写（`O_RDWR` 无 `O_TRUNC`）：**不依赖底层跨机文件锁、不原地半写空壳文件**，而是在同目录创建隐藏临时文件 `.arc_tmp.<uuid>`，从 S3（或本机 L1/L2 缓存）拉回完整数据合并本次写入、核对 `XXH3-64` 并复制原权限属主（不含 `user.arc.tier`），完成后执行单次**原子 `rename(.arc_tmp.<uuid>, target)`** 覆盖原冷存根并记入旧包墓碑——水合期间绝不阻塞异机并发冷读，且节点中途断电原冷存根 100% 完好无损。
+
+### 3.4 K8s 原生 USRBIO 共享内存环形队列高速通道（`/.arc_usrbio`）
+
+面向极致单流 Checkpoint 落盘与 AI DataLoader 零内核拷贝读取场景，ArcIO 借鉴 DeepSeek 3FS `USRBIO` 提供**免 Sidecar、免额外 hostPath 的 K8s 原生零 FUSE 数据通道**：
+
+* **挂载点内零配置发现**：每个 ArcIO 挂载卷在根目录暴露隐藏节点本地虚拟 Unix Socket `<mountpoint>/.arc_usrbio`（仅存在于 FUSE 内存态，不落盘共享全闪，跨节点无冲突，并通过 `/proc/self/fd/<dirfd>/.arc_usrbio` 透明兼容超长 Kubelet CSI 路径）。
+* **共享内存无锁 SQ/CQ 环形队列 + `io_uring` 批提交**：业务容器连接后通过 `SCM_RIGHTS` 传递 `ring_memfd`（缓存行对齐无锁 SQ/CQ 头）、`data_memfd`（上限 `256 MiB`，内存记入业务 Pod cgroup）与 `sq/cq eventfd`；`OPEN/CLOSE` 控制面严格校验 `openat2(RESOLVE_IN_ROOT | RESOLVE_NO_SYMLINKS)` 与 `SO_PEERCRED` 权限；数据面 `READ/WRITE/FSYNC` 100% 绕过 `/dev/fuse` 与内核 FUSE 页缓存，多队列请求通过 `UringRing::submit_rw_batch` 单次 `io_uring_enter` 批提交至底层全闪（同时完整执行 Quota、QoS 与 S3 冷分层读取）。
+* **实测收益（`bz1-dev1` Linux 5.15）**：6 GiB 单流写（`bs=1M`, `fsync`）在 `qd=1` 即达 **`1,542.8 MiB/s`（e2e `1,538.5 MiB/s`）**、`qd=8` 达 **`1,995.2 MiB/s`（e2e `1,986.7 MiB/s`，端到端反超纯 GPFS `+44.5%`、较原 FUSE e2e 提升 `4.43x`）**，`qd=8` 顺序读达 **`3,928.6 MiB/s`**。
 
 ---
 

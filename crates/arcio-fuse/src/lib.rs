@@ -5,6 +5,7 @@ pub mod prefetch;
 pub mod session;
 pub mod sys;
 pub mod trace;
+pub mod usrbio;
 pub mod writebuf;
 
 pub use fs::{ArcFs, QuotaLeaseCallback};

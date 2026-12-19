@@ -7,6 +7,7 @@ pub const FUSE_KERNEL_MINOR_VERSION: u32 = 40;
 pub const FUSE_ROOT_ID: u64 = 1;
 pub const ARC_STATS_NODEID: u64 = 2;
 pub const ARC_TRASH_NODEID: u64 = 3;
+pub const ARC_USRBIO_NODEID: u64 = 4;
 pub const ARC_FIRST_DYNAMIC_NODEID: u64 = 100;
 
 /// Maximum reply buffer allocation per FUSE worker (32 MiB hard cap against OOM/overflow)
