@@ -149,7 +149,7 @@ enum Command {
             default_value = "/run/arcio/handoff.sock"
         )]
         handoff_sock: PathBuf,
-        #[arg(long, env = "ARCIO_FUSE_WORKERS", default_value_t = 16)]
+        #[arg(long, env = "ARCIO_FUSE_WORKERS", default_value_t = 32)]
         fuse_workers: usize,
         #[arg(long, env = "ARCIO_RAM_CACHE_MB", default_value_t = 1024)]
         ram_cache_mb: usize,

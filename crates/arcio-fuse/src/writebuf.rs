@@ -460,6 +460,8 @@ struct GlobalWritePool {
     free_slabs: Mutex<Vec<MmapSlab4M>>,
     free_in_bufs: Mutex<Vec<MmapInBuf>>,
     dirty_slots: Mutex<Vec<Weak<WriteBufSlot>>>,
+    sync_uring_pool: Mutex<Vec<UringRing>>,
+    uring_disabled: AtomicBool,
 }
 
 static GLOBAL_POOL: OnceLock<Arc<GlobalWritePool>> = OnceLock::new();
@@ -491,6 +493,8 @@ impl GlobalWritePool {
                 free_slabs: Mutex::new(Vec::with_capacity(MAX_WARM_SLABS)),
                 free_in_bufs: Mutex::new(Vec::with_capacity(MAX_WARM_IN_BUFS)),
                 dirty_slots: Mutex::new(Vec::with_capacity(64)),
+                sync_uring_pool: Mutex::new(Vec::with_capacity(16)),
+                uring_disabled: AtomicBool::new(false),
             });
             for idx in 0..FLUSHER_THREADS {
                 let p = pool.clone();
@@ -555,6 +559,34 @@ impl GlobalWritePool {
         }
     }
 
+    fn borrow_sync_uring(&self) -> Option<UringRing> {
+        if self.uring_disabled.load(Ordering::Relaxed) {
+            return None;
+        }
+        if let Some(r) = self.sync_uring_pool.lock().pop() {
+            return Some(r);
+        }
+        match UringRing::new(64) {
+            Ok(r) => Some(r),
+            Err(libc::ENOSYS | libc::EPERM | libc::EOPNOTSUPP) => {
+                self.uring_disabled.store(true, Ordering::Relaxed);
+                None
+            }
+            Err(_) => None,
+        }
+    }
+
+    fn return_sync_uring(&self, ring: Option<UringRing>) {
+        if let Some(r) = ring {
+            if !r.is_poisoned() {
+                let mut g = self.sync_uring_pool.lock();
+                if g.len() < 16 {
+                    g.push(r);
+                }
+            }
+        }
+    }
+
     fn register_dirty_slot(&self, slot: &Arc<WriteBufSlot>) {
         if self.periodic_sync_ms == 0 {
             return;
@@ -573,6 +605,15 @@ impl GlobalWritePool {
             let mut live = Vec::with_capacity(list.len());
             list.retain(|w| {
                 if let Some(arc) = w.upgrade() {
+                    // Prune clean slots right here while holding `dirty_slots` so `dirty_slots`
+                    // never accumulates duplicate Weak entries under continuous write workloads!
+                    if let Some(g) = arc.inner.try_lock() {
+                        let keep = g.as_ref().map(|wb| wb.has_local_dirty()).unwrap_or(false);
+                        if !keep {
+                            arc.registered_periodic.store(false, Ordering::Release);
+                            return false;
+                        }
+                    }
                     live.push(arc);
                     true
                 } else {
@@ -589,7 +630,6 @@ impl GlobalWritePool {
                 continue;
             };
             let Some(wb) = g.as_mut() else {
-                slot.registered_periodic.store(false, Ordering::Release);
                 continue;
             };
             if !wb.has_local_dirty() {
@@ -990,6 +1030,7 @@ fn flush_sorted_arena_pwritev(
     if runs.len() >= 2 && ring.is_some() {
         let mut disable_ring = false;
         let mut fallback_from: Option<usize> = None;
+        let mut fatal_err: Option<i32> = None;
         if let Some(r) = ring.as_mut() {
             let max_batch = r.capacity().min(MAX_URING_BATCH_SPANS);
             let mut batch_spans: Vec<(usize, usize, i64)> = Vec::with_capacity(max_batch);
@@ -1002,13 +1043,33 @@ fn flush_sorted_arena_pwritev(
                     batch_spans.push((iov_s, iov_c, off));
                 }
                 let res_slice = &mut results[..batch_spans.len()];
-                match r.submit_writev_batch(fd, &batch_spans, &all_iovs, res_slice) {
+                match unsafe { r.submit_writev_batch(fd, &batch_spans, &all_iovs, res_slice) } {
                     Ok(()) => {
                         for (k, &cqe_res) in res_slice.iter().enumerate() {
-                            let (_, iov_c, _, es, ee) = runs[idx + k];
+                            let (iov_s, iov_c, foff, es, ee) = runs[idx + k];
                             let expected = iov_c * PAGE_SIZE;
                             if cqe_res < 0 {
                                 let err = -cqe_res;
+                                if err == libc::EINTR || err == libc::EAGAIN {
+                                    // Retry interrupted io_uring WRITEV synchronously via pwritev_at
+                                    match sys::pwritev_at(fd, &all_iovs[iov_s..iov_s + iov_c], foff)
+                                    {
+                                        Ok(n) if n == expected => continue,
+                                        Ok(p) => {
+                                            if let Err(e2) =
+                                                finish_partial_run(fd, slabs, entries, es, ee, p)
+                                            {
+                                                fatal_err = Some(e2);
+                                                break;
+                                            }
+                                            continue;
+                                        }
+                                        Err(e2) => {
+                                            fatal_err = Some(e2);
+                                            break;
+                                        }
+                                    }
+                                }
                                 if err == libc::ENOSYS
                                     || err == libc::EPERM
                                     || err == libc::EOPNOTSUPP
@@ -1017,29 +1078,46 @@ fn flush_sorted_arena_pwritev(
                                     fallback_from = Some(idx + k);
                                     break;
                                 }
-                                return Err(err);
+                                fatal_err = Some(err);
+                                break;
                             }
                             let written = cqe_res as usize;
                             if written < expected {
-                                finish_partial_run(fd, slabs, entries, es, ee, written)?;
+                                if let Err(e2) =
+                                    finish_partial_run(fd, slabs, entries, es, ee, written)
+                                {
+                                    fatal_err = Some(e2);
+                                    break;
+                                }
                             }
                         }
-                        if disable_ring {
+                        if disable_ring || fatal_err.is_some() {
                             break;
                         }
                         idx = end;
                     }
-                    Err(libc::ENOSYS | libc::EPERM) => {
+                    Err(libc::ENOSYS | libc::EPERM | libc::EOPNOTSUPP) => {
                         disable_ring = true;
                         fallback_from = Some(idx);
                         break;
                     }
-                    Err(e) => return Err(e),
+                    Err(e) => {
+                        if r.is_poisoned() {
+                            disable_ring = true;
+                        }
+                        fatal_err = Some(e);
+                        break;
+                    }
                 }
             }
         }
         if disable_ring {
             *ring = None;
+        }
+        if let Some(e) = fatal_err {
+            return Err(e);
+        }
+        if disable_ring {
             if let Some(start_k) = fallback_from {
                 for &(fi_s, fi_c, foff, fes, fee) in &runs[start_k..] {
                     let ftot = fi_c * PAGE_SIZE;
@@ -1578,7 +1656,7 @@ fn drain_local_wb(
         flushed_local_bytes += wb.arena.len() * PAGE_SIZE;
         let arena = std::mem::replace(&mut wb.arena, PageArena::new());
         let mut uring = if arena.len() >= 16 {
-            UringRing::new(64).ok()
+            pool.borrow_sync_uring()
         } else {
             None
         };
@@ -1586,6 +1664,7 @@ fn drain_local_wb(
             Some(fd) => arena.flush_to_fd_and_recycle(fd.as_raw_fd(), pool, &mut uring),
             None => Err(libc::EBADF),
         };
+        pool.return_sync_uring(uring);
         if let Err(e) = res {
             if err.is_ok() {
                 err = Err(e);

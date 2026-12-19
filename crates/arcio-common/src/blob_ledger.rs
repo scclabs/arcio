@@ -208,8 +208,16 @@ impl BlobLedger {
             let _ = std::fs::rename(&committing_path, &inflight_path);
             return Err(e);
         }
-        let _ = std::fs::remove_file(&committing_path);
-        Ok(true)
+        match std::fs::remove_file(&committing_path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Orphan GC claimed `<id>.committing -> <id>.reaping` while `write_meta` was running
+                // and may already be deleting the S3 object; roll back `.meta` and abort stubbing!
+                let _ = self.remove_meta(vol_id, &meta.blob_id);
+                Ok(false)
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Two-phase GC grace check: first observation creates `<safe_id>.gc_pending`; returns `true`
@@ -236,16 +244,14 @@ impl BlobLedger {
                 .unwrap_or(0);
             return Ok(age >= grace_secs);
         }
-        if let Ok(f) = OpenOptions::new()
+        let f = OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(false)
             .mode(0o660)
-            .open(&marker)
-        {
-            apply_control_perms(&marker, false);
-            let _ = f.sync_all();
-        }
+            .open(&marker)?;
+        apply_control_perms(&marker, false);
+        let _ = f.sync_all();
         Ok(false)
     }
 
@@ -690,6 +696,32 @@ mod tests {
             .unwrap());
         assert!(ledger.meta_file_path("vol-c", "l_ok").unwrap().exists());
         assert!(!comm.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_commit_meta_if_inflight_fails_closed_when_marker_missing() {
+        let dir = std::env::temp_dir().join(format!("arcio_ledger_race_{}", Uuid::new_v4()));
+        let paths = PoolPaths::new(&dir);
+        paths.ensure_base_dirs().unwrap();
+        let ledger = BlobLedger::new(paths);
+
+        // No inflight marker exists -> commit MUST return Ok(false) and MUST NOT leave `.meta` behind
+        let ok = ledger
+            .commit_meta_if_inflight(
+                "vol-r",
+                &BlobMeta {
+                    blob_id: "l_gone".into(),
+                    s3_key: "arcio/volumes/vol-r/large/l_gone".into(),
+                    kind: BlobKind::Large,
+                    total_bytes: 4096,
+                    created_at_secs: now_secs(),
+                    member_paths: vec![],
+                },
+            )
+            .unwrap();
+        assert!(!ok);
+        assert!(!ledger.meta_file_path("vol-r", "l_gone").unwrap().exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -269,6 +269,10 @@ impl ClusterSummary {
     }
 
     pub fn read(path: &Path) -> Result<Self> {
+        let meta = std::fs::metadata(path)?;
+        if meta.len() > MAX_SLOT_FILE_BYTES as u64 {
+            bail!("cluster summary exceeds maximum supported size");
+        }
         let data = std::fs::read(path)?;
         if data.len() < 16 {
             bail!("cluster summary too small");
@@ -332,47 +336,77 @@ impl Drop for AlignedBuf {
 
 #[cfg(target_os = "linux")]
 fn write_aligned_direct_or_fallback(path: &Path, buf: &AlignedBuf) -> Result<()> {
-    let direct_ok = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .mode(0o660)
-        .custom_flags(libc::O_DIRECT)
-        .open(path)
-        .and_then(|mut f| {
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow!("missing parent dir for slot file"))?;
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("node.slot");
+    let tmp = parent.join(format!("{}.tmp.{}", fname, Uuid::new_v4().simple()));
+    let write_res: Result<()> = (|| {
+        let direct_ok = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o660)
+            .custom_flags(libc::O_DIRECT)
+            .open(&tmp)
+            .and_then(|mut f| {
+                apply_control_perms(&tmp, false);
+                f.seek(SeekFrom::Start(0))?;
+                f.write_all(buf.as_slice())?;
+                f.sync_data()
+            });
+        if direct_ok.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            let mut f = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o660)
+                .open(&tmp)?;
+            apply_control_perms(&tmp, false);
             f.seek(SeekFrom::Start(0))?;
             f.write_all(buf.as_slice())?;
-            f.sync_data()
-        });
-    if direct_ok.is_ok() {
-        apply_control_perms(path, false);
-        return Ok(());
+            f.sync_data()?;
+        }
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
-    let mut f = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .mode(0o660)
-        .open(path)?;
-    f.seek(SeekFrom::Start(0))?;
-    f.write_all(buf.as_slice())?;
-    f.sync_data()?;
-    apply_control_perms(path, false);
     Ok(())
 }
 
 #[cfg(not(target_os = "linux"))]
 fn write_aligned_direct_or_fallback(path: &Path, buf: &AlignedBuf) -> Result<()> {
-    let mut f = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .mode(0o660)
-        .open(path)?;
-    f.seek(SeekFrom::Start(0))?;
-    f.write_all(buf.as_slice())?;
-    f.sync_data()?;
-    apply_control_perms(path, false);
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("missing parent dir for slot file"))?;
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("node.slot");
+    let tmp = parent.join(format!("{}.tmp.{}", fname, Uuid::new_v4().simple()));
+    let write_res: Result<()> = (|| {
+        let mut f = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o660)
+            .open(&tmp)?;
+        apply_control_perms(&tmp, false);
+        f.seek(SeekFrom::Start(0))?;
+        f.write_all(buf.as_slice())?;
+        f.sync_data()?;
+        drop(f);
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
     Ok(())
 }
 
@@ -424,6 +458,13 @@ fn read_direct_or_fallback(path: &Path) -> Result<Vec<u8>> {
 
 #[cfg(not(target_os = "linux"))]
 fn read_direct_or_fallback(path: &Path) -> Result<Vec<u8>> {
+    let meta = std::fs::metadata(path)?;
+    if meta.len() == 0 {
+        bail!("empty slot file");
+    }
+    if meta.len() > MAX_SLOT_FILE_BYTES as u64 {
+        bail!("slot file exceeds maximum supported size");
+    }
     Ok(std::fs::read(path)?)
 }
 

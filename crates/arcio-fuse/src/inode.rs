@@ -14,7 +14,8 @@ pub type DirEntryTuple = (u64, i64, u8, Vec<u8>);
 
 const INODE_INDEX_SHARDS: usize = 64;
 const INODE_UNLINKED_BIT: u32 = 1u32 << 31;
-const INODE_OPEN_COUNT_MASK: u32 = !INODE_UNLINKED_BIT;
+const INODE_QUOTA_CREDITED_BIT: u32 = 1u32 << 30;
+const INODE_OPEN_COUNT_MASK: u32 = !(INODE_UNLINKED_BIT | INODE_QUOTA_CREDITED_BIT);
 
 #[inline]
 fn dev_ino_shard(dev: u64, ino: u64) -> usize {
@@ -71,6 +72,8 @@ pub struct InodeEntry {
     pub is_pinned: AtomicBool,
     /// Fast-path indicator synchronized inside `tier.write()`
     pub has_tier: AtomicBool,
+    /// Latched true when this inode was ever observed as a cold stub (cleared on explicit adoption/hydration/truncate)
+    pub had_tier: AtomicBool,
     /// True when `(parent_nodeid, name)` is indexed in `InodeTable::special_parents` (symlinks & cold stubs only)
     pub is_special_parent: AtomicBool,
     /// Fast-path indicator set when `write_buf` holds un-flushed dirty data
@@ -79,6 +82,10 @@ pub struct InodeEntry {
     pub sync_write_hint: AtomicBool,
     /// Per-inode authoritative size tracker (prevents multi-handle quota double-count / truncate drift)
     pub last_known_size: AtomicI64,
+    /// Bumped under `hydrate_lock` on every truncate so concurrent writes never clobber truncated size
+    pub truncate_epoch: AtomicU64,
+    /// Count of active `FOPEN_PASSTHROUGH` handles on this inode (disables userspace writebuf while > 0)
+    pub active_passthrough_handles: AtomicU32,
     /// Cached ctime key (`sec * 1e9 + nsec`, non-zero when valid) allowing 0-getxattr cold stub re-lookups
     pub cached_ctime_ns: AtomicU64,
     /// Last authoritative stat ctime observed from backing FS (validates hot small-file prefetch L1 cache)
@@ -153,11 +160,19 @@ impl InodeEntry {
         let is_some = tier.is_some();
         let mut g = self.tier.write();
         self.has_tier.store(is_some, Ordering::Release);
+        if is_some {
+            self.had_tier.store(true, Ordering::Release);
+        }
         *g = tier;
         self.cached_ctime_ns.store(0, Ordering::Release);
         if is_some {
             *self.cached_ro_fd.lock() = None;
         }
+    }
+
+    #[inline]
+    pub fn clear_had_tier(&self) {
+        self.had_tier.store(false, Ordering::Release);
     }
 
     /// Safely swap the backing `O_PATH` fd; previous fd closes only after all in-flight holders drop.
@@ -239,11 +254,41 @@ impl InodeEntry {
         self.open_state.fetch_add(1, Ordering::AcqRel);
     }
 
-    /// Decrement open hot handle count; returns `true` iff this was the LAST open handle on an unlinked inode.
+    #[inline]
+    pub fn has_open_handles(&self) -> bool {
+        (self.open_state.load(Ordering::Acquire) & INODE_OPEN_COUNT_MASK) > 0
+    }
+
+    /// Decrement open handle count; returns `true` at most ONCE iff this was the LAST open handle on an unlinked inode.
     #[inline]
     pub fn dec_open_handle_and_take_unlinked(&self) -> bool {
-        let prev = self.open_state.fetch_sub(1, Ordering::AcqRel);
-        prev == (INODE_UNLINKED_BIT | 1)
+        let mut cur = self.open_state.load(Ordering::Acquire);
+        loop {
+            let cnt = cur & INODE_OPEN_COUNT_MASK;
+            if cnt == 0 {
+                return false;
+            }
+            let new_cnt = cnt - 1;
+            let unlinked = (cur & INODE_UNLINKED_BIT) != 0;
+            let already_credited = (cur & INODE_QUOTA_CREDITED_BIT) != 0;
+            let should_credit = unlinked && !already_credited && new_cnt == 0;
+            let next = (cur & !INODE_OPEN_COUNT_MASK)
+                | new_cnt
+                | if should_credit {
+                    INODE_QUOTA_CREDITED_BIT
+                } else {
+                    0
+                };
+            match self.open_state.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return should_credit,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
     pub fn is_unlinked(&self) -> bool {
@@ -254,13 +299,33 @@ impl InodeEntry {
         self.open_state.fetch_or(INODE_UNLINKED_BIT, Ordering::AcqRel);
     }
 
-    /// Mark inode unlinked (`st_nlink == 0`). Returns `true` iff quota should be credited immediately
-    /// (no open hot handles exist and not already marked unlinked); returns `false` if an active open handle
+    /// Mark inode unlinked (`st_nlink == 0`). Returns `true` at most ONCE iff quota should be credited immediately
+    /// (no open handles exist and not already credited); returns `false` if an active open handle
     /// will release the authoritative final size when closed in `op_release`.
     #[inline]
     pub fn mark_unlinked_and_check_immediate_credit(&self) -> bool {
-        let prev = self.open_state.fetch_or(INODE_UNLINKED_BIT, Ordering::AcqRel);
-        (prev & INODE_UNLINKED_BIT) == 0 && (prev & INODE_OPEN_COUNT_MASK) == 0
+        let mut cur = self.open_state.load(Ordering::Acquire);
+        loop {
+            let already_credited = (cur & INODE_QUOTA_CREDITED_BIT) != 0;
+            let no_open = (cur & INODE_OPEN_COUNT_MASK) == 0;
+            let credit_now = !already_credited && no_open;
+            let next = cur
+                | INODE_UNLINKED_BIT
+                | if credit_now {
+                    INODE_QUOTA_CREDITED_BIT
+                } else {
+                    0
+                };
+            match self.open_state.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return credit_now,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 }
 
@@ -839,10 +904,13 @@ impl InodeTable {
             is_trash_tree: AtomicBool::new(false),
             is_pinned: AtomicBool::new(false),
             has_tier: AtomicBool::new(false),
+            had_tier: AtomicBool::new(false),
             is_special_parent: AtomicBool::new(false),
             has_dirty_writebuf: AtomicBool::new(false),
             sync_write_hint: AtomicBool::new(false),
             last_known_size: AtomicI64::new(0),
+            truncate_epoch: AtomicU64::new(0),
+            active_passthrough_handles: AtomicU32::new(0),
             cached_ctime_ns: AtomicU64::new(0),
             last_stat_ctime_ns: AtomicU64::new(0),
             hydrate_lock: Mutex::new(()),
@@ -868,10 +936,13 @@ impl InodeTable {
             is_trash_tree: AtomicBool::new(true),
             is_pinned: AtomicBool::new(false),
             has_tier: AtomicBool::new(false),
+            had_tier: AtomicBool::new(false),
             is_special_parent: AtomicBool::new(false),
             has_dirty_writebuf: AtomicBool::new(false),
             sync_write_hint: AtomicBool::new(false),
             last_known_size: AtomicI64::new(0),
+            truncate_epoch: AtomicU64::new(0),
+            active_passthrough_handles: AtomicU32::new(0),
             cached_ctime_ns: AtomicU64::new(0),
             last_stat_ctime_ns: AtomicU64::new(0),
             hydrate_lock: Mutex::new(()),
@@ -917,30 +988,30 @@ impl InodeTable {
     }
 
     /// Track a symlink or cold stub's `(parent_nodeid, name)` so same-dir `op_rename` updates it in 0 syscalls.
+    /// Holds `ent.parent_name.write()` across all `special_parents` mutations so concurrent track/untrack/rename
+    /// can never orphan a map entry.
     pub fn track_special_parent(&self, ent: &InodeEntry, parent_id: u64, name: &[u8]) {
-        {
-            let mut pn_w = ent.parent_name.write();
-            if ent.is_special_parent.load(Ordering::Acquire) {
-                if let Some((old_pid, ref old_cname)) = *pn_w {
-                    let old_bytes = old_cname.as_bytes();
-                    if (old_pid != parent_id || old_bytes != name)
-                        && self
-                            .special_parents
-                            .remove_if(&(old_pid, old_bytes.to_vec()), |_, &v| v == ent.nodeid)
-                            .is_some()
-                    {
-                        self.special_parent_count.fetch_sub(1, Ordering::Relaxed);
-                    }
+        let mut pn_w = ent.parent_name.write();
+        if ent.is_special_parent.load(Ordering::Acquire) {
+            if let Some((old_pid, ref old_cname)) = *pn_w {
+                let old_bytes = old_cname.as_bytes();
+                if (old_pid != parent_id || old_bytes != name)
+                    && self
+                        .special_parents
+                        .remove_if(&(old_pid, old_bytes.to_vec()), |_, &v| v == ent.nodeid)
+                        .is_some()
+                {
+                    self.special_parent_count.fetch_sub(1, Ordering::Relaxed);
                 }
             }
-            let same = pn_w
-                .as_ref()
-                .map(|(pid, c)| *pid == parent_id && c.as_bytes() == name)
-                .unwrap_or(false);
-            if !same {
-                if let Ok(cname) = CString::new(name) {
-                    *pn_w = Some((parent_id, cname));
-                }
+        }
+        let same = pn_w
+            .as_ref()
+            .map(|(pid, c)| *pid == parent_id && c.as_bytes() == name)
+            .unwrap_or(false);
+        if !same {
+            if let Ok(cname) = CString::new(name) {
+                *pn_w = Some((parent_id, cname));
             }
         }
         if self
@@ -956,10 +1027,14 @@ impl InodeTable {
     /// Remove a tracked symlink or cold stub from `special_parents` (0 DashMap ops for normal hot files).
     #[inline]
     pub fn untrack_special_parent(&self, ent: &InodeEntry) {
+        if !ent.is_special_parent.load(Ordering::Acquire) {
+            return;
+        }
+        let pn_w = ent.parent_name.write();
         if !ent.is_special_parent.swap(false, Ordering::AcqRel) {
             return;
         }
-        if let Some((pid, ref cname)) = *ent.parent_name.read() {
+        if let Some((pid, ref cname)) = *pn_w {
             if self
                 .special_parents
                 .remove_if(&(pid, cname.as_bytes().to_vec()), |_, &v| v == ent.nodeid)
@@ -986,7 +1061,8 @@ impl InodeTable {
             self.special_parent_count.fetch_sub(1, Ordering::Relaxed);
             if let Some(ent) = self.get(nid) {
                 if let Ok(c_new) = CString::new(new_name) {
-                    *ent.parent_name.write() = Some((new_pid, c_new));
+                    let mut pn_w = ent.parent_name.write();
+                    *pn_w = Some((new_pid, c_new));
                     if self
                         .special_parents
                         .insert((new_pid, new_name.to_vec()), nid)
@@ -1102,10 +1178,13 @@ impl InodeTable {
             is_trash_tree: AtomicBool::new(spec.is_trash_tree),
             is_pinned: AtomicBool::new(spec.is_pinned),
             has_tier: AtomicBool::new(has_t),
+            had_tier: AtomicBool::new(has_t),
             is_special_parent: AtomicBool::new(false),
             has_dirty_writebuf: AtomicBool::new(false),
             sync_write_hint: AtomicBool::new(false),
             last_known_size: AtomicI64::new(spec.size),
+            truncate_epoch: AtomicU64::new(0),
+            active_passthrough_handles: AtomicU32::new(0),
             cached_ctime_ns: AtomicU64::new(spec.ctime_ns),
             last_stat_ctime_ns: AtomicU64::new(spec.ctime_ns),
             hydrate_lock: Mutex::new(()),
@@ -1275,13 +1354,20 @@ impl InodeTable {
                 let rel_path = std::fs::read_link(format!("/proc/self/fd/{}", fd_arc.as_raw_fd()))
                     .ok()
                     .and_then(|p| {
-                        let s = p.to_string_lossy();
+                        let s = p.to_str()?;
                         if s.ends_with(" (deleted)") {
                             return None;
                         }
-                        p.strip_prefix(base)
-                            .ok()
-                            .map(|r| r.to_string_lossy().into_owned())
+                        let rel = p.strip_prefix(base).ok()?;
+                        let rel_str = rel.to_str()?;
+                        // Only elide opath_fd when rel_str is exact UTF-8 and round-trips identically
+                        // through validate_relative_subpath (otherwise transfer opath_fd via SCM_RIGHTS!)
+                        let validated = arcio_common::validate_relative_subpath(rel_str).ok()?;
+                        if validated == rel {
+                            Some(rel_str.to_string())
+                        } else {
+                            None
+                        }
                     });
                 let opath_fd_idx = if include_handle_fds
                     && (is_unlinked
@@ -1541,10 +1627,13 @@ impl InodeTable {
                     is_trash_tree: AtomicBool::new(rec.is_trash_tree),
                     is_pinned: AtomicBool::new(is_pinned),
                     has_tier: AtomicBool::new(has_tier),
+                    had_tier: AtomicBool::new(has_tier),
                     is_special_parent: AtomicBool::new(false),
                     has_dirty_writebuf: AtomicBool::new(false),
                     sync_write_hint: AtomicBool::new(false),
                     last_known_size: AtomicI64::new(init_size),
+                    truncate_epoch: AtomicU64::new(0),
+                    active_passthrough_handles: AtomicU32::new(0),
                     cached_ctime_ns: AtomicU64::new(0),
                     last_stat_ctime_ns: AtomicU64::new(0),
                     hydrate_lock: Mutex::new(()),

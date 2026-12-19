@@ -203,7 +203,19 @@ impl PoolPaths {
         apply_control_perms(&stats, true);
         apply_control_perms(&blobs, true);
         apply_control_perms(&vtrash, true);
-        let _ = set_path_mode(&vols, 0o755);
+        // Ensure non-root arcio-controller (fsGroup = ARCIO_CONTROL_GID) can create/rename volumes
+        // even if privileged UID 0 arcio-node initialized `/mnt/flash` first.
+        if let Some(gid) = control_gid() {
+            use std::os::unix::ffi::OsStrExt;
+            if let Ok(cpath) = std::ffi::CString::new(vols.as_os_str().as_bytes()) {
+                unsafe {
+                    let _ = libc::lchown(cpath.as_ptr(), u32::MAX, gid);
+                }
+            }
+            let _ = set_path_mode(&vols, 0o2775);
+        } else {
+            let _ = set_path_mode(&vols, 0o775);
+        }
         Ok(())
     }
 }

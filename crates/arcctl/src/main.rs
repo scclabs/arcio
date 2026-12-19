@@ -8,11 +8,12 @@ use arcio_s3::{S3Client, S3Config, TarPackBuilder};
 use chrono::Utc;
 use clap::{Args, Parser, Subcommand};
 use std::collections::{HashMap, HashSet};
-use std::ffi::CString;
-use std::fs::OpenOptions;
+use std::ffi::{CStr, CString};
+use std::fs::{File, OpenOptions};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
-use std::path::{Path, PathBuf};
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
@@ -141,6 +142,9 @@ enum Command {
     QuotaReconcile {
         #[arg(long)]
         vol_id: String,
+        /// Override whether `/.trash` counts toward `logical_used` (defaults to `.meta.json` setting)
+        #[arg(long)]
+        count_trash_in_quota: Option<bool>,
     },
     /// Restore a soft-deleted PVC from `.vol_trash` back into active `volumes/`
     PvcRestore {
@@ -240,9 +244,12 @@ async fn main() -> Result<()> {
             )
             .await
         }
-        Command::QuotaReconcile { vol_id } => {
+        Command::QuotaReconcile {
+            vol_id,
+            count_trash_in_quota,
+        } => {
             validate_vol_id(&vol_id)?;
-            cmd_reconcile(&paths, &vol_id)
+            cmd_reconcile_ex(&paths, &vol_id, count_trash_in_quota)
         }
         Command::PvcRestore { vol_id, new_vol_id } => {
             validate_vol_id(&vol_id)?;
@@ -333,11 +340,31 @@ fn cmd_bench_usrbio(
         USRBIO_O_RDONLY, USRBIO_O_RDWR, USRBIO_O_TRUNC,
     };
 
-    let bs = (bs_kb.max(4) * 1024) as usize;
+    let bs_u64 = bs_kb
+        .max(4)
+        .checked_mul(1024)
+        .ok_or_else(|| anyhow!("bs_kb overflow"))?;
+    let bs = usize::try_from(bs_u64).map_err(|_| anyhow!("bs_kb exceeds usize"))?;
+    if bs > 32 * 1024 * 1024 {
+        bail!("bs_kb too large (max 32768 KiB)");
+    }
     let qd = qd.clamp(1, 64);
-    let total_bytes = size_mb.max(1) * 1024 * 1024;
-    let total_ios = total_bytes.div_ceil(bs as u64) as usize;
-    let shm_bytes = (bs * qd).clamp(4 * 1024 * 1024, 128 * 1024 * 1024);
+    let total_bytes = size_mb
+        .max(1)
+        .checked_mul(1024 * 1024)
+        .ok_or_else(|| anyhow!("size_mb overflow"))?;
+    let total_ios = usize::try_from(total_bytes.div_ceil(bs as u64))
+        .map_err(|_| anyhow!("total_ios exceeds usize"))?;
+    let required_shm = bs
+        .checked_mul(qd)
+        .ok_or_else(|| anyhow!("bs * qd overflow"))?;
+    if required_shm > 128 * 1024 * 1024 {
+        bail!(
+            "bs * qd ({} MiB) exceeds max USRBIO shared-memory ring size (128 MiB); reduce --bs-kb or --qd",
+            required_shm / (1024 * 1024)
+        );
+    }
+    let shm_bytes = required_shm.max(4 * 1024 * 1024);
     let is_write = match mode {
         "write" => true,
         "read" => false,
@@ -405,6 +432,9 @@ fn cmd_bench_usrbio(
                 bail!("USRBIO I/O error errno={}", -cqe.res);
             }
             let slot = cqe.user_data as usize;
+            if slot >= submit_ts.len() {
+                bail!("invalid CQE user_data slot {} (qd={})", slot, submit_ts.len());
+            }
             latencies_us.push(now.duration_since(submit_ts[slot]).as_micros() as u64);
             transferred += cqe.res as u64;
             completed += 1;
@@ -456,12 +486,109 @@ fn cmd_bench_usrbio(
 
 struct MigrateFileMeta {
     src_path: PathBuf,
-    rel_path: String,
+    rel_path: PathBuf,
+    rel_str: String,
     mode: u32,
     uid: u32,
     gid: u32,
     mtime: i64,
     mtime_nsec: i64,
+}
+
+/// Open/create all directories along `rel_dir` strictly inside `root_dir` using `mkdirat` + `O_NOFOLLOW`,
+/// guaranteeing zero symlink traversal escape outside the destination volume.
+fn open_or_create_dir_confined(root_dir: &Path, rel_dir: &Path) -> Result<OwnedFd> {
+    let croot = CString::new(root_dir.as_os_str().as_bytes())?;
+    let raw = unsafe {
+        libc::open(
+            croot.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let mut cur = unsafe { OwnedFd::from_raw_fd(raw) };
+    for comp in rel_dir.components() {
+        let seg = match comp {
+            Component::Normal(s) => s,
+            Component::CurDir => continue,
+            _ => bail!("invalid path component in confined path '{}'", rel_dir.display()),
+        };
+        let cname = CString::new(seg.as_bytes())?;
+        if unsafe { libc::mkdirat(cur.as_raw_fd(), cname.as_ptr(), 0o755) } != 0 {
+            let err = sys::last_errno();
+            if err != libc::EEXIST {
+                return Err(std::io::Error::from_raw_os_error(err).into());
+            }
+        }
+        cur = sys::openat2_no_symlinks_owned(
+            cur.as_raw_fd(),
+            &cname,
+            (libc::O_RDONLY | libc::O_DIRECTORY) as u64,
+            0,
+        )
+        .map_err(|e| anyhow!("confined open dir '{}' failed errno={}", seg.to_string_lossy(), e))?;
+    }
+    Ok(cur)
+}
+
+fn split_confined_rel(rel: &Path) -> Result<(&Path, CString)> {
+    let parent = rel.parent().unwrap_or_else(|| Path::new(""));
+    let fname = rel
+        .file_name()
+        .ok_or_else(|| anyhow!("missing filename in '{}'", rel.display()))?;
+    let cname = CString::new(fname.as_bytes())?;
+    Ok((parent, cname))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copy_file_at_confined(
+    src_path: &Path,
+    dst_dir_fd: RawFd,
+    dst_name: &CStr,
+    uid: u32,
+    gid: u32,
+    mode: u32,
+    mtime: i64,
+    mtime_nsec: i64,
+) -> Result<()> {
+    if unsafe { libc::unlinkat(dst_dir_fd, dst_name.as_ptr(), 0) } != 0 {
+        let e = sys::last_errno();
+        if e != libc::ENOENT {
+            return Err(std::io::Error::from_raw_os_error(e).into());
+        }
+    }
+    let fd = sys::openat2_no_symlinks_owned(
+        dst_dir_fd,
+        dst_name,
+        (libc::O_CREAT | libc::O_EXCL | libc::O_RDWR) as u64,
+        0o600,
+    )
+    .map_err(|e| anyhow!("confined create failed errno={}", e))?;
+    let mut dst_file = File::from(fd);
+    let mut src_file = File::open(src_path)?;
+    if let Err(e) = std::io::copy(&mut src_file, &mut dst_file) {
+        drop(dst_file);
+        let _ = unsafe { libc::unlinkat(dst_dir_fd, dst_name.as_ptr(), 0) };
+        return Err(e.into());
+    }
+    unsafe {
+        let _ = libc::fchown(dst_file.as_raw_fd(), uid, gid);
+        let _ = libc::fchmod(dst_file.as_raw_fd(), (mode & 0o7777) as libc::mode_t);
+        let times = [
+            libc::timespec {
+                tv_sec: 0,
+                tv_nsec: libc::UTIME_OMIT,
+            },
+            libc::timespec {
+                tv_sec: mtime as _,
+                tv_nsec: mtime_nsec as libc::c_long,
+            },
+        ];
+        let _ = libc::futimens(dst_file.as_raw_fd(), times.as_ptr());
+    }
+    Ok(())
 }
 
 async fn cmd_migrate(
@@ -484,7 +611,23 @@ async fn cmd_migrate(
     let storage_id = vol_meta.storage_id().to_string();
     let ledger = BlobLedger::new(paths.clone());
     let now = now_secs();
-    let entries = walk_entries_iterative(src_dir)?;
+    let WalkedTree {
+        dirs,
+        files: entries,
+    } = walk_entries_iterative(src_dir)?;
+
+    // Preserve empty directories & directory permissions/ownership safely via dirfd confinement
+    for (src_dir_path, rel_dir) in dirs {
+        if rel_dir.as_os_str().is_empty() {
+            continue;
+        }
+        let dmeta = std::fs::symlink_metadata(&src_dir_path)?;
+        let dfd = open_or_create_dir_confined(&dst_data, &rel_dir)?;
+        unsafe {
+            let _ = libc::fchown(dfd.as_raw_fd(), dmeta.uid(), dmeta.gid());
+            let _ = libc::fchmod(dfd.as_raw_fd(), (dmeta.mode() & 0o7777) as libc::mode_t);
+        }
+    }
 
     let mut hot_count = 0usize;
     let mut cold_count = 0usize;
@@ -494,19 +637,24 @@ async fn cmd_migrate(
 
     for (src_path, rel_path) in entries {
         let meta = std::fs::symlink_metadata(&src_path)?;
-        let dst_path = dst_data.join(&rel_path);
-        if let Some(p) = dst_path.parent() {
-            std::fs::create_dir_all(p)?;
-        }
+        let (rel_parent, cname) = split_confined_rel(&rel_path)?;
+        let pfd = open_or_create_dir_confined(&dst_data, rel_parent)?;
         if meta.file_type().is_symlink() {
-            release_existing_stub_ref(&ledger, &storage_id, &dst_path);
+            release_existing_stub_ref_at(&ledger, &storage_id, pfd.as_raw_fd(), &cname);
             let target = std::fs::read_link(&src_path)?;
-            let _ = std::fs::remove_file(&dst_path);
-            std::os::unix::fs::symlink(&target, &dst_path)?;
-            if let Ok(cdst) = CString::new(dst_path.to_string_lossy().as_bytes()) {
-                unsafe {
-                    let _ = libc::lchown(cdst.as_ptr(), meta.uid(), meta.gid());
-                }
+            let ctarget = CString::new(target.as_os_str().as_bytes())?;
+            let _ = unsafe { libc::unlinkat(pfd.as_raw_fd(), cname.as_ptr(), 0) };
+            if unsafe { libc::symlinkat(ctarget.as_ptr(), pfd.as_raw_fd(), cname.as_ptr()) } != 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            unsafe {
+                let _ = libc::fchownat(
+                    pfd.as_raw_fd(),
+                    cname.as_ptr(),
+                    meta.uid(),
+                    meta.gid(),
+                    libc::AT_SYMLINK_NOFOLLOW,
+                );
             }
             symlink_count += 1;
             continue;
@@ -520,14 +668,27 @@ async fn cmd_migrate(
         let age = now.saturating_sub(mtime.max(0) as u64);
 
         if age < cold_older_than_secs || sz == 0 {
-            release_existing_stub_ref(&ledger, &storage_id, &dst_path);
-            // Always unlink destination before copy so symlinks, 0444 files, and stale xattrs are cleanly replaced
-            let _ = std::fs::remove_file(&dst_path);
-            std::fs::copy(&src_path, &dst_path)?;
-            preserve_file_meta(&dst_path, meta.uid(), meta.gid(), meta.mode(), mtime, mtime_nsec);
+            release_existing_stub_ref_at(&ledger, &storage_id, pfd.as_raw_fd(), &cname);
+            copy_file_at_confined(
+                &src_path,
+                pfd.as_raw_fd(),
+                &cname,
+                meta.uid(),
+                meta.gid(),
+                meta.mode(),
+                mtime,
+                mtime_nsec,
+            )?;
             hot_count += 1;
         } else if sz >= 16 * 1024 * 1024 {
             let blob_id = format!("l_{}", &Uuid::new_v4().simple().to_string()[..12]);
+            // Validate TierSpec::Large BEFORE uploading to S3 so invalid sizes fail fast
+            TierSpec::Large {
+                blob_id: blob_id.clone(),
+                sz,
+                xxh3: 0,
+            }
+            .validate()?;
             let s3_key = s3.volume_large_key(&storage_id, &blob_id)?;
             ledger.record_inflight(&storage_id, &blob_id, &s3_key)?;
             let xxh3 = s3.put_large_file(vol_id, &s3_key, &src_path, sz).await?;
@@ -539,7 +700,7 @@ async fn cmd_migrate(
                     kind: BlobKind::Large,
                     total_bytes: sz as i64,
                     created_at_secs: now,
-                    member_paths: vec![rel_path.clone()],
+                    member_paths: vec![rel_path.to_string_lossy().into_owned()],
                 },
             )?;
             if !committed {
@@ -548,9 +709,10 @@ async fn cmd_migrate(
                     blob_id
                 );
             }
-            release_existing_stub_ref(&ledger, &storage_id, &dst_path);
-            if let Err(e) = create_cold_stub(
-                &dst_path,
+            release_existing_stub_ref_at(&ledger, &storage_id, pfd.as_raw_fd(), &cname);
+            if let Err(e) = create_cold_stub_at(
+                pfd.as_raw_fd(),
+                &cname,
                 &TierSpec::Large {
                     blob_id: blob_id.clone(),
                     sz,
@@ -575,9 +737,11 @@ async fn cmd_migrate(
                 cold_batch_bytes = 0;
             }
             cold_batch_bytes += sz as usize;
+            let rel_str = rel_path.to_string_lossy().into_owned();
             cold_batch.push(MigrateFileMeta {
                 src_path,
                 rel_path,
+                rel_str,
                 mode: meta.mode(),
                 uid: meta.uid(),
                 gid: meta.gid(),
@@ -612,7 +776,7 @@ async fn flush_migrate_pack(
     let mut total_bytes = 0i64;
     for item in batch {
         let data = tokio::fs::read(&item.src_path).await?;
-        let pm = builder.add_file(&item.rel_path, &data, item.mode, item.mtime.max(0) as u64);
+        let pm = builder.add_file(&item.rel_str, &data, item.mode, item.mtime.max(0) as u64);
         total_bytes = total_bytes.saturating_add(pm.len as i64);
         entries.push((item, pm));
     }
@@ -630,7 +794,7 @@ async fn flush_migrate_pack(
             kind: BlobKind::Pack,
             total_bytes,
             created_at_secs: now_secs(),
-            member_paths: entries.iter().map(|(i, _)| i.rel_path.clone()).collect(),
+            member_paths: entries.iter().map(|(i, _)| i.rel_str.clone()).collect(),
         },
     )?;
     if !committed {
@@ -640,10 +804,12 @@ async fn flush_migrate_pack(
         );
     }
     for (idx, (item, pm)) in entries.iter().enumerate() {
-        let dst = dst_data.join(&item.rel_path);
-        release_existing_stub_ref(ledger, storage_id, &dst);
-        if let Err(e) = create_cold_stub(
-            &dst,
+        let (rel_parent, cname) = split_confined_rel(&item.rel_path)?;
+        let pfd = open_or_create_dir_confined(dst_data, rel_parent)?;
+        release_existing_stub_ref_at(ledger, storage_id, pfd.as_raw_fd(), &cname);
+        if let Err(e) = create_cold_stub_at(
+            pfd.as_raw_fd(),
+            &cname,
             &TierSpec::Pack {
                 pack_id: pack_id.clone(),
                 off: pm.off,
@@ -690,10 +856,10 @@ async fn cmd_import_s3(
     let ledger = BlobLedger::new(paths.clone());
 
     let clean_sub = validate_relative_subpath(target_subpath)?;
-    let base = vol_data.join(&clean_sub);
-    std::fs::create_dir_all(&base)?;
+    let _base_fd = open_or_create_dir_confined(&vol_data, &clean_sub)?;
     let objs = s3.list_objects(src_bucket, src_prefix).await?;
     let mut imported = 0usize;
+    let mut skipped = 0usize;
     let mut total_bytes = 0u64;
     let now = now_secs() as i64;
     for obj in objs {
@@ -713,55 +879,64 @@ async fn cmd_import_s3(
             Ok(p) if !p.as_os_str().is_empty() => p,
             _ => {
                 eprintln!("skipping unsafe external S3 key: '{}'", obj.key);
+                skipped += 1;
                 continue;
             }
         };
-        let dst = base.join(&clean_rel);
-        if let Some(p) = dst.parent() {
-            std::fs::create_dir_all(p)?;
-        }
         let spec = TierSpec::External {
             bucket: src_bucket.to_string(),
             key: obj.key,
             sz: obj.size,
         };
-        spec.validate()?;
-        release_existing_stub_ref(&ledger, &storage_id, &dst);
-        create_cold_stub(&dst, &spec, 0, 0, 0o444, now, 0)?;
+        // Validate TierSpec::External BEFORE creating any parent directories!
+        if let Err(e) = spec.validate() {
+            eprintln!("skipping invalid external S3 key: {}", e);
+            skipped += 1;
+            continue;
+        }
+        let full_rel = if clean_sub.as_os_str().is_empty() {
+            clean_rel
+        } else {
+            clean_sub.join(&clean_rel)
+        };
+        let (rel_parent, cname) = split_confined_rel(&full_rel)?;
+        let pfd = open_or_create_dir_confined(&vol_data, rel_parent)?;
+        release_existing_stub_ref_at(&ledger, &storage_id, pfd.as_raw_fd(), &cname);
+        create_cold_stub_at(pfd.as_raw_fd(), &cname, &spec, 0, 0, 0o444, now, 0)?;
         imported += 1;
         total_bytes = total_bytes.saturating_add(obj.size);
     }
     cmd_reconcile(paths, vol_id)?;
     println!(
-        "import-s3 complete: vol_id={} imported_objects={} logical_bytes={}",
-        vol_id, imported, total_bytes
+        "import-s3 complete: vol_id={} imported_objects={} skipped_objects={} logical_bytes={}",
+        vol_id, imported, skipped, total_bytes
     );
     Ok(())
 }
 
-/// If `path` is currently a managed cold stub (`Pack`/`Large`), emit its negative ref delta before overwrite.
-fn release_existing_stub_ref(ledger: &BlobLedger, storage_id: &str, path: &Path) {
-    let Ok(md) = std::fs::symlink_metadata(path) else {
+/// If `(parent_fd, cname)` is currently a managed cold stub (`Pack`/`Large`), emit its negative ref delta before overwrite.
+fn release_existing_stub_ref_at(
+    ledger: &BlobLedger,
+    storage_id: &str,
+    parent_fd: RawFd,
+    cname: &CStr,
+) {
+    let Ok(owned) = sys::openat2_no_symlinks_owned(
+        parent_fd,
+        cname,
+        (sys::O_PATH_FLAG | libc::O_NOFOLLOW) as u64,
+        0,
+    ) else {
         return;
     };
-    if !md.is_file() || md.len() != 0 {
+    let Ok(st) = sys::fstat_empty_path(owned.as_raw_fd()) else {
+        return;
+    };
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG || st.st_size != 0 {
         return;
     }
-    let Ok(cp) = CString::new(path.to_string_lossy().as_bytes()) else {
-        return;
-    };
-    let fd = unsafe {
-        libc::open(
-            cp.as_ptr(),
-            sys::O_PATH_FLAG | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        return;
-    }
-    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-    let cname = CString::new(XATTR_TIER).unwrap();
-    if let Ok(raw) = sys::getxattr_fd(owned.as_raw_fd(), &cname) {
+    let cname_x = CString::new(XATTR_TIER).unwrap();
+    if let Ok(raw) = sys::getxattr_fd(owned.as_raw_fd(), &cname_x) {
         if let Ok(spec) = TierSpec::decode(&String::from_utf8_lossy(&raw)) {
             match spec {
                 TierSpec::Pack { pack_id, len, .. } => {
@@ -776,34 +951,10 @@ fn release_existing_stub_ref(ledger: &BlobLedger, storage_id: &str, path: &Path)
     }
 }
 
-fn preserve_file_meta(path: &Path, uid: u32, gid: u32, mode: u32, mtime: i64, mtime_nsec: i64) {
-    if let Ok(cp) = CString::new(path.to_string_lossy().as_bytes()) {
-        // Open O_RDONLY so read-only (0444) files can still have uid/gid/mode/mtime preserved
-        let fd =
-            unsafe { libc::open(cp.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
-        if fd >= 0 {
-            let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-            unsafe {
-                let _ = libc::fchown(owned.as_raw_fd(), uid, gid);
-                let _ = libc::fchmod(owned.as_raw_fd(), (mode & 0o7777) as libc::mode_t);
-                let times = [
-                    libc::timespec {
-                        tv_sec: 0,
-                        tv_nsec: libc::UTIME_OMIT,
-                    },
-                    libc::timespec {
-                        tv_sec: mtime as _,
-                        tv_nsec: mtime_nsec as libc::c_long,
-                    },
-                ];
-                let _ = libc::futimens(owned.as_raw_fd(), times.as_ptr());
-            }
-        }
-    }
-}
-
-fn create_cold_stub(
-    dst: &Path,
+#[allow(clippy::too_many_arguments)]
+fn create_cold_stub_at(
+    parent_fd: RawFd,
+    cname: &CStr,
     spec: &TierSpec,
     uid: u32,
     gid: u32,
@@ -811,29 +962,25 @@ fn create_cold_stub(
     mtime: i64,
     mtime_nsec: i64,
 ) -> Result<()> {
-    // Unlink any pre-existing file or symlink first so we NEVER follow/truncate symlinks or fail EACCES on 0444 stubs
-    match std::fs::remove_file(dst) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
+    // Unlink any pre-existing file or symlink inside `parent_fd` first (zero symlink-follow risk)
+    if unsafe { libc::unlinkat(parent_fd, cname.as_ptr(), 0) } != 0 {
+        let e = sys::last_errno();
+        if e != libc::ENOENT {
+            return Err(std::io::Error::from_raw_os_error(e).into());
+        }
     }
-    let cpath = CString::new(dst.to_string_lossy().as_bytes())?;
-    let fd = unsafe {
-        libc::open(
-            cpath.as_ptr(),
-            libc::O_CREAT | libc::O_EXCL | libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            0o600 as libc::c_uint,
-        )
-    };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-    let cname = CString::new(XATTR_TIER)?;
+    let owned = sys::openat2_no_symlinks_owned(
+        parent_fd,
+        cname,
+        (libc::O_CREAT | libc::O_EXCL | libc::O_RDWR) as u64,
+        0o600,
+    )
+    .map_err(std::io::Error::from_raw_os_error)?;
+    let xname = CString::new(XATTR_TIER)?;
     let encoded = spec.encode();
-    if let Err(e) = sys::setxattr_fd(owned.as_raw_fd(), &cname, encoded.as_bytes(), 0) {
+    if let Err(e) = sys::setxattr_fd(owned.as_raw_fd(), &xname, encoded.as_bytes(), 0) {
         drop(owned);
-        let _ = std::fs::remove_file(dst);
+        let _ = unsafe { libc::unlinkat(parent_fd, cname.as_ptr(), 0) };
         return Err(anyhow!("setxattr failed errno={}", e));
     }
     unsafe {
@@ -854,13 +1001,43 @@ fn create_cold_stub(
     Ok(())
 }
 
+#[cfg(test)]
+fn create_cold_stub(
+    dst: &Path,
+    spec: &TierSpec,
+    uid: u32,
+    gid: u32,
+    mode: u32,
+    mtime: i64,
+    mtime_nsec: i64,
+) -> Result<()> {
+    let parent = dst.parent().ok_or_else(|| anyhow!("missing parent"))?;
+    let fname = dst.file_name().ok_or_else(|| anyhow!("missing filename"))?;
+    let cname = CString::new(fname.as_bytes())?;
+    let pfd = open_or_create_dir_confined(parent, Path::new(""))?;
+    create_cold_stub_at(pfd.as_raw_fd(), &cname, spec, uid, gid, mode, mtime, mtime_nsec)
+}
+
 fn cmd_reconcile(paths: &PoolPaths, vol_id: &str) -> Result<()> {
+    cmd_reconcile_ex(paths, vol_id, None)
+}
+
+fn cmd_reconcile_ex(
+    paths: &PoolPaths,
+    vol_id: &str,
+    count_trash_override: Option<bool>,
+) -> Result<()> {
     let meta = VolumeMeta::load(&paths.volume_meta_path(vol_id)?)?;
+    let count_trash = count_trash_override.unwrap_or(meta.count_trash_in_quota);
     let mut seen_inodes: HashSet<(u64, u64)> = HashSet::new();
     let (d_log, d_fl, d_s3, d_in) =
-        scan_tree_usage_iterative(&paths.volume_data_dir(vol_id)?, &mut seen_inodes);
-    let (t_log, t_fl, t_s3, t_in) =
-        scan_tree_usage_iterative(&paths.volume_trash_dir(vol_id)?, &mut seen_inodes);
+        scan_tree_usage_iterative(&paths.volume_data_dir(vol_id)?, &mut seen_inodes)?;
+    let trash_dir = paths.volume_trash_dir(vol_id)?;
+    let (t_log, t_fl, t_s3, t_in) = if trash_dir.exists() {
+        scan_tree_usage_iterative(&trash_dir, &mut seen_inodes)?
+    } else {
+        (0, 0, 0, 0)
+    };
 
     paths.ensure_base_dirs()?;
     let lock_path = paths.stats_dir().join("baseline.slot.lock");
@@ -877,12 +1054,17 @@ fn cmd_reconcile(paths: &PoolPaths, vol_id: &str) -> Result<()> {
     }
 
     let base_path = paths.baseline_slot_path();
-    let mut sum = ClusterSummary::read(&base_path).unwrap_or_else(|_| ClusterSummary {
-        generated_at_ms: now_secs() * 1000,
-        active_nodes: Vec::new(),
-        node_seqs: HashMap::new(),
-        volumes: HashMap::new(),
-    });
+    // Fail closed on corrupt/unreadable existing baseline.slot (never silently wipe other PVCs' baselines!)
+    let mut sum = if base_path.exists() {
+        ClusterSummary::read(&base_path)?
+    } else {
+        ClusterSummary {
+            generated_at_ms: now_secs() * 1000,
+            active_nodes: Vec::new(),
+            node_seqs: HashMap::new(),
+            volumes: HashMap::new(),
+        }
+    };
     let key = hex::encode(meta.vol_uuid);
     // Monotonically bump baseline_epoch so Controller ignores stale pre-reconcile node_*.slot deltas (fixes ROB-03)
     let next_epoch = sum
@@ -891,11 +1073,16 @@ fn cmd_reconcile(paths: &PoolPaths, vol_id: &str) -> Result<()> {
         .map(|v| v.baseline_epoch.saturating_add(1))
         .unwrap_or(1);
 
+    let logical_used = if count_trash {
+        d_log.saturating_add(t_log)
+    } else {
+        d_log
+    };
     let entry = PvcSummaryEntry {
         vol_uuid: meta.vol_uuid,
         vol_id: vol_id.to_string(),
         baseline_epoch: next_epoch,
-        logical_used: d_log.saturating_add(t_log),
+        logical_used,
         flash_used: d_fl.saturating_add(t_fl),
         s3_used: d_s3.saturating_add(t_s3),
         trash_used: t_log,
@@ -908,9 +1095,10 @@ fn cmd_reconcile(paths: &PoolPaths, vol_id: &str) -> Result<()> {
     sum.write_atomic(&base_path)?;
     drop(lock_file);
     println!(
-        "reconcile complete: vol_id={} epoch={} logical={} flash={} s3={} trash={} inodes={}",
+        "reconcile complete: vol_id={} epoch={} count_trash={} logical={} flash={} s3={} trash={} inodes={}",
         vol_id,
         entry.baseline_epoch,
+        count_trash,
         entry.logical_used,
         entry.flash_used,
         entry.s3_used,
@@ -921,10 +1109,11 @@ fn cmd_reconcile(paths: &PoolPaths, vol_id: &str) -> Result<()> {
 }
 
 /// Iterative tree scanner with hardlink deduplication (immune to musl 128KiB stack overflow).
+/// Propagates I/O errors & depth limit violations so a partial scan can NEVER corrupt baseline quota!
 fn scan_tree_usage_iterative(
     dir: &Path,
     seen_inodes: &mut HashSet<(u64, u64)>,
-) -> (i64, i64, i64, i64) {
+) -> Result<(i64, i64, i64, i64)> {
     let mut logical = 0i64;
     let mut flash = 0i64;
     let mut s3 = 0i64;
@@ -933,22 +1122,32 @@ fn scan_tree_usage_iterative(
 
     let mut stack: Vec<(PathBuf, usize)> = vec![(dir.to_path_buf(), 0)];
     while let Some((cur_dir, depth)) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&cur_dir) else {
-            continue;
+        let rd = match std::fs::read_dir(&cur_dir) {
+            Ok(r) => r,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && depth > 0 => continue,
+            Err(e) => return Err(e.into()),
         };
-        for ent in rd.flatten() {
-            if ent.file_name().to_string_lossy().starts_with(".arc_tmp.") {
+        for ent in rd {
+            let ent = ent?;
+            if ent.file_name().as_bytes().starts_with(b".arc_tmp.") {
                 continue;
             }
             let p = ent.path();
-            let Ok(m) = std::fs::symlink_metadata(&p) else {
-                continue;
+            let m = match std::fs::symlink_metadata(&p) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
             };
             if m.is_dir() {
                 inodes = inodes.saturating_add(1);
-                if depth + 1 < MAX_WALK_DEPTH {
-                    stack.push((p, depth + 1));
+                if depth + 1 >= MAX_WALK_DEPTH {
+                    bail!(
+                        "directory depth exceeds MAX_WALK_DEPTH ({}) at '{}'; refusing partial reconcile",
+                        MAX_WALK_DEPTH,
+                        p.display()
+                    );
                 }
+                stack.push((p, depth + 1));
             } else if m.is_file() {
                 if !seen_inodes.insert((m.dev(), m.ino())) {
                     continue;
@@ -958,21 +1157,40 @@ fn scan_tree_usage_iterative(
                     let sz = m.len() as i64;
                     logical = logical.saturating_add(sz);
                     flash = flash.saturating_add(sz);
-                } else if let Ok(cp) = CString::new(p.to_string_lossy().as_bytes()) {
+                } else {
+                    let cp = CString::new(p.as_os_str().as_bytes())?;
                     let fd = unsafe {
                         libc::open(
                             cp.as_ptr(),
                             sys::O_PATH_FLAG | libc::O_NOFOLLOW | libc::O_CLOEXEC,
                         )
                     };
-                    if fd >= 0 {
-                        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-                        if let Ok(raw) = sys::getxattr_fd(owned.as_raw_fd(), &cname) {
+                    if fd < 0 {
+                        let err = std::io::Error::last_os_error();
+                        if err.kind() == std::io::ErrorKind::NotFound {
+                            continue;
+                        }
+                        return Err(err.into());
+                    }
+                    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+                    match sys::getxattr_fd(owned.as_raw_fd(), &cname) {
+                        Ok(raw) => {
                             if let Ok(spec) = TierSpec::decode(&String::from_utf8_lossy(&raw)) {
                                 let sz = spec.logical_size() as i64;
                                 logical = logical.saturating_add(sz);
                                 s3 = s3.saturating_add(sz);
                             }
+                        }
+                        Err(e)
+                            if e == libc::ENODATA
+                                || e == libc::EOPNOTSUPP
+                                || e == libc::ENOENT => {}
+                        Err(e) => {
+                            return Err(anyhow!(
+                                "getxattr failed on '{}' errno={}",
+                                p.display(),
+                                e
+                            ));
                         }
                     }
                 }
@@ -981,7 +1199,7 @@ fn scan_tree_usage_iterative(
             }
         }
     }
-    (logical, flash, s3, inodes)
+    Ok((logical, flash, s3, inodes))
 }
 
 fn cmd_pvc_trash_list(paths: &PoolPaths) -> Result<()> {
@@ -1046,45 +1264,80 @@ fn cmd_pvc_restore(paths: &PoolPaths, vol_id: &str, new_vol_id: Option<&str>) ->
         .ok_or_else(|| anyhow!("volume '{}' not found in .vol_trash", vol_id))?;
     let target_id = new_vol_id.unwrap_or(vol_id);
     validate_vol_id(target_id)?;
+    // Validate `.meta.json` in `.vol_trash` BEFORE renaming so corrupt/half-deleted trash entries cannot be restored
+    let src_meta_path = src.join(".meta.json");
+    let mut meta = VolumeMeta::load(&src_meta_path).map_err(|e| {
+        anyhow!(
+            "cannot restore '{}': missing or unreadable .meta.json ({})",
+            src.display(),
+            e
+        )
+    })?;
     let dst = paths.volume_root(target_id)?;
-    if dst.exists() {
-        bail!("destination volume '{}' already exists", target_id);
+    let csrc = CString::new(src.as_os_str().as_bytes())?;
+    let cdst = CString::new(dst.as_os_str().as_bytes())?;
+    match sys::renameat2(
+        libc::AT_FDCWD,
+        &csrc,
+        libc::AT_FDCWD,
+        &cdst,
+        sys::RENAME_NOREPLACE_FLAG,
+    ) {
+        Ok(()) => {}
+        Err(libc::EEXIST) => bail!("destination volume '{}' already exists", target_id),
+        Err(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP) => {
+            if dst.exists() {
+                bail!("destination volume '{}' already exists", target_id);
+            }
+            std::fs::rename(&src, &dst)?;
+        }
+        Err(e) => return Err(std::io::Error::from_raw_os_error(e).into()),
     }
-    std::fs::rename(&src, &dst)?;
     // Preserve original `storage_id` when restored under a new volume ID so cold S3 stubs stay readable!
     if new_vol_id.is_some() {
         let meta_path = paths.volume_meta_path(target_id)?;
-        if let Ok(mut meta) = VolumeMeta::load(&meta_path) {
-            if meta.storage_id.is_none() {
-                meta.storage_id = Some(meta.vol_id.clone());
-            }
-            meta.vol_id = target_id.to_string();
-            meta.save_atomic(&meta_path)?;
+        if meta.storage_id.is_none() {
+            meta.storage_id = Some(meta.vol_id.clone());
         }
+        meta.vol_id = target_id.to_string();
+        meta.save_atomic(&meta_path)?;
     }
     cmd_reconcile(paths, target_id)?;
     println!("restored {} -> {}", src.display(), dst.display());
     Ok(())
 }
 
-fn walk_entries_iterative(root: &Path) -> Result<Vec<(PathBuf, String)>> {
-    let mut out = Vec::new();
+struct WalkedTree {
+    dirs: Vec<(PathBuf, PathBuf)>,
+    files: Vec<(PathBuf, PathBuf)>,
+}
+
+fn walk_entries_iterative(root: &Path) -> Result<WalkedTree> {
+    let mut dirs = Vec::new();
+    let mut files = Vec::new();
     let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
     while let Some((dir, depth)) = stack.pop() {
-        for ent in std::fs::read_dir(&dir)?.flatten() {
+        for ent in std::fs::read_dir(&dir)? {
+            let ent = ent?;
             let p = ent.path();
             let meta = std::fs::symlink_metadata(&p)?;
+            let rel = p.strip_prefix(root)?.to_path_buf();
             if meta.is_dir() {
-                if depth + 1 < MAX_WALK_DEPTH {
-                    stack.push((p, depth + 1));
+                dirs.push((p.clone(), rel));
+                if depth + 1 >= MAX_WALK_DEPTH {
+                    bail!(
+                        "source directory depth exceeds MAX_WALK_DEPTH ({}) at '{}'",
+                        MAX_WALK_DEPTH,
+                        p.display()
+                    );
                 }
+                stack.push((p, depth + 1));
             } else if meta.is_file() || meta.file_type().is_symlink() {
-                let rel = p.strip_prefix(root)?.to_string_lossy().into_owned();
-                out.push((p, rel));
+                files.push((p, rel));
             }
         }
     }
-    Ok(out)
+    Ok(WalkedTree { dirs, files })
 }
 
 fn now_secs() -> u64 {
@@ -1213,7 +1466,7 @@ mod tests {
         std::fs::hard_link(hdir.join("f1"), hdir.join("f2")).unwrap();
         std::fs::write(hdir.join(".arc_tmp.inflight123"), vec![9u8; 8192]).unwrap();
         let mut seen = HashSet::new();
-        let (log, fl, _s3, inodes) = scan_tree_usage_iterative(&hdir, &mut seen);
+        let (log, fl, _s3, inodes) = scan_tree_usage_iterative(&hdir, &mut seen).unwrap();
         assert_eq!(log, 4096);
         assert_eq!(fl, 4096);
         assert_eq!(inodes, 1);
@@ -1225,5 +1478,46 @@ mod tests {
     fn test_cli_exposes_package_version() {
         use clap::CommandFactory;
         assert_eq!(Cli::command().get_version(), Some(env!("CARGO_PKG_VERSION")));
+    }
+
+    #[test]
+    fn test_reconcile_honors_count_trash_and_fails_closed_on_corrupt_baseline() {
+        let dir = std::env::temp_dir().join(format!("arcctl_reconcile_cfg_{}", Uuid::new_v4()));
+        let paths = PoolPaths::new(&dir);
+        paths.ensure_base_dirs().unwrap();
+        let vol_id = "ns-pvc-notrash";
+        std::fs::create_dir_all(paths.volume_data_dir(vol_id).unwrap()).unwrap();
+        std::fs::create_dir_all(paths.volume_trash_dir(vol_id).unwrap()).unwrap();
+        std::fs::write(paths.volume_data_dir(vol_id).unwrap().join("live.bin"), vec![1u8; 4096])
+            .unwrap();
+        std::fs::write(
+            paths.volume_trash_dir(vol_id).unwrap().join("trashed.bin"),
+            vec![2u8; 8192],
+        )
+        .unwrap();
+        let mut meta =
+            VolumeMeta::new(vol_id.into(), "ns".into(), "pvc".into(), "pv".into(), 7, "arcio/".into());
+        meta.count_trash_in_quota = false;
+        meta.save_atomic(&paths.volume_meta_path(vol_id).unwrap())
+            .unwrap();
+
+        cmd_reconcile(&paths, vol_id).unwrap();
+        let sum = ClusterSummary::read(&paths.baseline_slot_path()).unwrap();
+        let e = sum.volumes.get(&hex::encode(meta.vol_uuid)).unwrap();
+        assert_eq!(e.logical_used, 4096, "trash excluded when count_trash_in_quota=false");
+        assert_eq!(e.trash_used, 8192);
+        assert_eq!(e.flash_used, 4096 + 8192);
+
+        // Corrupt baseline.slot MUST fail closed instead of silently overwriting with empty map
+        std::fs::write(paths.baseline_slot_path(), b"corrupt-non-json").unwrap();
+        assert!(cmd_reconcile(&paths, vol_id).is_err());
+
+        // pvc-restore without .meta.json MUST fail cleanly without moving into volumes/
+        let broken_trash = paths.vol_trash_dir().join("broken_1700000000_abcdef");
+        std::fs::create_dir_all(broken_trash.join("data")).unwrap();
+        assert!(cmd_pvc_restore(&paths, "broken", None).is_err());
+        assert!(!paths.volume_root("broken").unwrap().exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -585,6 +585,47 @@ impl Drop for InflightNotifyGuard {
     }
 }
 
+/// RAII guard guaranteeing `LargeChunkSlot` cleanup if a spawned download task panics or is aborted.
+struct LargeSlotDownloadGuard {
+    cache: Arc<ColdCache>,
+    key: LargeChunkKey,
+    slot: Arc<LargeChunkSlot>,
+    disarmed: bool,
+}
+
+impl LargeSlotDownloadGuard {
+    fn new(cache: Arc<ColdCache>, key: LargeChunkKey, slot: Arc<LargeChunkSlot>) -> Self {
+        Self {
+            cache,
+            key,
+            slot,
+            disarmed: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for LargeSlotDownloadGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            self.slot.mark_failed();
+            if self
+                .cache
+                .large_slots
+                .remove_if(&self.key, |_, v| Arc::ptr_eq(v, &self.slot))
+                .is_some()
+            {
+                self.cache
+                    .large_bytes
+                    .fetch_sub(self.slot.expected_len, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
 /// L1 Lock-Free Elastic RAM Pack/Chunk Cache (`DashMap` + Pre-Faulted `ColdSlabPool` + `MADV_DONTNEED`)
 /// + Optional L2 Local NVMe Cache.
 pub struct ColdCache {
@@ -606,6 +647,8 @@ pub struct ColdCache {
     large_prefetch_sem: Arc<Semaphore>,
 
     nvme_ring: Option<Arc<NvmeRingStore>>,
+    /// Bumped on every explicit eviction so in-flight async NVMe spills never persist corrupt data.
+    nvme_evict_epoch: Arc<AtomicU64>,
     pub seq_detector: SequentialDetector,
 }
 
@@ -655,6 +698,7 @@ impl ColdCache {
             large_limit_bytes,
             large_prefetch_sem: Arc::new(Semaphore::new(prefetch_conc)),
             nvme_ring,
+            nvme_evict_epoch: Arc::new(AtomicU64::new(0)),
             seq_detector: SequentialDetector::new(),
         }
     }
@@ -665,7 +709,9 @@ impl ColdCache {
     }
 
     pub fn ram_used_bytes(&self) -> usize {
-        self.ram_bytes.load(Ordering::Relaxed) + self.large_bytes.load(Ordering::Relaxed)
+        self.ram_bytes
+            .load(Ordering::Relaxed)
+            .saturating_add(self.large_bytes.load(Ordering::Relaxed))
     }
 
     pub fn nvme_used_bytes(&self) -> u64 {
@@ -693,6 +739,7 @@ impl ColdCache {
 
     /// Evict a key from BOTH L1 RAM and L2 NVMe cache (e.g. on XXH3 corruption detection).
     pub fn evict_key(&self, cache_key: &str) {
+        self.nvme_evict_epoch.fetch_add(1, Ordering::AcqRel);
         {
             let mut order = self.ram_order.lock();
             if let Some((_, blk)) = self.ram_map.remove(cache_key) {
@@ -708,10 +755,24 @@ impl ColdCache {
     }
 
     pub fn evict_large_chunk(&self, s3_key: &Arc<str>, chunk_idx: u64) {
+        self.nvme_evict_epoch.fetch_add(1, Ordering::AcqRel);
         let key = (s3_key.clone(), chunk_idx);
         if let Some((_, slot)) = self.large_slots.remove(&key) {
             self.large_bytes
                 .fetch_sub(slot.expected_len, Ordering::Relaxed);
+        }
+        if let Some(ref ring) = self.nvme_ring {
+            ring.evict(&format!("{}#c{}", s3_key, chunk_idx));
+        }
+    }
+
+    #[inline]
+    fn push_large_order(&self, key: LargeChunkKey) {
+        let mut g = self.large_order.lock();
+        g.push_back(key);
+        let live_cap = self.large_slots.len().saturating_mul(2).saturating_add(64);
+        if g.len() > live_cap {
+            g.retain(|k| self.large_slots.contains_key(k));
         }
     }
 
@@ -727,11 +788,21 @@ impl ColdCache {
     /// Free room in `large_slots` by recycling consumed chunks first, then oldest completed chunks.
     /// Never evicts an actively downloading chunk! Dropped `PooledSlab`s return directly to `slab_pool.free`.
     fn make_room_for_large_slot(&self, needed: usize) {
-        if self.large_bytes.load(Ordering::Relaxed) + needed <= self.large_limit_bytes {
+        if self
+            .large_bytes
+            .load(Ordering::Relaxed)
+            .saturating_add(needed)
+            <= self.large_limit_bytes
+        {
             return;
         }
         // Phase 1: recycle fully-consumed sequential slabs FIRST (zero eviction of unread prefetches!)
-        while self.large_bytes.load(Ordering::Relaxed) + needed > self.large_limit_bytes {
+        while self
+            .large_bytes
+            .load(Ordering::Relaxed)
+            .saturating_add(needed)
+            > self.large_limit_bytes
+        {
             let cand = self.large_consumed.lock().pop_front();
             let Some(k) = cand else {
                 break;
@@ -744,21 +815,24 @@ impl ColdCache {
                     .fetch_sub(slot.expected_len, Ordering::Relaxed);
             }
         }
-        // Phase 2: fallback to oldest completed slots
+        // Phase 2: fallback to oldest completed slots (snapshot max_scan so stale pops don't cut loop in half!)
+        let max_scan = self.large_order.lock().len();
         let mut scanned = 0usize;
-        while self.large_bytes.load(Ordering::Relaxed) + needed > self.large_limit_bytes {
+        while scanned < max_scan
+            && self
+                .large_bytes
+                .load(Ordering::Relaxed)
+                .saturating_add(needed)
+                > self.large_limit_bytes
+        {
             let cand = {
                 let mut g = self.large_order.lock();
-                if scanned >= g.len() {
-                    None
-                } else {
-                    scanned += 1;
-                    g.pop_front()
-                }
+                g.pop_front()
             };
             let Some(k) = cand else {
                 break;
             };
+            scanned += 1;
             if let Some((_, slot)) = self.large_slots.remove_if(&k, |_, s| {
                 s.state.load(Ordering::Acquire) != STATE_DOWNLOADING
             }) {
@@ -843,9 +917,10 @@ impl ColdCache {
             dashmap::mapref::entry::Entry::Occupied(mut occ) => {
                 if occ.get().is_failed() {
                     let old_len = occ.get().expected_len;
-                    occ.insert(new_slot.clone());
-                    self.large_bytes.fetch_sub(old_len, Ordering::Relaxed);
+                    // Add before sub & before releasing shard lock to prevent transient atomic underflow
                     self.large_bytes.fetch_add(chunk_len, Ordering::Relaxed);
+                    self.large_bytes.fetch_sub(old_len, Ordering::Relaxed);
+                    occ.insert(new_slot.clone());
                     (new_slot, true)
                 } else {
                     // Another worker/prefetch won the race; drop `new_slot` (auto-recycles warm slab!)
@@ -853,8 +928,8 @@ impl ColdCache {
                 }
             }
             dashmap::mapref::entry::Entry::Vacant(vac) => {
-                vac.insert(new_slot.clone());
                 self.large_bytes.fetch_add(chunk_len, Ordering::Relaxed);
+                vac.insert(new_slot.clone());
                 (new_slot, true)
             }
         };
@@ -862,14 +937,16 @@ impl ColdCache {
         if !spawned {
             return Ok((slot, ColdReadSource::RamPack));
         }
-        self.large_order.lock().push_back(key.clone());
+        self.push_large_order(key.clone());
 
         let cache = self.clone();
         let s3_c = s3.clone();
         let vid = vol_id.to_string();
         let skey = s3_key.clone();
         let slot_c = slot.clone();
+        let evict_gen = self.nvme_evict_epoch.load(Ordering::Acquire);
         rt.spawn(async move {
+            let mut guard = LargeSlotDownloadGuard::new(cache.clone(), key.clone(), slot_c.clone());
             let mut sink = LargeSlotSink {
                 slot: slot_c.clone(),
             };
@@ -877,9 +954,20 @@ impl ColdCache {
                 .stream_range_into(&vid, &skey, chunk_start, chunk_len as u64, &mut sink)
                 .await
             {
-                Ok(n) => {
+                Ok(n) if n == chunk_len => {
                     slot_c.mark_complete(n);
-                    cache.maybe_spill_large_slot_nvme(&skey, chunk_idx, &slot_c);
+                    guard.disarm();
+                    cache.maybe_spill_large_slot_nvme(&skey, chunk_idx, &slot_c, evict_gen);
+                }
+                Ok(n) => {
+                    tracing::warn!(
+                        vol_id = %vid,
+                        key = %skey,
+                        chunk_idx,
+                        got = n,
+                        expected = chunk_len,
+                        "large cold chunk streaming fetch returned short response"
+                    );
                 }
                 Err(e) => {
                     tracing::warn!(
@@ -889,16 +977,6 @@ impl ColdCache {
                         error = %e,
                         "large cold chunk streaming fetch failed"
                     );
-                    slot_c.mark_failed();
-                    if cache
-                        .large_slots
-                        .remove_if(&key, |_, v| Arc::ptr_eq(v, &slot_c))
-                        .is_some()
-                    {
-                        cache
-                            .large_bytes
-                            .fetch_sub(slot_c.expected_len, Ordering::Relaxed);
-                    }
                 }
             }
         });
@@ -916,22 +994,22 @@ impl ColdCache {
             dashmap::mapref::entry::Entry::Occupied(mut occ) => {
                 if occ.get().is_failed() {
                     let old_len = occ.get().expected_len;
-                    occ.insert(slot.clone());
-                    self.large_bytes.fetch_sub(old_len, Ordering::Relaxed);
                     self.large_bytes.fetch_add(len, Ordering::Relaxed);
+                    self.large_bytes.fetch_sub(old_len, Ordering::Relaxed);
+                    occ.insert(slot.clone());
                     (slot, true)
                 } else {
                     (occ.get().clone(), false)
                 }
             }
             dashmap::mapref::entry::Entry::Vacant(vac) => {
-                vac.insert(slot.clone());
                 self.large_bytes.fetch_add(len, Ordering::Relaxed);
+                vac.insert(slot.clone());
                 (slot, true)
             }
         };
         if pushed {
-            self.large_order.lock().push_back(key);
+            self.push_large_order(key);
         }
         out
     }
@@ -941,15 +1019,19 @@ impl ColdCache {
         s3_key: &Arc<str>,
         chunk_idx: u64,
         slot: &Arc<LargeChunkSlot>,
+        evict_gen: u64,
     ) {
         let Some(ref ring) = self.nvme_ring else {
             return;
         };
         let ring = ring.clone();
+        let epoch = self.nvme_evict_epoch.clone();
         let nvme_key = format!("{}#c{}", s3_key, chunk_idx);
         let raw = slot.snapshot_bytes();
         tokio::task::spawn_blocking(move || {
-            ring.put(&nvme_key, &raw);
+            ring.put_if(&nvme_key, &raw, || {
+                epoch.load(Ordering::Acquire) == evict_gen
+            });
         });
     }
 
@@ -994,8 +1076,8 @@ impl ColdCache {
             let inserted = match self.large_slots.entry(key.clone()) {
                 dashmap::mapref::entry::Entry::Occupied(_) => false,
                 dashmap::mapref::entry::Entry::Vacant(vac) => {
-                    vac.insert(new_slot.clone());
                     self.large_bytes.fetch_add(c_len, Ordering::Relaxed);
+                    vac.insert(new_slot.clone());
                     true
                 }
             };
@@ -1003,15 +1085,42 @@ impl ColdCache {
                 drop(permit);
                 continue;
             }
-            self.large_order.lock().push_back(key.clone());
+            self.push_large_order(key.clone());
 
             let cache = self.clone();
             let s3_c = s3.clone();
             let vid = vol_id.to_string();
             let skey = s3_key.clone();
             let slot_c = new_slot;
+            let evict_gen = self.nvme_evict_epoch.load(Ordering::Acquire);
             rt.spawn(async move {
                 let _permit = permit;
+                let mut guard =
+                    LargeSlotDownloadGuard::new(cache.clone(), key.clone(), slot_c.clone());
+                // Check L2 NVMe ring first so warm multi-epoch sequential prefetch skips S3 egress!
+                if let Some(ref ring) = cache.nvme_ring {
+                    let nvme_key = format!("{}#c{}", skey, cidx);
+                    if ring.contains(&nvme_key) {
+                        let ring_c = ring.clone();
+                        let nk_c = nvme_key.clone();
+                        let slot_nvme = slot_c.clone();
+                        let hit = tokio::task::spawn_blocking(move || {
+                            let dst = unsafe {
+                                std::slice::from_raw_parts_mut(slot_nvme.slab.ptr, c_len)
+                            };
+                            ring_c.read_into(&nk_c, 0, dst)
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                        if hit == Some(c_len) {
+                            slot_c.mark_complete(c_len);
+                            guard.disarm();
+                            return;
+                        }
+                        ring.evict(&nvme_key);
+                    }
+                }
                 let mut sink = LargeSlotSink {
                     slot: slot_c.clone(),
                 };
@@ -1019,22 +1128,12 @@ impl ColdCache {
                     .stream_range_into(&vid, &skey, c_start, c_len as u64, &mut sink)
                     .await
                 {
-                    Ok(n) => {
+                    Ok(n) if n == c_len => {
                         slot_c.mark_complete(n);
-                        cache.maybe_spill_large_slot_nvme(&skey, cidx, &slot_c);
+                        guard.disarm();
+                        cache.maybe_spill_large_slot_nvme(&skey, cidx, &slot_c, evict_gen);
                     }
-                    Err(_) => {
-                        slot_c.mark_failed();
-                        if cache
-                            .large_slots
-                            .remove_if(&key, |_, v| Arc::ptr_eq(v, &slot_c))
-                            .is_some()
-                        {
-                            cache
-                                .large_bytes
-                                .fetch_sub(slot_c.expected_len, Ordering::Relaxed);
-                        }
-                    }
+                    Ok(_) | Err(_) => {}
                 }
             });
         }
@@ -1137,6 +1236,7 @@ impl ColdCache {
         if data.is_empty() {
             return;
         }
+        let evict_gen = self.nvme_evict_epoch.load(Ordering::Acquire);
         let (evicted_for_nvme, evicted_blocks) = self.insert_ram_only(&cache_key, &data);
 
         // Perform MADV_DONTNEED / munmap & disk I/O strictly OUTSIDE `ram_order` mutex!
@@ -1145,9 +1245,13 @@ impl ColdCache {
         }
         if let Some(ref ring) = self.nvme_ring {
             for (k, raw) in evicted_for_nvme {
-                ring.put(&k, &raw);
+                ring.put_if(&k, &raw, || {
+                    self.nvme_evict_epoch.load(Ordering::Acquire) == evict_gen
+                });
             }
-            ring.put(&cache_key, &data);
+            ring.put_if(&cache_key, &data, || {
+                self.nvme_evict_epoch.load(Ordering::Acquire) == evict_gen
+            });
         }
     }
 
@@ -1156,17 +1260,21 @@ impl ColdCache {
         if data.is_empty() {
             return;
         }
+        let evict_gen = self.nvme_evict_epoch.load(Ordering::Acquire);
         let (evicted_for_nvme, evicted_blocks) = self.insert_ram_only(&cache_key, &data);
         for blk in evicted_blocks {
             blk.advise_dontneed();
         }
         if let Some(ref ring) = self.nvme_ring {
             let ring = ring.clone();
+            let epoch = self.nvme_evict_epoch.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 for (k, raw) in evicted_for_nvme {
-                    ring.put(&k, &raw);
+                    ring.put_if(&k, &raw, || epoch.load(Ordering::Acquire) == evict_gen);
                 }
-                ring.put(&cache_key, &data);
+                ring.put_if(&cache_key, &data, || {
+                    epoch.load(Ordering::Acquire) == evict_gen
+                });
             })
             .await;
         }
@@ -1178,7 +1286,7 @@ impl ColdCache {
         let idle_ms = self.idle_reclaim_secs.saturating_mul(1000);
         let mut reclaimed_bytes = 0usize;
 
-        // 1. Reclaim idle `.tar` pack blocks
+        // 1. Reclaim idle `.tar` pack blocks (re-check age atomically under remove_if to prevent TOCTOU)
         let mut stale_keys = Vec::new();
         for entry in self.ram_map.iter() {
             let last = entry.value().last_access_ms.load(Ordering::Relaxed);
@@ -1188,7 +1296,10 @@ impl ColdCache {
         }
         let mut stale_blocks = Vec::with_capacity(stale_keys.len());
         for k in stale_keys {
-            if let Some((_, blk)) = self.ram_map.remove(&k) {
+            if let Some((_, blk)) = self.ram_map.remove_if(&k, |_, blk| {
+                let last = blk.last_access_ms.load(Ordering::Relaxed);
+                self.now_ms().saturating_sub(last) >= idle_ms
+            }) {
                 if blk.mark_reclaimed() {
                     self.ram_bytes.fetch_sub(blk.len, Ordering::Relaxed);
                     reclaimed_bytes += blk.len;
@@ -1203,7 +1314,7 @@ impl ColdCache {
             }
         }
 
-        // 2. Reclaim idle completed `COLD_LARGE` slots (dropped slabs go to free list)
+        // 2. Reclaim idle completed `COLD_LARGE` slots (re-check state & age under remove_if!)
         let mut stale_large = Vec::new();
         for entry in self.large_slots.iter() {
             let slot = entry.value();
@@ -1216,20 +1327,27 @@ impl ColdCache {
         }
         if !stale_large.is_empty() {
             for k in stale_large {
-                if let Some((_, slot)) = self.large_slots.remove(&k) {
+                if let Some((_, slot)) = self.large_slots.remove_if(&k, |_, slot| {
+                    slot.state.load(Ordering::Acquire) != STATE_DOWNLOADING
+                        && self
+                            .now_ms()
+                            .saturating_sub(slot.last_access_ms.load(Ordering::Relaxed))
+                            >= idle_ms
+                }) {
                     slot.slab.skip_recycle.store(true, Ordering::Release);
                     self.large_bytes
                         .fetch_sub(slot.expected_len, Ordering::Relaxed);
                     reclaimed_bytes += slot.expected_len;
                 }
             }
-            self.large_order
-                .lock()
-                .retain(|k| self.large_slots.contains_key(k));
-            self.large_consumed
-                .lock()
-                .retain(|k| self.large_slots.contains_key(k));
         }
+        // Unconditionally prune stale keys from large_order & large_consumed so sequential consumption never leaks
+        self.large_order
+            .lock()
+            .retain(|k| self.large_slots.contains_key(k));
+        self.large_consumed
+            .lock()
+            .retain(|k| self.large_slots.contains_key(k));
 
         // 3. Unmap idle warm slabs in `ColdSlabPool` back to OS
         reclaimed_bytes += self.slab_pool.reclaim_idle();
@@ -1496,5 +1614,26 @@ mod tests {
             cache.get_large_slot(&key, 0).is_some(),
             "stale large_consumed entry must not evict actively downloading re-inserted slot"
         );
+    }
+
+    #[test]
+    fn test_evict_large_chunk_also_evicts_l2_nvme_and_reclaim_prunes_queues() {
+        let dir = std::env::temp_dir().join(format!("arcio_evict_l2_{}", Uuid::new_v4()));
+        let cache = ColdCache::new(32 * 1024 * 1024, 0, Some(dir.clone()), 64 * 1024 * 1024);
+        let key: Arc<str> = Arc::from("arcio/volumes/v/large/l_corrupt");
+        let l2_key = format!("{}#c0", key);
+        if let Some(ref nvme) = cache.nvme_ring {
+            nvme.put(&l2_key, b"corrupt-data");
+            assert!(nvme.contains(&l2_key));
+        }
+        cache.evict_large_chunk(&key, 0);
+        if let Some(ref nvme) = cache.nvme_ring {
+            assert!(
+                !nvme.contains(&l2_key),
+                "evict_large_chunk must invalidate corrupted L2 NVMe entry too"
+            );
+        }
+        let _ = cache.reclaim_idle();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

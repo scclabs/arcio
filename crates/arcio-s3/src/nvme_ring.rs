@@ -13,13 +13,14 @@ use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use xxhash_rust::xxh3::xxh3_64;
 
 const PAGE_ALIGN: u64 = 4096;
 const RING_MAGIC: u32 = 0x4152_4C32; // "ARL2"
 const RECORD_HDR_BYTES: usize = 32;
 const MAX_KEY_BYTES: usize = 4096;
+const MAX_RECORD_PAYLOAD_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB hard cap (prevents OOM on corrupt header recovery)
 const RING_FILE_NAME: &str = "arcio_l2_ring.dat";
 const MAX_POOLED_URINGS: usize = 16;
 
@@ -89,6 +90,7 @@ pub struct NvmeRingStore {
     write_io_lock: Mutex<()>,
     used_bytes: AtomicU64,
     uring_pool: Mutex<Vec<Option<UringRing>>>,
+    uring_disabled: AtomicBool,
 }
 
 impl NvmeRingStore {
@@ -122,17 +124,35 @@ impl NvmeRingStore {
             write_io_lock: Mutex::new(()),
             used_bytes: AtomicU64::new(0),
             uring_pool: Mutex::new(Vec::with_capacity(MAX_POOLED_URINGS)),
+            uring_disabled: AtomicBool::new(false),
         };
         store.recover_existing_slots();
+        // Reclaim excess disk space if an operator lowered `limit_bytes` across restarts
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(store.fd.as_raw_fd(), &mut st) } == 0
+            && (st.st_size.max(0) as u64) > cap
+        {
+            let _ = unsafe { libc::ftruncate(store.fd.as_raw_fd(), cap as libc::off_t) };
+        }
         Some(store)
     }
 
     #[inline]
     fn borrow_uring(&self) -> Option<UringRing> {
+        if self.uring_disabled.load(Ordering::Relaxed) {
+            return None;
+        }
         if let Some(opt) = self.uring_pool.lock().pop() {
             return opt;
         }
-        UringRing::new(16).ok()
+        match UringRing::new(16) {
+            Ok(r) => Some(r),
+            Err(libc::ENOSYS | libc::EPERM | libc::EOPNOTSUPP) => {
+                self.uring_disabled.store(true, Ordering::Relaxed);
+                None
+            }
+            Err(_) => None,
+        }
     }
 
     #[inline]
@@ -191,7 +211,11 @@ impl NvmeRingStore {
             let payload_len = u64::from_le_bytes(h[8..16].try_into().unwrap());
             let seq_no = u64::from_le_bytes(h[16..24].try_into().unwrap());
             let expected_hash = u64::from_le_bytes(h[24..32].try_into().unwrap());
-            if key_len == 0 || key_len > MAX_KEY_BYTES || seq_no == 0 {
+            if key_len == 0
+                || key_len > MAX_KEY_BYTES
+                || seq_no == 0
+                || payload_len > MAX_RECORD_PAYLOAD_BYTES
+            {
                 off += PAGE_ALIGN;
                 continue;
             }
@@ -255,15 +279,25 @@ impl NvmeRingStore {
             st_g.live
                 .push_back((k, meta.ring_off, meta.aligned_len, meta.seq_no));
         }
-        st_g.next_seq = max_seq + 1;
+        st_g.next_seq = max_seq.wrapping_add(1).max(1);
         st_g.write_head = next_head;
         self.used_bytes.store(total_bytes, Ordering::Relaxed);
     }
 
     /// Insert an immutable blob `(key, data)` into the ring file via 4096-aligned `O_DIRECT` + `io_uring`.
     pub fn put(&self, key: &str, data: &[u8]) {
+        self.put_if(key, data, || true);
+    }
+
+    /// Insert `(key, data)` only if `should_write()` still returns `true` under `write_io_lock`
+    /// (serialized against `evict()`, preventing stale async spills after corruption eviction).
+    pub fn put_if<F: FnOnce() -> bool>(&self, key: &str, data: &[u8], should_write: F) {
         let key_bytes = key.as_bytes();
-        if key_bytes.is_empty() || key_bytes.len() > MAX_KEY_BYTES || self.slots.contains_key(key) {
+        if key_bytes.is_empty()
+            || key_bytes.len() > MAX_KEY_BYTES
+            || (data.len() as u64) > MAX_RECORD_PAYLOAD_BYTES
+            || self.slots.contains_key(key)
+        {
             return;
         }
         let raw_total = (RECORD_HDR_BYTES as u64)
@@ -285,6 +319,9 @@ impl NvmeRingStore {
         // Serialize ring-append disk writes so wrap-around never clobbers an in-flight write,
         // while keeping `xxh3_64` + buffer staging outside the lock and keeping readers 100% lock-free.
         let _io_guard = self.write_io_lock.lock();
+        if !should_write() {
+            return;
+        }
 
         // Reserve ring space and evict any entries whose byte range overlaps `[alloc_off, alloc_off + aligned_len)`
         let (alloc_off, seq_no) = {

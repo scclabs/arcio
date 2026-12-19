@@ -17,7 +17,7 @@ ArcIO 编译为单一轻量 Rust 二进制 `arcd`（辅以运维工具 `arcctl`�
    * 统一调度到期回收站清理（Reaper）、`.vol_trash` 生命周期与后端 S3 冷对象引用日志折叠回收（GC）。
 2. **`arcio-node`（DaemonSet，计算节点每机单进程）**：
    * 集成 `csi-node-driver-registrar`；配套 `CSIDriver` 对象显式配置 **`fsGroupPolicy: File`**（仅在挂载根目录属组不匹配时调整权限，**彻底避免 Kubelet 在启动 Pod 时对千万文件递归 `chown` 导致 `ContainerCreating` 卡死十余分钟**）；
-   * **以 K8s API 为唯一动态配置真值源**：`arcio-node` 仅按需 Watch 本机当前已挂载 PVC 的容量与 QoS 注解变更（无需在 `/mnt/flash` 维护与轮询任何动态配置 JSON 文件）；底层 `/mnt/flash` 强制以 **`noatime`** 挂载于 `arcio-node` 私有 Mount Namespace 内（可选挂载宿主机本地临时 NVMe 目录作为不可变冷包 L2 只读缓存）；
+   * **以 K8s API 为唯一动态配置真值源**：`arcio-node` 每 4 秒按需拉取本机已挂载 PVC 的容量与 QoS 注解变更（并在 `NodeExpandVolume` 时即时生效，无需在 `/mnt/flash` 维护与轮询任何动态配置 JSON 文件）；底层共享全闪底座建议配置 **`noatime`** 挂载选项（可选挂载宿主机本地临时 NVMe 目录作为不可变冷包 L2 只读缓存）；
    * **`NodeStageVolume` & `NodePublishVolume`（同节点多 Pod 共享单 FUSE 实例）**：每节点每活跃 `vol_id` 仅建立 **唯一 1 个 FUSE 挂载会话**（`openat2(RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS)` 锁死边界并拦截设备 `mknod`），再 Bind-Mount 至各业务 Pod——同机 20 个 Pod 共享同一 RWX 数据集时仍仅占 1 个会话并共享 L1 内存 / L2 NVMe 缓存。
 
 ### 1.2 StorageClass 与 PVC 参数规范
@@ -77,7 +77,7 @@ ArcIO 编译为单一轻量 Rust 二进制 `arcd`（辅以运维工具 `arcctl`�
 ### 2.1 三维配额语义与容器内原生 `df` 体验
 
 每个 PVC 会话在内存中维护三维原子账本，并通过 `FUSE_STATFS` 原生暴露给业务容器：
-1. **总逻辑容量配额（`logical_quota`）**：取自 PVC `spec.resources.requests.storage`（执行 K8s 在线扩容修改 PVC `storage` 时，`ControllerExpandVolume` 即时上调该阈值）。`logical_used = 全闪热文件字节 + S3 冷存根逻辑字节`。写入超限时立即返回 **`-EDQUOT`（Disk quota exceeded）**；容器内执行 `df -h` 直接显示该 PVC 的 `logical_used / logical_quota`。
+1. **总逻辑容量配额（`logical_quota`）**：取自 PVC `spec.resources.requests.storage`（执行 K8s 在线扩容修改 PVC `storage` 时，`ControllerExpandVolume` 持久化更新 `.meta.json` 并返回 `node_expansion_required: true`，由 `csi-resizer` 立即触发 `NodeExpandVolume` 实时上调节点 FUSE 阈值）。`logical_used = 全闪热文件字节 + S3 冷存根逻辑字节`。写入超限时立即返回 **`-EDQUOT`（Disk quota exceeded）**；容器内执行 `df -h` 直接显示该 PVC 的 `logical_used / logical_quota`。
 2. **全闪热驻留配额（`flash_quota`）**：管控该 PVC 在昂贵全闪底座 `/mnt/flash` 上实际占用的物理字节数。**超出 `flash_quota` 时绝不向业务报错**（硬上限由 `logical_quota` 与 `inode_quota` 强制执行），而是立即置位该 PVC 的高水位标志，唤醒后台 `Tiering Worker` 优先将该 PVC 内的温冷文件打包卸载至 S3 并 `ftruncate(0)` 释放全闪块。
 3. **最大文件数配额（`inode_quota`）**：在 `create / mkdir / symlink / link` 时原子校验，超限返回 `-EDQUOT`；容器内执行 `df -i` 直接显示该 PVC 的 `inodes_used / inode_quota`。
 
@@ -144,7 +144,7 @@ sequenceDiagram
     OLD->>K8S: 7. 旧版 Pod 优雅退出 (全程业务容器 0 断流、0 重启，元数据切换停顿 30ms 内)
 ```
 
-* **极端 `SIGKILL` 死挂载点自动重挂自愈（Auto-Remount Recovery）**：万一 `arcio-node` 遭遇宿主机内核 OOM `SIGKILL` 未能走正常句柄移交，导致残留 `ENOTCONN` 死挂载点，新拉起的 `arcio-node` 在启动自检阶段会自动扫描本机失效的 CSI staging 挂载点，执行 `umount -l` 原位重新挂载 FUSE 并刷新业务 Pod 的二级 Bind-Mount，业务进程再次 `open()` 即可自动恢复读写，无需人工驱逐重建业务 Pod。
+* **极端 `SIGKILL` 死挂载点自动清理（Stale Mount Cleanup）**：万一 `arcio-node` 遭遇宿主机内核 OOM `SIGKILL` 未能走正常句柄移交，导致残留 `ENOTCONN` 死挂载点，新拉起的 `arcio-node` 在启动自检阶段会自动扫描本机失效的 CSI `globalmount` 挂载点并执行 `umount -l` 清理，确保 Kubelet 随后可以干净地重新执行 `NodeStageVolume` / 挂载恢复（原已挂死挂载点的业务 Pod 需重建以重新绑定新挂载点）。
 
 ---
 
@@ -162,6 +162,7 @@ sequenceDiagram
 
 | 指标名称 | 标签维度 (Labels) | 类型 | 监控含义与运维价值 |
 | :--- | :--- | :---: | :--- |
+| `arcio_controller_is_leader` | *(无)* | Gauge | 当前 Controller 副本是否为有效 Leader（`1` = Leader，`0` = Standby；Leader 与 Standby 均对外暴露一致的 `arcio_pvc_*` 视图） |
 | `arcio_pvc_logical_bytes` | `namespace`, `pvc`, `volume_id` | Gauge | PVC 当前总逻辑已用容量（全闪热数据 + S3 冷数据） |
 | `arcio_pvc_flash_bytes` | `namespace`, `pvc`, `volume_id` | Gauge | PVC 当前实际占用的**全闪物理容量** |
 | `arcio_pvc_s3_bytes` | `namespace`, `pvc`, `volume_id` | Gauge | PVC 已卸载至 **S3 对象存储的冷数据容量**（可直观计算全闪节省率） |
@@ -193,5 +194,5 @@ sequenceDiagram
    * 完成无数据库 S3 引用增减折叠 GC、尾文件重打包回收，以及 **JuiceFS 冷热分流直迁工具 `arcctl migrate` 与外部 S3 秒级只读挂载 `arcctl import-s3`**。
 3. **阶段三 —— M3：无损热升级、零拷贝克隆、慢请求追踪与本地 NVMe L2 缓存（约 `1,900 LOC`）**
    * 实现 K8s DaemonSet `maxSurge: 1` + `SCM_RIGHTS` `/dev/fuse` 句柄无缝交接热升级，以及可选宿主机本地临时 NVMe 不可变冷对象 L2 环形块缓存；
-   * 交付冷热混合目录秒级零拷贝克隆（`cp -r --reflink=auto` / `arcctl clone`）、数据集并发 `warmup`（含 `initContainer` 阻塞预热范式）、`user.arc.pin` 热钉住、按需慢请求实时诊断 `arcctl top / trace` 与在线配额对账 `reconcile`；
+   * 交付冷热混合目录秒级零拷贝克隆（`cp -r --reflink=auto`）、数据集并发 `warmup`（含 `initContainer` 阻塞预热范式）、`user.arc.pin` 热钉住、按需慢请求实时诊断 `arcctl trace` 与在线配额对账 `arcctl quota-reconcile`；
    * 提供开箱即用的 Helm Chart 并完成大规模小文件、PyTorch `DataLoader` 与故障注入 E2E 验收测试。

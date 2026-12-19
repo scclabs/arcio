@@ -195,18 +195,31 @@ impl FuseSession {
                 .name(format!("fuse-{}-w{}", safe_prefix, idx))
                 .stack_size(FUSE_WORKER_STACK_BYTES)
                 .spawn(move || {
+                    struct WorkerCleanup {
+                        tids: Arc<Vec<parking_lot::Mutex<Option<usize>>>>,
+                        idx: usize,
+                        fd: RawFd,
+                        owns_fd: bool,
+                    }
+                    impl Drop for WorkerCleanup {
+                        fn drop(&mut self) {
+                            *self.tids[self.idx].lock() = None;
+                            if self.owns_fd {
+                                unsafe { libc::close(self.fd) };
+                            }
+                        }
+                    }
                     {
                         let mut slot = tids_c[idx].lock();
                         *slot = Some(sys::current_pthread_id());
                     }
+                    let _cleanup = WorkerCleanup {
+                        tids: tids_c,
+                        idx,
+                        fd,
+                        owns_fd,
+                    };
                     fuse_worker_loop(fd, fs_c, stop_c);
-                    {
-                        let mut slot = tids_c[idx].lock();
-                        *slot = None;
-                    }
-                    if owns_fd {
-                        unsafe { libc::close(fd) };
-                    }
                 });
             match res {
                 Ok(handle) => workers.push(handle),
@@ -310,10 +323,12 @@ impl FuseSession {
         }
         self.handed_off.store(true, Ordering::SeqCst);
         self.stop.store(true, Ordering::SeqCst);
-        self.fs.master_fuse_fd.store(0, Ordering::Release);
         self.fs.inodes.locks.wake_for_shutdown();
 
+        // Keep `master_fuse_fd` intact until ALL in-flight workers finish so `op_release`
+        // can cleanly close kernel passthrough `backing_id`s before shutdown!
         Self::wake_and_join(&self.worker_tids, &mut self.workers);
+        self.fs.master_fuse_fd.store(0, Ordering::Release);
         // Flush all dirty userspace write-behind buffers before handoff so zero acknowledged writes are lost
         self.fs.flush_all_writebufs();
 
@@ -367,6 +382,7 @@ impl FuseSession {
     }
 
     /// Stop & join ALL workers without unmounting (used for handoff rollback cleanup on receiver side).
+    /// Transfers raw ownership of `master_fd` to the caller (setting `self.master_fd = -1`).
     pub fn drain_for_handoff(
         &mut self,
         sc_params: HashMap<String, String>,
@@ -374,7 +390,18 @@ impl FuseSession {
         let mut fds = Vec::new();
         let mut pins = HandoffFdPins::default();
         let state = self.drain_for_handoff_v2(sc_params, Vec::new(), &mut fds, &mut pins);
-        (self.master_fd, state)
+        let fd = self.master_fd;
+        self.master_fd = -1;
+        (fd, state)
+    }
+
+    /// Close this process's copy of `master_fd` after the successor confirmed `HANDOFF_COMMIT`
+    /// (does NOT unmount `/dev/fuse` because the successor now holds its transferred copy).
+    pub fn close_handed_off_master_fd(&mut self) {
+        if self.handed_off.load(Ordering::Acquire) && self.master_fd >= 0 {
+            unsafe { libc::close(self.master_fd) };
+            self.master_fd = -1;
+        }
     }
 
     /// Respawn FUSE workers on `master_fd` if an attempted SCM_RIGHTS handoff failed before transfer completed.
@@ -408,11 +435,11 @@ impl FuseSession {
             u.stop();
         }
         self.stop.store(true, Ordering::SeqCst);
-        self.fs.master_fuse_fd.store(0, Ordering::Release);
         self.fs.inodes.locks.wake_for_shutdown();
         let umount_res = sys::umount_lazy(&self.mountpoint);
-        // MUST join all worker threads BEFORE flushing final writebufs and closing master_fd
+        // MUST join all worker threads BEFORE clearing master_fuse_fd, flushing final writebufs, and closing master_fd
         Self::wake_and_join(&self.worker_tids, &mut self.workers);
+        self.fs.master_fuse_fd.store(0, Ordering::Release);
         self.fs.flush_all_writebufs();
         if self.master_fd >= 0 {
             unsafe { libc::close(self.master_fd) };
@@ -433,16 +460,17 @@ impl Drop for FuseSession {
             u.stop();
         }
         self.stop.store(true, Ordering::SeqCst);
-        self.fs.master_fuse_fd.store(0, Ordering::Release);
         self.fs.inodes.locks.wake_for_shutdown();
-        if !self.handed_off.load(Ordering::SeqCst) {
+        let handed_off = self.handed_off.load(Ordering::SeqCst);
+        if !handed_off && self.master_fd >= 0 {
             let _ = sys::umount_lazy(&self.mountpoint);
         }
         Self::wake_and_join(&self.worker_tids, &mut self.workers);
-        if !self.handed_off.load(Ordering::SeqCst) {
+        self.fs.master_fuse_fd.store(0, Ordering::Release);
+        if !handed_off {
             self.fs.flush_all_writebufs();
         }
-        if !self.handed_off.load(Ordering::SeqCst) && self.master_fd >= 0 {
+        if self.master_fd >= 0 {
             unsafe { libc::close(self.master_fd) };
             self.master_fd = -1;
         }
@@ -484,8 +512,12 @@ fn fuse_worker_loop(fd: RawFd, fs: Arc<ArcFs>, stop: Arc<AtomicBool>) {
             break;
         }
 
-        // CRITICAL: Once read from /dev/fuse, ALWAYS reply even if `stop` flips concurrently (prevents D-state hang)
+        // CRITICAL: Once read from /dev/fuse, ALWAYS reply even if `stop` flips concurrently (prevents D-state hang).
+        // Capture `req_unique` BEFORE `handle_request_with_inbuf` because zero-copy writebuf may swap `in_buf`!
         let n_bytes = n as usize;
+        let req_unique =
+            crate::abi::read_struct::<crate::abi::FuseInHeader>(in_buf.request_slice(n_bytes))
+                .map(|h| h.unique);
         let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             fs.handle_request_with_inbuf(fd, &mut in_buf, n_bytes, &mut out_buf, splice_pipes.as_mut())
         }));
@@ -496,20 +528,16 @@ fn fuse_worker_loop(fd: RawFd, fs: Arc<ArcFs>, stop: Arc<AtomicBool>) {
                     vol_id = %fs.vol_id,
                     "FUSE worker caught panic; replying -EIO to prevent D-state hang"
                 );
-                if let Some(hdr) =
-                    crate::abi::read_struct::<crate::abi::FuseInHeader>(in_buf.request_slice(n_bytes))
-                {
+                req_unique.map(|unique| {
                     let err_hdr = crate::abi::FuseOutHeader {
                         len: std::mem::size_of::<crate::abi::FuseOutHeader>() as u32,
                         error: -libc::EIO,
-                        unique: hdr.unique,
+                        unique,
                     };
                     out_buf.clear();
                     out_buf.extend_from_slice(crate::abi::as_bytes(&err_hdr));
-                    Some(out_buf.len())
-                } else {
-                    None
-                }
+                    out_buf.len()
+                })
             }
         };
         if let Some(reply_len) = reply_len_opt {

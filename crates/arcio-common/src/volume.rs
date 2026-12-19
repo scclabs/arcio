@@ -13,6 +13,10 @@ const MAX_WARMUP_PATHS: usize = 32;
 const MAX_TRASH_DAYS: u64 = 365;
 const MAX_TRASH_MIN_AGE_SECS: u64 = 86_400;
 
+fn default_count_trash_in_quota() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VolumeMeta {
     pub vol_id: String,
@@ -29,6 +33,12 @@ pub struct VolumeMeta {
     /// Preserves cold stub S3 references even if the volume is restored under `--new-vol-id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage_id: Option<String>,
+    /// Provisioned / expanded logical capacity in bytes (0 if legacy/unspecified).
+    #[serde(default)]
+    pub capacity_bytes: i64,
+    /// Whether `/.trash` is counted toward `logical_quota` (persisted so `quota-reconcile` matches).
+    #[serde(default = "default_count_trash_in_quota")]
+    pub count_trash_in_quota: bool,
 }
 
 impl VolumeMeta {
@@ -54,6 +64,8 @@ impl VolumeMeta {
             created_at_ms: now,
             vol_trash_days: vol_trash_days.min(MAX_TRASH_DAYS),
             s3_prefix,
+            capacity_bytes: 0,
+            count_trash_in_quota: true,
         }
     }
 
@@ -98,6 +110,68 @@ impl VolumeMeta {
             let _ = dir_f.sync_all();
         }
         Ok(())
+    }
+
+    /// Atomically create `.meta.json` ONLY if it does not already exist (using hard_link + unlink),
+    /// returning `Ok(true)` if we created it or `Ok(false)` if another node won the race first.
+    pub fn save_if_absent_atomic(&self, path: &Path) -> Result<bool> {
+        let parent = path
+            .parent()
+            .ok_or_else(|| anyhow!("missing parent directory for VolumeMeta"))?;
+        let fname = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(".meta.json");
+        let tmp = parent.join(format!("{}.tmp.{}", fname, Uuid::new_v4().simple()));
+        let data = serde_json::to_string_pretty(self)?;
+        let write_res: Result<bool> = (|| {
+            let mut f = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o660)
+                .open(&tmp)?;
+            apply_control_perms(&tmp, false);
+            f.write_all(data.as_bytes())?;
+            f.sync_all()?;
+            drop(f);
+            match std::fs::hard_link(&tmp, path) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    Ok(true)
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let _ = std::fs::remove_file(&tmp);
+                    Ok(false)
+                }
+                Err(_) => {
+                    // Fallback on filesystems without hardlink support: O_CREAT | O_EXCL write
+                    let _ = std::fs::remove_file(&tmp);
+                    match OpenOptions::new()
+                        .create_new(true)
+                        .write(true)
+                        .mode(0o660)
+                        .open(path)
+                    {
+                        Ok(mut dst) => {
+                            apply_control_perms(path, false);
+                            dst.write_all(data.as_bytes())?;
+                            dst.sync_all()?;
+                            Ok(true)
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+                        Err(e) => Err(e.into()),
+                    }
+                }
+            }
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        if let Ok(dir_f) = File::open(parent) {
+            let _ = dir_f.sync_all();
+        }
+        write_res
     }
 }
 
@@ -423,26 +497,32 @@ pub fn parse_k8s_quantity(input: &str) -> Result<u64> {
         return Ok(0);
     }
     let suffixes: &[(&str, u64)] = &[
+        ("EiB", 1u64 << 60),
         ("PiB", 1u64 << 50),
         ("TiB", 1u64 << 40),
         ("GiB", 1u64 << 30),
         ("MiB", 1u64 << 20),
         ("KiB", 1u64 << 10),
+        ("Ei", 1u64 << 60),
         ("Pi", 1u64 << 50),
         ("Ti", 1u64 << 40),
         ("Gi", 1u64 << 30),
         ("Mi", 1u64 << 20),
         ("Ki", 1u64 << 10),
+        ("EB", 1_000_000_000_000_000_000),
         ("PB", 1_000_000_000_000_000),
         ("TB", 1_000_000_000_000),
         ("GB", 1_000_000_000),
         ("MB", 1_000_000),
         ("KB", 1_000),
+        ("kB", 1_000),
+        ("E", 1_000_000_000_000_000_000),
         ("P", 1_000_000_000_000_000),
         ("T", 1_000_000_000_000),
         ("G", 1_000_000_000),
         ("M", 1_000_000),
         ("K", 1_000),
+        ("k", 1_000),
         ("B", 1),
     ];
     for (suf, mult) in suffixes {
@@ -462,7 +542,22 @@ pub fn parse_k8s_quantity(input: &str) -> Result<u64> {
             return Ok(prod as u64);
         }
     }
-    Ok(s.parse::<u64>()?)
+    if let Ok(v) = s.parse::<u64>() {
+        if v > i64::MAX as u64 {
+            bail!("quantity overflow: {}", s);
+        }
+        return Ok(v);
+    }
+    // Support Kubernetes decimal/scientific notation (e.g., "1e9", "1.5e6")
+    let v: f64 = s.parse().map_err(|_| anyhow!("invalid quantity: {}", s))?;
+    if !v.is_finite() || v < 0.0 {
+        bail!("non-finite or negative quantity: {}", s);
+    }
+    let rounded = v.round();
+    if !rounded.is_finite() || rounded >= 9_223_372_036_854_775_808.0 {
+        bail!("quantity overflow: {}", s);
+    }
+    Ok(rounded as u64)
 }
 
 pub fn parse_duration_secs(input: &str) -> Result<u64> {
@@ -584,5 +679,26 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(large_p.passthrough_write_margin(), 5i64 << 30);
+    }
+
+    #[test]
+    fn test_k8s_quantity_extended_suffixes_and_save_if_absent_atomic() {
+        assert_eq!(parse_k8s_quantity("10k").unwrap(), 10_000);
+        assert_eq!(parse_k8s_quantity("2kB").unwrap(), 2_000);
+        assert_eq!(parse_k8s_quantity("1Ei").unwrap(), 1u64 << 60);
+        assert_eq!(parse_k8s_quantity("1e9").unwrap(), 1_000_000_000);
+        assert_eq!(parse_k8s_quantity("1.5e6").unwrap(), 1_500_000);
+        assert!(parse_k8s_quantity(&u64::MAX.to_string()).is_err());
+
+        let dir = std::env::temp_dir().join(format!("arcio_meta_atomic_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let meta_path = dir.join(".meta.json");
+        let m1 = VolumeMeta::new("v1".into(), "ns".into(), "pvc".into(), "pv".into(), 7, "arcio/".into());
+        let m2 = VolumeMeta::new("v1".into(), "ns".into(), "pvc".into(), "pv".into(), 7, "arcio/".into());
+        assert!(m1.save_if_absent_atomic(&meta_path).unwrap());
+        assert!(!m2.save_if_absent_atomic(&meta_path).unwrap());
+        let loaded = VolumeMeta::load(&meta_path).unwrap();
+        assert_eq!(loaded.vol_uuid, m1.vol_uuid);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
