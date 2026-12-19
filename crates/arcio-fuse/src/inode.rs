@@ -54,9 +54,9 @@ pub struct InodeEntry {
     /// Cached st_mode & st_gid (avoids extra parent fstat on create/mkdir/mknod/symlink)
     pub cached_mode: AtomicU32,
     pub cached_gid: AtomicU32,
-    /// Active lazy read-only open handle count + shared lazily opened `O_RDONLY` backing fd
+    /// Active lazy read-only open handle count + shared lazily opened `(O_RDONLY fd, has_ofd_rdlock)`
     pub open_lazy_readers: AtomicU32,
-    pub cached_ro_fd: Mutex<Option<Arc<OwnedFd>>>,
+    pub cached_ro_fd: Mutex<Option<(Arc<OwnedFd>, bool)>>,
     /// Optional userspace coalescing write-behind buffer (`None` on idle / read-only inodes = 0 extra RAM)
     pub write_buf: Mutex<Option<Box<crate::writebuf::InodeWriteBuf>>>,
     /// Cached cold tier spec (None = hot file; Some = cold stub)
@@ -118,6 +118,7 @@ impl InodeEntry {
         let mut g = self.tier.write();
         self.has_tier.store(is_some, Ordering::Release);
         *g = tier;
+        self.cached_ctime_ns.store(0, Ordering::Release);
         if is_some {
             *self.cached_ro_fd.lock() = None;
         }
@@ -125,32 +126,55 @@ impl InodeEntry {
 
     /// Safely swap the backing `O_PATH` fd; previous fd closes only after all in-flight holders drop.
     pub fn replace_fd(&self, new_fd: OwnedFd) {
+        {
+            let mut g = self.opath_fd.write();
+            *g = Arc::new(new_fd);
+        }
+        // Clear cached_ro_fd AFTER swapping opath_fd so concurrent get_or_open_ro_fd checks detect the swap
         *self.cached_ro_fd.lock() = None;
-        let mut g = self.opath_fd.write();
-        *g = Arc::new(new_fd);
     }
 
     /// Lazily open or reuse a shared `O_RDONLY` backing FD for `HotLazyRead` handles.
     pub fn get_or_open_ro_fd(&self, need_ofd_lock: bool) -> Result<Arc<OwnedFd>, i32> {
         {
-            let g = self.cached_ro_fd.lock();
-            if let Some(ref fd) = *g {
+            let mut g = self.cached_ro_fd.lock();
+            if let Some((ref fd, ref mut has_lock)) = *g {
+                if need_ofd_lock && !*has_lock {
+                    #[allow(clippy::unnecessary_cast)]
+                    if crate::sys::try_ofd_lock(fd.as_raw_fd(), libc::F_RDLCK as i16).is_ok() {
+                        *has_lock = true;
+                    }
+                }
                 return Ok(fd.clone());
             }
         }
         let opath = self.fd_guard();
         let opened = crate::sys::open_proc_fd_owned(opath.as_raw_fd(), libc::O_RDONLY)?;
+        let mut got_lock = false;
         if need_ofd_lock {
             #[allow(clippy::unnecessary_cast)]
-            let _ = crate::sys::try_ofd_lock(opened.as_raw_fd(), libc::F_RDLCK as i16);
+            if crate::sys::try_ofd_lock(opened.as_raw_fd(), libc::F_RDLCK as i16).is_ok() {
+                got_lock = true;
+            }
         }
         let arc_fd = Arc::new(opened);
         let mut g = self.cached_ro_fd.lock();
-        if let Some(ref existing) = *g {
+        if let Some((ref existing, ref mut has_lock)) = *g {
+            if need_ofd_lock && !*has_lock {
+                #[allow(clippy::unnecessary_cast)]
+                if crate::sys::try_ofd_lock(existing.as_raw_fd(), libc::F_RDLCK as i16).is_ok() {
+                    *has_lock = true;
+                }
+            }
             return Ok(existing.clone());
         }
-        if self.open_lazy_readers.load(Ordering::Acquire) > 0 {
-            *g = Some(arc_fd.clone());
+        // Only cache if opath_fd was NOT replaced and inode was NOT tiered while open was in flight!
+        let still_same_opath = Arc::ptr_eq(&opath, &*self.opath_fd.read());
+        if still_same_opath
+            && !self.has_tier.load(Ordering::Acquire)
+            && self.open_lazy_readers.load(Ordering::Acquire) > 0
+        {
+            *g = Some((arc_fd.clone(), got_lock));
         }
         Ok(arc_fd)
     }
@@ -445,6 +469,11 @@ impl LockTable {
         let mut g = self.state.lock();
         g.shutting_down = true;
         self.cv.notify_all();
+    }
+
+    pub fn reset_shutdown(&self) {
+        let mut g = self.state.lock();
+        g.shutting_down = false;
     }
 
     pub fn release_owner(&self, nodeid: u64, owner: u64) {
@@ -765,10 +794,15 @@ impl InodeTable {
                     if !ent.has_dirty_writebuf.load(Ordering::Acquire) {
                         ent.last_known_size.store(spec.size, Ordering::Release);
                     }
+                    // Publish `set_tier` BEFORE `cached_ctime_ns` (Release) so lock-free
+                    // `lookup_existing_zero_reg_by_ctime` (Acquire) NEVER observes a new ctime with stale tier!
+                    if spec.ctime_ns == 0 {
+                        ent.cached_ctime_ns.store(0, Ordering::Release);
+                    }
+                    ent.set_tier(spec.tier);
                     if spec.ctime_ns != 0 {
                         ent.cached_ctime_ns.store(spec.ctime_ns, Ordering::Release);
                     }
-                    ent.set_tier(spec.tier);
                     if let Some(pn) = spec.parent_name {
                         *ent.parent_name.write() = Some(pn);
                     }
@@ -807,25 +841,34 @@ impl InodeTable {
 
     /// Re-key `(dev, ino)` mapping when single-link atomic hydration replaces the underlying inode.
     pub fn rekey_dev_ino(&self, ent: &InodeEntry, new_dev: u64, new_ino: u64) {
-        let cur_dev = ent.dev_val();
-        let cur_ino = ent.ino_val();
-        let s1 = dev_ino_shard(cur_dev, cur_ino);
-        let s2 = dev_ino_shard(new_dev, new_ino);
-        // Lock shards in ascending index order for deadlock freedom
-        let (_g1, _g2) = match s1.cmp(&s2) {
-            std::cmp::Ordering::Equal => (Some(self.shards[s1].lock()), None),
-            std::cmp::Ordering::Less => {
-                (Some(self.shards[s1].lock()), Some(self.shards[s2].lock()))
+        loop {
+            let cur_dev = ent.dev_val();
+            let cur_ino = ent.ino_val();
+            let s1 = dev_ino_shard(cur_dev, cur_ino);
+            let s2 = dev_ino_shard(new_dev, new_ino);
+            // Lock shards in ascending index order for deadlock freedom
+            let (_g1, _g2) = match s1.cmp(&s2) {
+                std::cmp::Ordering::Equal => (Some(self.shards[s1].lock()), None),
+                std::cmp::Ordering::Less => {
+                    (Some(self.shards[s1].lock()), Some(self.shards[s2].lock()))
+                }
+                std::cmp::Ordering::Greater => {
+                    (Some(self.shards[s2].lock()), Some(self.shards[s1].lock()))
+                }
+            };
+            if ent.dev_val() != cur_dev || ent.ino_val() != cur_ino {
+                continue;
             }
-            std::cmp::Ordering::Greater => {
-                (Some(self.shards[s2].lock()), Some(self.shards[s1].lock()))
+            let old_dev = ent.dev.swap(new_dev, Ordering::AcqRel);
+            let old_ino = ent.ino.swap(new_ino, Ordering::AcqRel);
+            self.by_dev_ino
+                .remove_if(&(old_dev, old_ino), |_, &v| v == ent.nodeid);
+            // Only insert new reverse mapping if inode is still alive (not concurrently forgotten to 0)
+            if ent.lookup_cnt.load(Ordering::Acquire) > 0 {
+                self.by_dev_ino.insert((new_dev, new_ino), ent.nodeid);
             }
-        };
-        let old_dev = ent.dev.swap(new_dev, Ordering::AcqRel);
-        let old_ino = ent.ino.swap(new_ino, Ordering::AcqRel);
-        self.by_dev_ino
-            .remove_if(&(old_dev, old_ino), |_, &v| v == ent.nodeid);
-        self.by_dev_ino.insert((new_dev, new_ino), ent.nodeid);
+            return;
+        }
     }
 
     /// Lock-free fast-path `forget` when `lookup_cnt > nlookup`, falling back to per-shard lock on final removal.
@@ -878,10 +921,14 @@ impl InodeTable {
                 }
             };
             if reached_zero {
-                let _ = crate::writebuf::flush_inode_sync(&ent.write_buf, &ent.has_dirty_writebuf);
-                *ent.cached_ro_fd.lock() = None;
                 self.by_nodeid.remove(&nodeid);
                 self.by_dev_ino.remove_if(&(dev, ino), |_, &v| v == nodeid);
+            }
+            drop(_g);
+            if reached_zero {
+                // Flush dirty writebuf strictly OUTSIDE the shard lock so disk I/O never stalls lookup/forget
+                let _ = crate::writebuf::flush_inode_sync(&ent.write_buf, &ent.has_dirty_writebuf);
+                *ent.cached_ro_fd.lock() = None;
             }
             return;
         }
@@ -962,6 +1009,10 @@ impl InodeTable {
             };
             let dev = crate::sys::stat_dev(&st);
             let ino = crate::sys::stat_ino(&st);
+            // Verify exact (dev, ino) identity so a replaced/deleted file never aliases an existing kernel nodeid
+            if dev != rec.dev || ino != rec.ino || self.by_dev_ino.contains_key(&(dev, ino)) {
+                continue;
+            }
             let ent = Arc::new(InodeEntry {
                 nodeid: rec.nodeid,
                 dev: AtomicU64::new(dev),

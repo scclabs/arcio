@@ -9,7 +9,8 @@ pub mod xattr;
 pub use blob_ledger::{BlobKind, BlobLedger, BlobMeta};
 pub use bloom::TimeWheelBloom;
 pub use paths::{
-    sanitize_name, set_path_mode, validate_relative_subpath, validate_vol_id, PoolPaths,
+    apply_control_perms, control_gid, sanitize_name, set_path_mode, validate_relative_subpath,
+    validate_vol_id, PoolPaths,
 };
 pub use qos::{QuotaSyncUpdate, QuotaTracker, TokenBucket, VolumeMetrics};
 pub use slot::{

@@ -91,9 +91,9 @@ pub const FUSE_NO_OPENDIR_SUPPORT: u32 = 1 << 24;
 pub const FUSE_EXPLICIT_INVAL_DATA: u32 = 1 << 25;
 pub const FUSE_INIT_EXT: u32 = 1 << 30;
 
-// INIT flags2 (high 32 bits, Linux 5.19+ / 6.9+ / 6.12+)
-pub const FUSE_PASSTHROUGH_FLAG2: u32 = 1 << (40 - 32); // bit 40 -> bit 8 of flags2
-pub const FUSE_OVER_IO_URING_FLAG2: u32 = 1 << (43 - 32); // bit 43 -> bit 11 of flags2
+// INIT flags2 (high 32 bits, mainline Linux include/uapi/linux/fuse.h)
+pub const FUSE_PASSTHROUGH_FLAG2: u32 = 1 << (37 - 32); // FUSE_PASSTHROUGH = 1ULL << 37 (bit 5 of flags2)
+pub const FUSE_OVER_IO_URING_FLAG2: u32 = 1 << (41 - 32); // FUSE_OVER_IO_URING = 1ULL << 41 (bit 9 of flags2)
 
 // OPEN out flags
 pub const FOPEN_DIRECT_IO: u32 = 1 << 0;
@@ -568,13 +568,83 @@ pub fn dirent_align(x: usize) -> usize {
     (x + 7) & !7
 }
 
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// Marker trait for verified, zero-padding `#[repr(C)]` FUSE ABI plain-old-data structs
+/// safe to serialize as raw bytes or deserialize from arbitrary kernel byte slices.
+///
+/// # Safety
+/// Every implementing type must be `#[repr(C)]`, `Copy`, have no uninitialized padding bytes
+/// (all padding represented as explicit integer fields), and accept any bit pattern.
+pub unsafe trait FusePod: Copy + sealed::Sealed {}
+
+macro_rules! impl_fuse_pod {
+    ($($t:ty),* $(,)?) => {
+        $(
+            impl sealed::Sealed for $t {}
+            unsafe impl FusePod for $t {}
+        )*
+    };
+}
+
+impl_fuse_pod!(
+    FuseInHeader,
+    FuseOutHeader,
+    FuseInterruptIn,
+    FuseNotifyInvalInodeOut,
+    FuseAttr,
+    FuseKstatfs,
+    FuseEntryOut,
+    FuseAttrOut,
+    FuseInitIn,
+    FuseInitOut,
+    FuseOpenIn,
+    FuseOpenOut,
+    FuseCreateIn,
+    FuseCreateOut,
+    FuseMknodIn,
+    FuseMkdirIn,
+    FuseRenameIn,
+    FuseRename2In,
+    FuseLinkIn,
+    FuseGetattrIn,
+    FuseSetattrIn,
+    FuseReadIn,
+    FuseWriteIn,
+    FuseWriteOut,
+    FuseReleaseIn,
+    FuseFlushIn,
+    FuseFsyncIn,
+    FuseForgetIn,
+    FuseBatchForgetIn,
+    FuseForgetOne,
+    FuseSetxattrIn,
+    FuseGetxattrIn,
+    FuseGetxattrOut,
+    FuseAccessIn,
+    FuseFallocateIn,
+    FuseLseekIn,
+    FuseLseekOut,
+    FuseCopyFileRangeIn,
+    FuseFileLock,
+    FuseLkIn,
+    FuseLkOut,
+    FuseIoctlIn,
+    FuseIoctlOut,
+    FuseDirent,
+    FuseDirentPlus,
+    FuseBackingMap,
+);
+
 #[inline]
-pub fn as_bytes<T: Sized>(val: &T) -> &[u8] {
+pub fn as_bytes<T: FusePod>(val: &T) -> &[u8] {
     unsafe { std::slice::from_raw_parts((val as *const T) as *const u8, std::mem::size_of::<T>()) }
 }
 
 #[inline]
-pub fn read_struct<T: Copy>(buf: &[u8]) -> Option<T> {
+pub fn read_struct<T: FusePod>(buf: &[u8]) -> Option<T> {
     if buf.len() < std::mem::size_of::<T>() {
         return None;
     }

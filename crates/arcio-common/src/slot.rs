@@ -1,4 +1,4 @@
-use crate::paths::set_path_mode;
+use crate::paths::apply_control_perms;
 #[cfg(target_os = "linux")]
 use anyhow::anyhow;
 use anyhow::{bail, Result};
@@ -8,6 +8,7 @@ use std::fs::{File, OpenOptions};
 #[cfg(target_os = "linux")]
 use std::io::Read;
 use std::io::{Seek, SeekFrom, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use uuid::Uuid;
 use xxhash_rust::xxh3::xxh3_64;
@@ -15,6 +16,7 @@ use xxhash_rust::xxh3::xxh3_64;
 pub const SLOT_MAGIC: u32 = 0x41524353; // "ARCS"
 pub const SLOT_VERSION: u32 = 2;
 const MAX_SLOT_VOLUMES: usize = 1_000_000;
+const MAX_SLOT_FILE_BYTES: usize = 256 * 1024 * 1024;
 const ALIGN: usize = 4096;
 
 #[repr(C)]
@@ -104,10 +106,13 @@ impl NodeSlotWriter {
             .checked_add(entries_bytes)
             .and_then(|v| v.checked_add(ftr_sz))
             .ok_or_else(|| anyhow::anyhow!("slot frame size overflow"))?;
-        let aligned_len = raw_len.div_ceil(ALIGN) * ALIGN;
+        let aligned_len = raw_len
+            .checked_add(ALIGN - 1)
+            .map(|v| (v / ALIGN) * ALIGN)
+            .ok_or_else(|| anyhow::anyhow!("slot frame aligned size overflow"))?;
 
         // Allocate 4KB-aligned buffer for O_DIRECT
-        let mut aligned = AlignedBuf::new(aligned_len);
+        let mut aligned = AlignedBuf::try_new(aligned_len)?;
         let buf = aligned.as_mut_slice();
         buf.fill(0);
 
@@ -237,16 +242,26 @@ impl ClusterSummary {
             .and_then(|n| n.to_str())
             .unwrap_or("cluster_summary.bin");
         let tmp = parent.join(format!("{}.tmp.{}", fname, Uuid::new_v4().simple()));
-        {
-            let mut f = File::create(&tmp)?;
-            let _ = set_path_mode(&tmp, 0o600);
+        let write_res: Result<()> = (|| {
+            let mut f = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o660)
+                .open(&tmp)?;
+            apply_control_perms(&tmp, false);
             f.write_all(&SLOT_MAGIC.to_le_bytes())?;
             f.write_all(&csum.to_le_bytes())?;
             f.write_all(&payload_len.to_le_bytes())?;
             f.write_all(&payload)?;
             f.sync_all()?;
+            drop(f);
+            std::fs::rename(&tmp, path)?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
         }
-        std::fs::rename(&tmp, path)?;
         if let Ok(dir_f) = File::open(parent) {
             let _ = dir_f.sync_all();
         }
@@ -284,13 +299,18 @@ struct AlignedBuf {
 }
 
 impl AlignedBuf {
-    fn new(len: usize) -> Self {
-        let layout = std::alloc::Layout::from_size_align(len.max(ALIGN), ALIGN).unwrap();
+    fn try_new(len: usize) -> Result<Self> {
+        let alloc_len = len.max(ALIGN);
+        if alloc_len > MAX_SLOT_FILE_BYTES {
+            bail!("slot buffer size {} exceeds maximum", alloc_len);
+        }
+        let layout = std::alloc::Layout::from_size_align(alloc_len, ALIGN)
+            .map_err(|e| anyhow::anyhow!("invalid aligned layout: {}", e))?;
         let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
         if ptr.is_null() {
             std::alloc::handle_alloc_error(layout);
         }
-        Self { ptr, layout }
+        Ok(Self { ptr, layout })
     }
 
     fn as_slice(&self) -> &[u8] {
@@ -312,71 +332,81 @@ impl Drop for AlignedBuf {
 
 #[cfg(target_os = "linux")]
 fn write_aligned_direct_or_fallback(path: &Path, buf: &AlignedBuf) -> Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let res = OpenOptions::new()
+    let direct_ok = OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(false)
-        .mode(0o600)
+        .mode(0o660)
         .custom_flags(libc::O_DIRECT)
-        .open(path);
-    match res {
-        Ok(mut f) => {
+        .open(path)
+        .and_then(|mut f| {
             f.seek(SeekFrom::Start(0))?;
             f.write_all(buf.as_slice())?;
-            f.sync_data()?;
-            Ok(())
-        }
-        Err(_) => {
-            let mut f = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(false)
-                .mode(0o600)
-                .open(path)?;
-            f.seek(SeekFrom::Start(0))?;
-            f.write_all(buf.as_slice())?;
-            f.sync_data()?;
-            Ok(())
-        }
+            f.sync_data()
+        });
+    if direct_ok.is_ok() {
+        apply_control_perms(path, false);
+        return Ok(());
     }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn write_aligned_direct_or_fallback(path: &Path, buf: &AlignedBuf) -> Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
     let mut f = OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(false)
-        .mode(0o600)
+        .mode(0o660)
         .open(path)?;
     f.seek(SeekFrom::Start(0))?;
     f.write_all(buf.as_slice())?;
     f.sync_data()?;
+    apply_control_perms(path, false);
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn write_aligned_direct_or_fallback(path: &Path, buf: &AlignedBuf) -> Result<()> {
+    let mut f = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o660)
+        .open(path)?;
+    f.seek(SeekFrom::Start(0))?;
+    f.write_all(buf.as_slice())?;
+    f.sync_data()?;
+    apply_control_perms(path, false);
     Ok(())
 }
 
 #[cfg(target_os = "linux")]
 fn read_direct_or_fallback(path: &Path) -> Result<Vec<u8>> {
-    use std::os::unix::fs::OpenOptionsExt;
     let meta = std::fs::metadata(path)?;
-    let size = meta.len() as usize;
+    let size = usize::try_from(meta.len()).map_err(|_| anyhow!("slot file size overflow"))?;
     if size == 0 {
         return Err(anyhow!("empty slot file"));
     }
-    let aligned_sz = size.div_ceil(ALIGN) * ALIGN;
-    if let Ok(mut f) = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECT)
-        .open(path)
-    {
-        let mut abuf = AlignedBuf::new(aligned_sz);
+    if size > MAX_SLOT_FILE_BYTES {
+        bail!("slot file exceeds maximum supported size");
+    }
+    // Allocate one extra page so we can detect EOF vs concurrent file growth!
+    let aligned_sz = size
+        .checked_add(ALIGN * 2 - 1)
+        .map(|v| (v / ALIGN) * ALIGN)
+        .ok_or_else(|| anyhow!("slot read aligned size overflow"))?;
+    if let (Ok(mut f), Ok(mut abuf)) = (
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(path),
+        AlignedBuf::try_new(aligned_sz),
+    ) {
         let mut total = 0usize;
+        let mut hit_eof = false;
         let slice = abuf.as_mut_slice();
         while total < slice.len() {
             match f.read(&mut slice[total..]) {
-                Ok(0) => break,
+                Ok(0) => {
+                    hit_eof = true;
+                    break;
+                }
                 Ok(n) => total += n,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => {
@@ -385,7 +415,7 @@ fn read_direct_or_fallback(path: &Path) -> Result<Vec<u8>> {
                 }
             }
         }
-        if total > 0 {
+        if total > 0 && hit_eof {
             return Ok(abuf.as_slice()[..total].to_vec());
         }
     }

@@ -7,7 +7,7 @@ service ArcioInternal {
   rpc AllocateQuotaSlice(AllocateQuotaSliceRequest) returns (AllocateQuotaSliceResponse) {}
   // Heartbeat & Single Tiering Owner lease query for mounted volumes
   rpc ClaimTieringOwnership(ClaimTieringOwnershipRequest) returns (ClaimTieringOwnershipResponse) {}
-  // Trigger on-demand slow request trace / live stats snapshot on a node
+  // Reserved: warmup is handled via node loopback /debug/warmup or user.arc.warmup xattr
   rpc TriggerWarmup(TriggerWarmupRequest) returns (TriggerWarmupResponse) {}
 }
 

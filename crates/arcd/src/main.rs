@@ -28,7 +28,12 @@ struct S3Args {
     /// Raw secret keys are intentionally NOT accepted via CLI flags to avoid `/proc/<pid>/cmdline` exposure.
     #[arg(long)]
     s3_secret_key_file: Option<PathBuf>,
-    #[arg(long, env = "ARCIO_S3_PATH_STYLE", default_value_t = true)]
+    #[arg(
+        long,
+        env = "ARCIO_S3_PATH_STYLE",
+        default_value_t = true,
+        action = clap::ArgAction::Set
+    )]
     s3_path_style: bool,
     /// Optional path to custom CA certificate PEM file for enterprise S3 endpoints
     #[arg(long, env = "ARCIO_S3_CA_CERT_FILE")]
@@ -37,15 +42,37 @@ struct S3Args {
 
 impl S3Args {
     fn build_client(&self) -> Result<Option<Arc<S3Client>>> {
-        if self.s3_endpoint.is_empty() || self.s3_bucket.is_empty() {
+        let endpoint = self.s3_endpoint.trim();
+        let bucket = self.s3_bucket.trim();
+        if endpoint.is_empty() && bucket.is_empty() {
             tracing::info!("S3 not configured; running in pure all-flash governance mode");
             return Ok(None);
         }
-        let access_key = std::env::var("ARCIO_S3_ACCESS_KEY").unwrap_or_default();
+        if endpoint.is_empty() || bucket.is_empty() {
+            anyhow::bail!(
+                "partial S3 configuration: both ARCIO_S3_ENDPOINT and ARCIO_S3_BUCKET must be set (endpoint={:?}, bucket={:?})",
+                endpoint,
+                bucket
+            );
+        }
+        let prefix = self.s3_prefix.trim().to_string();
+        let region_trimmed = self.s3_region.trim();
+        let region = if region_trimmed.is_empty() {
+            "us-east-1".to_string()
+        } else {
+            region_trimmed.to_string()
+        };
+        let access_key = std::env::var("ARCIO_S3_ACCESS_KEY")
+            .unwrap_or_default()
+            .trim()
+            .to_string();
         let secret_key = if let Some(ref f) = self.s3_secret_key_file {
             std::fs::read_to_string(f)?.trim().to_string()
         } else {
-            std::env::var("ARCIO_S3_SECRET_KEY").unwrap_or_default()
+            std::env::var("ARCIO_S3_SECRET_KEY")
+                .unwrap_or_default()
+                .trim()
+                .to_string()
         };
         let ca_cert_pem = if let Some(ref f) = self.s3_ca_cert_file {
             Some(std::fs::read_to_string(f)?)
@@ -55,10 +82,10 @@ impl S3Args {
                 .filter(|s| !s.trim().is_empty())
         };
         let cfg = S3Config {
-            endpoint: self.s3_endpoint.clone(),
-            bucket: self.s3_bucket.clone(),
-            prefix: self.s3_prefix.clone(),
-            region: self.s3_region.clone(),
+            endpoint: endpoint.to_string(),
+            bucket: bucket.to_string(),
+            prefix,
+            region,
             access_key,
             secret_key,
             force_path_style: self.s3_path_style,
@@ -112,6 +139,8 @@ enum Command {
         controller_addr: String,
         #[arg(long, env = "ARCIO_FLASH_ROOT", default_value = "/mnt/flash")]
         flash_root: PathBuf,
+        #[arg(long, env = "ARCIO_KUBELET_DIR", default_value = "/var/lib/kubelet")]
+        kubelet_dir: PathBuf,
         #[arg(
             long,
             env = "ARCIO_HANDOFF_SOCK",
@@ -180,6 +209,7 @@ async fn main() -> Result<()> {
             debug_addr,
             controller_addr,
             flash_root,
+            kubelet_dir,
             handoff_sock,
             fuse_workers,
             ram_cache_mb,
@@ -197,8 +227,9 @@ async fn main() -> Result<()> {
                 internal_token,
                 handoff_token,
                 flash_root,
+                kubelet_dir,
                 handoff_sock,
-                worker_threads: fuse_workers,
+                worker_threads: fuse_workers.max(1),
                 ram_cache_mb,
                 nvme_l2_dir,
                 nvme_l2_gb,
@@ -219,13 +250,41 @@ mod tests {
         assert!(Cli::try_parse_from(["arcd", "node", "--s3-secret-key", "leaked"]).is_err());
         assert!(Cli::try_parse_from(["arcd", "controller", "--s3-access-key", "leaked"]).is_err());
 
-        // Node debug endpoint must default to loopback 127.0.0.1:9109
-        let parsed = Cli::try_parse_from(["arcd", "node"]).unwrap();
+        // Node debug endpoint must default to loopback 127.0.0.1:9109 and accept --s3-path-style=false
+        let parsed = Cli::try_parse_from([
+            "arcd",
+            "node",
+            "--s3-path-style",
+            "false",
+            "--kubelet-dir",
+            "/data/kubelet",
+        ])
+        .unwrap();
         match parsed.cmd {
-            Command::Node { debug_addr, .. } => {
+            Command::Node {
+                debug_addr,
+                kubelet_dir,
+                s3,
+                ..
+            } => {
                 assert_eq!(debug_addr, "127.0.0.1:9109");
+                assert_eq!(kubelet_dir, PathBuf::from("/data/kubelet"));
+                assert!(!s3.s3_path_style);
+                assert!(s3.build_client().unwrap().is_none());
             }
             _ => panic!("expected Node subcommand"),
         }
+
+        // Partial S3 configuration (endpoint without bucket) MUST fail fast
+        let partial = S3Args {
+            s3_endpoint: "https://s3.example.com".into(),
+            s3_bucket: "  ".into(),
+            s3_prefix: "arcio/".into(),
+            s3_region: "".into(),
+            s3_secret_key_file: None,
+            s3_path_style: true,
+            s3_ca_cert_file: None,
+        };
+        assert!(partial.build_client().is_err());
     }
 }

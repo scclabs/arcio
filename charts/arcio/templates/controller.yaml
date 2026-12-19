@@ -63,6 +63,8 @@ spec:
               valueFrom: { fieldRef: { fieldPath: metadata.name } }
             - name: RUST_LOG
               value: "info"
+            - name: ARCIO_CONTROL_GID
+              value: {{ .Values.controller.fsGroup | default 1000 | quote }}
             - name: ARCIO_INTERNAL_TOKEN
               valueFrom:
                 secretKeyRef:
@@ -85,7 +87,7 @@ spec:
               value: {{ .Values.s3.pathStyle | quote }}
             {{- if .Values.s3.caCertSecretKey }}
             - name: ARCIO_S3_CA_CERT_PEM
-              valueFrom: { secretKeyRef: { name: {{ .Values.s3.secretName }}, key: {{ .Values.s3.caCertSecretKey }}, optional: true } }
+              valueFrom: { secretKeyRef: { name: {{ .Values.s3.secretName | quote }}, key: {{ .Values.s3.caCertSecretKey | quote }} } }
             {{- end }}
             {{- end }}
           ports:
@@ -99,6 +101,12 @@ spec:
               port: 9108
             initialDelaySeconds: 5
             periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 9108
+            initialDelaySeconds: 3
+            periodSeconds: 5
           resources:
             {{- toYaml .Values.controller.resources | nindent 12 }}
           volumeMounts:

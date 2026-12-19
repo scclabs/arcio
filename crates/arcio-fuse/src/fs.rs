@@ -157,6 +157,8 @@ pub struct ArcFs {
     pub write_bucket: TokenBucket,
     pub iops_bucket: TokenBucket,
     pub bloom: Arc<TimeWheelBloom>,
+    /// Fine-grained 30s-slot bloom ring (128 KiB/vol) giving accurate 60s hot-file protection during watermark tiering
+    pub recent_bloom: Arc<TimeWheelBloom>,
     pub inodes: Arc<InodeTable>,
     pub s3: Option<Arc<S3Client>>,
     pub cache: Arc<ColdCache>,
@@ -243,6 +245,7 @@ impl ArcFs {
 
         let slot_dur = (policy.cool_after_secs / 12).max(300);
         let bloom = Arc::new(TimeWheelBloom::new(12, 256 * 1024, slot_dur));
+        let recent_bloom = Arc::new(TimeWheelBloom::new(4, 32 * 1024, 30));
         let ledger = Arc::new(BlobLedger::new(paths.clone()));
 
         let hot_policy = HotPolicy::from_policy(&policy);
@@ -269,6 +272,7 @@ impl ArcFs {
             write_bucket,
             iops_bucket,
             bloom,
+            recent_bloom,
             inodes,
             s3,
             cache,
@@ -285,6 +289,32 @@ impl ArcFs {
             dir_prefetcher: crate::prefetch::HotDirPrefetcher::new(),
             last_warmup_ms: AtomicU64::new(0),
         }))
+    }
+
+    /// Authoritative identifier for S3 prefixes and `.arc_ctrl/blobs/<id>` (survives `pvc-restore --new-vol-id`).
+    #[inline]
+    pub fn storage_id(&self) -> &str {
+        self.vol_meta.storage_id()
+    }
+
+    #[inline]
+    fn mark_inode_accessed(&self, ino: u64) {
+        self.bloom.mark_accessed(ino);
+        self.recent_bloom.mark_accessed(ino);
+    }
+
+    /// Synchronously flush all dirty userspace write-behind buffers across tracked inodes (for clean shutdown / handoff).
+    pub fn flush_all_writebufs(&self) {
+        let entries: Vec<Arc<InodeEntry>> = self
+            .inodes
+            .by_nodeid
+            .iter()
+            .filter(|e| e.value().has_dirty_writebuf.load(Ordering::Acquire))
+            .map(|e| e.value().clone())
+            .collect();
+        for ent in entries {
+            let _ = self.flush_inode_writebuf(&ent);
+        }
     }
 
     pub fn update_policy(&self, new_policy: VolumePolicy) {
@@ -439,6 +469,61 @@ impl ArcFs {
         }
         let fq = self.hot_policy.flash_quota.load(Ordering::Relaxed);
         fq > 0 && self.quota.flash_used() > fq
+    }
+
+    #[inline]
+    fn apply_dirty_writebuf_size(ent: &InodeEntry, attr: &mut FuseAttr) {
+        if ent.has_dirty_writebuf.load(Ordering::Acquire) {
+            let known = ent.last_known_size.load(Ordering::Acquire).max(0) as u64;
+            if known > attr.size {
+                attr.size = known;
+                attr.blocks = known.div_ceil(512);
+            }
+        }
+    }
+
+    /// Strip any stale `user.arc.tier` xattr left on a non-zero backing file (e.g. crash between setxattr and ftruncate)
+    /// before truncating to 0 so an ancient cold stub can never silently resurrect.
+    fn clear_stale_tier_xattr_if_nonzero(&self, fd: RawFd, cur_sz: i64) {
+        if cur_sz > 0 {
+            let _ = sys::removexattr_fd(fd, c"user.arc.tier");
+        }
+    }
+
+    fn clear_cold_stub_on_truncate(
+        &self,
+        ent: &InodeEntry,
+        fd: RawFd,
+        spec: &TierSpec,
+    ) -> Result<(), i32> {
+        let old_sz = spec.logical_size() as i64;
+        match sys::removexattr_fd(fd, c"user.arc.tier") {
+            Ok(()) => {
+                if let Some(bid) = spec.managed_blob_id() {
+                    let _ = self.ledger.append_ref_delta(
+                        self.storage_id(),
+                        &self.node_name,
+                        bid,
+                        -(spec.ref_len() as i64),
+                    );
+                }
+                self.quota.add_s3(-old_sz);
+                if ent.is_trash() {
+                    self.quota.add_trash(-old_sz);
+                    if self.hot_policy.count_trash_in_quota.load(Ordering::Relaxed) {
+                        self.quota.add_logical(-old_sz);
+                    }
+                } else {
+                    self.quota.add_logical(-old_sz);
+                }
+            }
+            Err(libc::ENODATA) => {}
+            Err(e) => return Err(e),
+        }
+        ent.set_tier(None);
+        ent.cached_ctime_ns.store(0, Ordering::Release);
+        ent.last_known_size.store(0, Ordering::Release);
+        Ok(())
     }
 
     #[inline]
@@ -915,7 +1000,7 @@ impl ArcFs {
                 self.quota.add_s3(-logical_sz);
                 if let Some(bid) = spec.managed_blob_id() {
                     let _ = self.ledger.append_ref_delta(
-                        &self.vol_id,
+                        self.storage_id(),
                         &self.node_name,
                         bid,
                         -(spec.ref_len() as i64),
@@ -1283,6 +1368,8 @@ impl ArcFs {
                 .lookup_existing_zero_reg_by_ctime(st_dev, st_ino, mode_u, st.st_gid, ctime_key)
             {
                 let (et, at) = self.ttl_secs(ent.pinned() || pinned);
+                let mut attr = self.stat_to_fuse_attr(ent.nodeid, &st, cached_tier.as_ref());
+                Self::apply_dirty_writebuf_size(&ent, &mut attr);
                 let out = FuseEntryOut {
                     nodeid: ent.nodeid,
                     generation: 1,
@@ -1290,7 +1377,7 @@ impl ArcFs {
                     attr_valid: at,
                     entry_valid_nsec: 0,
                     attr_valid_nsec: 0,
-                    attr: self.stat_to_fuse_attr(ent.nodeid, &st, cached_tier.as_ref()),
+                    attr,
                 };
                 out_buf.extend_from_slice(as_bytes(&out));
                 return Ok(());
@@ -1338,6 +1425,8 @@ impl ArcFs {
         });
         ent.update_mode_gid(mode_u, st.st_gid);
         let (et, at) = self.ttl_secs(pinned);
+        let mut attr = self.stat_to_fuse_attr(ent.nodeid, &st, tier.as_ref());
+        Self::apply_dirty_writebuf_size(&ent, &mut attr);
         let out = FuseEntryOut {
             nodeid: ent.nodeid,
             generation: 1,
@@ -1345,7 +1434,7 @@ impl ArcFs {
             attr_valid: at,
             entry_valid_nsec: 0,
             attr_valid_nsec: 0,
-            attr: self.stat_to_fuse_attr(ent.nodeid, &st, tier.as_ref()),
+            attr,
         };
         out_buf.extend_from_slice(as_bytes(&out));
         Ok(())
@@ -1492,11 +1581,16 @@ impl ArcFs {
         });
 
         // 2. MODE (or FATTR_KILL_SUIDGID / POSIX chown SUID/SGID strip)
+        let effective_gid = if (sa.valid & FATTR_GID) != 0 {
+            sa.gid
+        } else {
+            pre_st.st_gid
+        };
         if (sa.valid & FATTR_MODE) != 0 {
             if is_symlink {
                 return Err(libc::EOPNOTSUPP);
             }
-            let safe_mode = Self::sanitize_create_mode(sa.mode, hdr.uid, hdr.gid, pre_st.st_gid);
+            let safe_mode = Self::sanitize_create_mode(sa.mode, hdr.uid, hdr.gid, effective_gid);
             let ret = if let Some(fd) = fh_hot_fd {
                 unsafe { libc::fchmod(fd, safe_mode as libc::mode_t) }
             } else {
@@ -1529,13 +1623,13 @@ impl ArcFs {
             }
         }
 
-        // 3. SIZE (truncate) - drain any buffered writes first, then serialize under per-inode hydrate_lock
+        // 3. SIZE (truncate) - serialize under per-inode hydrate_lock and drain any buffered writes inside lock
         if (sa.valid & FATTR_SIZE) != 0 {
             if sa.size > (16u64 << 40) {
                 return Err(libc::EFBIG);
             }
-            self.flush_inode_writebuf(&ent)?;
             let _hguard = ent.hydrate_lock.lock();
+            self.flush_inode_writebuf(&ent)?;
             let cur_efd = ent.fd_guard();
             let cur_st = sys::fstat_empty_path(cur_efd.as_raw_fd())?;
             let tier = self.detect_tier(cur_efd.as_raw_fd(), &cur_st);
@@ -1550,22 +1644,8 @@ impl ArcFs {
             }
             if let Some(spec) = tier {
                 if new_size == 0 {
-                    // Instant zero-download cold truncate: only deduct refcount if xattr removal succeeds!
-                    let cname = CString::new(XATTR_TIER).unwrap();
-                    if sys::removexattr_fd(cur_efd.as_raw_fd(), &cname).is_ok() {
-                        if let Some(bid) = spec.managed_blob_id() {
-                            let _ = self.ledger.append_ref_delta(
-                                &self.vol_id,
-                                &self.node_name,
-                                bid,
-                                -(spec.ref_len() as i64),
-                            );
-                        }
-                        self.quota.add_s3(-old_size);
-                        self.quota.add_logical(-old_size);
-                    }
-                    ent.set_tier(None);
-                    ent.last_known_size.store(0, Ordering::Release);
+                    // Instant zero-download cold truncate: propagate xattr errors & handle trash quota cleanly
+                    self.clear_cold_stub_on_truncate(&ent, cur_efd.as_raw_fd(), &spec)?;
                 } else {
                     self.hydrate_cold_inode_locked(&ent, &spec)?;
                     let hydrated_efd = ent.fd_guard();
@@ -1579,6 +1659,9 @@ impl ArcFs {
                     self.quota.add_flash(delta);
                 }
             } else {
+                if new_size == 0 {
+                    self.clear_stale_tier_xattr_if_nonzero(cur_efd.as_raw_fd(), old_size);
+                }
                 if let Some(fd) = fh_hot_fd {
                     if unsafe { libc::ftruncate(fd, new_size as libc::off_t) } != 0 {
                         return Err(sys::last_errno());
@@ -1972,7 +2055,7 @@ impl ArcFs {
         let parent = self.inodes.get(hdr.nodeid).ok_or(libc::ENOENT)?;
         let pfd = parent.fd_guard();
 
-        let st = sys::fstatat_nofollow(pfd.as_raw_fd(), sname.as_cstr())?;
+        let mut st = sys::fstatat_nofollow(pfd.as_raw_fd(), sname.as_cstr())?;
         if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
             return Err(libc::EISDIR);
         }
@@ -1983,7 +2066,13 @@ impl ArcFs {
             .inodes
             .find_by_dev_ino(st.st_dev as u64, st.st_ino as u64)
         {
-            let _ = self.flush_inode_writebuf(&tracked);
+            if tracked.has_dirty_writebuf.load(Ordering::Acquire) {
+                let _ = self.flush_inode_writebuf(&tracked);
+                // Re-stat AFTER flushing writebuf so st.st_size & is_zero_reg are authoritative (prevents quota leak!)
+                if let Ok(fresh_st) = sys::fstatat_nofollow(pfd.as_raw_fd(), sname.as_cstr()) {
+                    st = fresh_st;
+                }
+            }
             tracked.materialize_ro_before_unlink();
         }
 
@@ -2050,26 +2139,24 @@ impl ArcFs {
             if std::fs::create_dir_all(&owner_dir).is_ok() {
                 let _ = set_path_mode(&bucket_dir, 0o755);
                 if let Ok(c_owner) = CString::new(owner_dir.to_string_lossy().as_bytes()) {
-                    unsafe {
-                        let _ = libc::chown(c_owner.as_ptr(), st.st_uid, st.st_gid);
-                        let _ = libc::chmod(c_owner.as_ptr(), 0o700);
-                    }
-                    let short_id = &Uuid::new_v4().simple().to_string()[..8];
-                    // Safe UTF-8 truncation so filenames > 246 bytes never fail ENAMETOOLONG into physical unlink
-                    let base_trunc = truncate_utf8_bytes(&name_str, 240);
-                    let dst_name = format!("{}.{}", base_trunc, short_id);
-                    if let Ok(c_dst_name) = CString::new(dst_name.as_bytes()) {
-                        let dfd = unsafe {
-                            libc::open(
-                                c_owner.as_ptr(),
-                                sys::O_PATH_FLAG
-                                    | libc::O_DIRECTORY
-                                    | libc::O_NOFOLLOW
-                                    | libc::O_CLOEXEC,
-                            )
-                        };
-                        if dfd >= 0 {
-                            let dfd_owned = unsafe { OwnedFd::from_raw_fd(dfd) };
+                    let dfd = unsafe {
+                        libc::open(
+                            c_owner.as_ptr(),
+                            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                        )
+                    };
+                    if dfd >= 0 {
+                        let dfd_owned = unsafe { OwnedFd::from_raw_fd(dfd) };
+                        // Apply ownership & 0o700 mode on verified O_NOFOLLOW dirfd (eliminates path TOCTOU)
+                        unsafe {
+                            let _ = libc::fchown(dfd_owned.as_raw_fd(), st.st_uid, st.st_gid);
+                            let _ = libc::fchmod(dfd_owned.as_raw_fd(), 0o700);
+                        }
+                        let short_id = &Uuid::new_v4().simple().to_string()[..8];
+                        // Safe UTF-8 truncation so filenames > 246 bytes never fail ENAMETOOLONG into physical unlink
+                        let base_trunc = truncate_utf8_bytes(&name_str, 240);
+                        let dst_name = format!("{}.{}", base_trunc, short_id);
+                        if let Ok(c_dst_name) = CString::new(dst_name.as_bytes()) {
                             if sys::renameat2(
                                 pfd.as_raw_fd(),
                                 sname.as_cstr(),
@@ -2120,7 +2207,7 @@ impl ArcFs {
                 self.quota.add_s3(-logical_sz);
                 if let Some(bid) = spec.managed_blob_id() {
                     let _ = self.ledger.append_ref_delta(
-                        &self.vol_id,
+                        self.storage_id(),
                         &self.node_name,
                         bid,
                         -(spec.ref_len() as i64),
@@ -2184,11 +2271,27 @@ impl ArcFs {
         let new_pfd = new_parent.fd_guard();
 
         let crossing_trash = old_parent.is_trash() != new_parent.is_trash();
+        if crossing_trash && flags != 0 {
+            // Disallow RENAME_EXCHANGE / special flags across /.trash boundary to prevent quota & subtree drift
+            return Err(libc::EXDEV);
+        }
         let moving_src = if crossing_trash {
-            let s = sys::fstatat_nofollow(old_pfd.as_raw_fd(), &c_old)?;
+            let mut s = sys::fstatat_nofollow(old_pfd.as_raw_fd(), &c_old)?;
             if (s.st_mode & libc::S_IFMT) == libc::S_IFDIR {
                 // Disallow moving entire directory subtrees across /.trash boundary (prevents recursive quota drift)
                 return Err(libc::EXDEV);
+            }
+            #[allow(clippy::unnecessary_cast)]
+            if let Some(tracked) = self
+                .inodes
+                .find_by_dev_ino(s.st_dev as u64, s.st_ino as u64)
+            {
+                if tracked.has_dirty_writebuf.load(Ordering::Acquire) {
+                    let _ = self.flush_inode_writebuf(&tracked);
+                    if let Ok(fresh_s) = sys::fstatat_nofollow(old_pfd.as_raw_fd(), &c_old) {
+                        s = fresh_s;
+                    }
+                }
             }
             let tier = if (s.st_mode & libc::S_IFMT) == libc::S_IFREG && s.st_size == 0 {
                 Self::open_child_opath(old_pfd.as_raw_fd(), &c_old)
@@ -2207,13 +2310,18 @@ impl ArcFs {
             Self::open_child_opath(new_pfd.as_raw_fd(), &c_new)
                 .ok()
                 .and_then(|fd| {
-                    let s = sys::fstat_empty_path(fd.as_raw_fd()).ok()?;
+                    let mut s = sys::fstat_empty_path(fd.as_raw_fd()).ok()?;
                     #[allow(clippy::unnecessary_cast)]
                     if let Some(tracked) = self
                         .inodes
                         .find_by_dev_ino(s.st_dev as u64, s.st_ino as u64)
                     {
-                        let _ = self.flush_inode_writebuf(&tracked);
+                        if tracked.has_dirty_writebuf.load(Ordering::Acquire) {
+                            let _ = self.flush_inode_writebuf(&tracked);
+                            if let Ok(fresh_s) = sys::fstat_empty_path(fd.as_raw_fd()) {
+                                s = fresh_s;
+                            }
+                        }
                         tracked.materialize_ro_before_unlink();
                     }
                     let tier = if (s.st_mode & libc::S_IFMT) == libc::S_IFREG && s.st_size == 0 {
@@ -2259,12 +2367,19 @@ impl ArcFs {
                     .map(|t| t.logical_size() as i64)
                     .unwrap_or(ost.st_size as i64);
                 self.quota.add_inodes(-1);
-                self.quota.add_logical(-sz);
+                if new_parent.is_trash() {
+                    self.quota.add_trash(-sz);
+                    if self.hot_policy.count_trash_in_quota.load(Ordering::Relaxed) {
+                        self.quota.add_logical(-sz);
+                    }
+                } else {
+                    self.quota.add_logical(-sz);
+                }
                 if let Some(spec) = otier {
                     self.quota.add_s3(-sz);
                     if let Some(bid) = spec.managed_blob_id() {
                         let _ = self.ledger.append_ref_delta(
-                            &self.vol_id,
+                            self.storage_id(),
                             &self.node_name,
                             bid,
                             -(spec.ref_len() as i64),
@@ -2450,7 +2565,7 @@ impl ArcFs {
         if !is_write && ent.has_tier.load(Ordering::Acquire) {
             if let Some(spec) = ent.tier.read().clone() {
                 if self.is_tiering_active_for(ent.is_trash()) {
-                    self.bloom.mark_accessed(ent.ino_val());
+                    self.mark_inode_accessed(ent.ino_val());
                 }
                 let parent_ino = ent
                     .parent_name
@@ -2506,7 +2621,7 @@ impl ArcFs {
                     return Err(libc::EOPNOTSUPP);
                 }
                 if self.is_tiering_active_for(ent.is_trash()) {
-                    self.bloom.mark_accessed(ent.ino_val());
+                    self.mark_inode_accessed(ent.ino_val());
                 }
                 ent.open_lazy_readers.fetch_add(1, Ordering::AcqRel);
                 let parent_nodeid = ent
@@ -2553,7 +2668,7 @@ impl ArcFs {
         }
         ent.update_mode_gid(sys::mode_u32(st.st_mode), st.st_gid);
         if self.is_tiering_active_for(ent.is_trash()) {
-            self.bloom.mark_accessed(ent.ino_val());
+            self.mark_inode_accessed(ent.ino_val());
         }
 
         let tier = self.detect_tier_cached(&ent, efd.as_raw_fd(), &st);
@@ -2601,22 +2716,7 @@ impl ArcFs {
                 let cur_st = sys::fstat_empty_path(cur_efd.as_raw_fd())?;
                 if let Some(cur_spec) = self.detect_tier(cur_efd.as_raw_fd(), &cur_st) {
                     if is_trunc {
-                        let old_sz = cur_spec.logical_size() as i64;
-                        if sys::removexattr_fd(cur_efd.as_raw_fd(), c"user.arc.tier").is_ok() {
-                            if let Some(bid) = cur_spec.managed_blob_id() {
-                                let _ = self.ledger.append_ref_delta(
-                                    &self.vol_id,
-                                    &self.node_name,
-                                    bid,
-                                    -(cur_spec.ref_len() as i64),
-                                );
-                            }
-                            self.quota.add_s3(-old_sz);
-                            self.quota.add_logical(-old_sz);
-                        }
-                        ent.set_tier(None);
-                        ent.cached_ctime_ns.store(0, Ordering::Release);
-                        ent.last_known_size.store(0, Ordering::Release);
+                        self.clear_cold_stub_on_truncate(&ent, cur_efd.as_raw_fd(), &cur_spec)?;
                     } else {
                         self.hydrate_cold_inode_locked(&ent, &cur_spec)?;
                     }
@@ -2624,35 +2724,78 @@ impl ArcFs {
             }
         }
 
+        // Open hot backing file using latest ref-counted O_PATH fd.
+        // Acquire OFD F_RDLCK whenever S3 is configured (even if currently below flash_quota watermark!)
+        // so background tiering can NEVER truncate an open writable handle out from under active writers.
+        let (backing_fd, holds_ofd_rdlock) = {
+            let mut attempt = 0u32;
+            loop {
+                let latest_efd = ent.fd_guard();
+                let bfd = self.open_hot_backing_fd(latest_efd.as_raw_fd(), open_in.flags)?;
+                if self.s3.is_some() {
+                    #[allow(clippy::unnecessary_cast)]
+                    match sys::try_ofd_lock(bfd.as_raw_fd(), libc::F_RDLCK as i16) {
+                        Ok(()) => break (bfd, true),
+                        Err(libc::EAGAIN | libc::EACCES) if is_write && attempt < 5 => {
+                            // Tiering may be holding F_WRLCK right now while stubbing this file; wait briefly and re-check
+                            drop(bfd);
+                            std::thread::sleep(Duration::from_millis(5));
+                            let _hg = ent.hydrate_lock.lock();
+                            let cur_efd = ent.fd_guard();
+                            if let Ok(cur_st) = sys::fstat_empty_path(cur_efd.as_raw_fd()) {
+                                if let Some(cur_spec) =
+                                    self.detect_tier(cur_efd.as_raw_fd(), &cur_st)
+                                {
+                                    if is_trunc {
+                                        self.clear_cold_stub_on_truncate(
+                                            &ent,
+                                            cur_efd.as_raw_fd(),
+                                            &cur_spec,
+                                        )?;
+                                    } else {
+                                        self.hydrate_cold_inode_locked(&ent, &cur_spec)?;
+                                    }
+                                }
+                            }
+                            attempt += 1;
+                            continue;
+                        }
+                        Err(_) => break (bfd, false),
+                    }
+                } else {
+                    break (bfd, false);
+                }
+            }
+        };
+
         if is_trunc {
+            // Serialize truncate with hydrate_lock, flush writebuf FIRST, then re-fstat backing_fd so
+            // buffered writes are NEVER missed and ftruncate(0) is NEVER skipped on 0->N dirty files!
+            let _hguard = ent.hydrate_lock.lock();
             self.flush_inode_writebuf(&ent)?;
+            let post_flush_st = sys::fstat_empty_path(backing_fd.as_raw_fd())?;
+            if let Some(cur_spec) = self.detect_tier(backing_fd.as_raw_fd(), &post_flush_st) {
+                self.clear_cold_stub_on_truncate(&ent, backing_fd.as_raw_fd(), &cur_spec)?;
+            } else {
+                #[allow(clippy::unnecessary_cast)]
+                let cur_sz = post_flush_st.st_size as i64;
+                if cur_sz > 0 {
+                    self.clear_stale_tier_xattr_if_nonzero(backing_fd.as_raw_fd(), cur_sz);
+                    if unsafe { libc::ftruncate(backing_fd.as_raw_fd(), 0) } != 0 {
+                        return Err(sys::last_errno());
+                    }
+                    self.quota.add_logical(-cur_sz);
+                    self.quota.add_flash(-cur_sz);
+                }
+                ent.last_known_size.store(0, Ordering::Release);
+            }
+        } else if !ent.has_dirty_writebuf.load(Ordering::Acquire) {
+            if let Ok(fresh_st) = sys::fstat_empty_path(backing_fd.as_raw_fd()) {
+                #[allow(clippy::unnecessary_cast)]
+                ent.last_known_size
+                    .store(fresh_st.st_size as i64, Ordering::Release);
+            }
         }
-
-        // Open hot backing file using latest ref-counted O_PATH fd
-        let latest_efd = ent.fd_guard();
-        let backing_fd = self.open_hot_backing_fd(latest_efd.as_raw_fd(), open_in.flags)?;
-        #[allow(clippy::unnecessary_cast)]
-        let mut cur_sz = if ent.has_dirty_writebuf.load(Ordering::Acquire) {
-            ent.last_known_size.load(Ordering::Acquire)
-        } else {
-            st.st_size as i64
-        };
-        if is_trunc && cur_sz > 0 && unsafe { libc::ftruncate(backing_fd.as_raw_fd(), 0) } == 0 {
-            self.quota.add_logical(-cur_sz);
-            self.quota.add_flash(-cur_sz);
-            cur_sz = 0;
-        }
-        if !ent.has_dirty_writebuf.load(Ordering::Acquire) {
-            ent.last_known_size.store(cur_sz, Ordering::Release);
-        }
-
-        // Only acquire GPFS distributed F_OFD_SETLK(F_RDLCK) when background S3 tiering is actually active
-        #[allow(clippy::unnecessary_cast)]
-        let holds_ofd_rdlock = if self.is_tiering_active_for(ent.is_trash()) {
-            sys::try_ofd_lock(backing_fd.as_raw_fd(), libc::F_RDLCK as i16).is_ok()
-        } else {
-            false
-        };
         let (open_flags, backing_id, is_wpt) =
             self.maybe_activate_passthrough(backing_fd.as_raw_fd(), is_write, open_in.flags);
 
@@ -2788,42 +2931,30 @@ impl ArcFs {
 
         // Handle hitting an existing cold stub or O_TRUNC when !created_fresh
         if !created_fresh {
+            let _hguard = ent.hydrate_lock.lock();
             if is_trunc {
                 self.flush_inode_writebuf(&ent)?;
             }
-            let _hguard = ent.hydrate_lock.lock();
             let cur_efd = ent.fd_guard();
             let cur_st = sys::fstat_empty_path(cur_efd.as_raw_fd())?;
             if let Some(spec) = self.detect_tier(cur_efd.as_raw_fd(), &cur_st) {
                 if is_trunc {
-                    let old_sz = spec.logical_size() as i64;
-                    if sys::removexattr_fd(cur_efd.as_raw_fd(), c"user.arc.tier").is_ok() {
-                        if let Some(bid) = spec.managed_blob_id() {
-                            let _ = self.ledger.append_ref_delta(
-                                &self.vol_id,
-                                &self.node_name,
-                                bid,
-                                -(spec.ref_len() as i64),
-                            );
-                        }
-                        self.quota.add_s3(-old_sz);
-                        self.quota.add_logical(-old_sz);
-                    }
-                    ent.set_tier(None);
-                    ent.cached_ctime_ns.store(0, Ordering::Release);
-                    ent.last_known_size.store(0, Ordering::Release);
+                    self.clear_cold_stub_on_truncate(&ent, cur_efd.as_raw_fd(), &spec)?;
+                    st.st_size = 0;
+                    st.st_blocks = 0;
                 } else {
                     self.hydrate_cold_inode_locked(&ent, &spec)?;
                     let hydrated_efd = ent.fd_guard();
                     fd = self.open_hot_backing_fd(hydrated_efd.as_raw_fd(), cr.flags)?;
                     st = sys::fstat_empty_path(fd.as_raw_fd())?;
                 }
-            } else if is_trunc
-                && cur_st.st_size > 0
-                && unsafe { libc::ftruncate(fd.as_raw_fd(), 0) } == 0
-            {
+            } else if is_trunc && cur_st.st_size > 0 {
                 #[allow(clippy::unnecessary_cast)]
                 let old_sz = cur_st.st_size as i64;
+                self.clear_stale_tier_xattr_if_nonzero(fd.as_raw_fd(), old_sz);
+                if unsafe { libc::ftruncate(fd.as_raw_fd(), 0) } != 0 {
+                    return Err(sys::last_errno());
+                }
                 self.quota.add_logical(-old_sz);
                 self.quota.add_flash(-old_sz);
                 ent.last_known_size.store(0, Ordering::Release);
@@ -2839,11 +2970,11 @@ impl ArcFs {
                 .store(st.st_size as i64, Ordering::Release);
         }
         if self.is_tiering_active_for(parent.is_trash()) {
-            self.bloom.mark_accessed(ent.ino_val());
+            self.mark_inode_accessed(ent.ino_val());
         }
 
         #[allow(clippy::unnecessary_cast)]
-        let holds_ofd_rdlock = if self.is_tiering_active_for(parent.is_trash()) {
+        let holds_ofd_rdlock = if self.s3.is_some() {
             sys::try_ofd_lock(fd.as_raw_fd(), libc::F_RDLCK as i16).is_ok()
         } else {
             false
@@ -2875,6 +3006,8 @@ impl ArcFs {
         );
 
         let (et, at) = self.ttl_secs(ent.pinned());
+        let mut attr = self.stat_to_fuse_attr(ent.nodeid, &st, None);
+        Self::apply_dirty_writebuf_size(&ent, &mut attr);
         let out = FuseCreateOut {
             entry: FuseEntryOut {
                 nodeid: ent.nodeid,
@@ -2883,7 +3016,7 @@ impl ArcFs {
                 attr_valid: at,
                 entry_valid_nsec: 0,
                 attr_valid_nsec: 0,
-                attr: self.stat_to_fuse_attr(ent.nodeid, &st, None),
+                attr,
             },
             open: FuseOpenOut {
                 fh,
@@ -2962,6 +3095,34 @@ impl ArcFs {
                 if n < 0 {
                     return (Err(sys::last_errno()), "flash");
                 }
+                // Guard against reading a Hot handle whose inode was zero-copy stubbed via copy_file_range
+                if n == 0 {
+                    if let Some(ref ent) = fh.inode {
+                        if ent.has_tier.load(Ordering::Acquire) {
+                            if let Some(spec) = ent.tier.read().clone() {
+                                let p_ino = ent
+                                    .parent_name
+                                    .read()
+                                    .as_ref()
+                                    .and_then(|(pid, _)| self.inodes.get(*pid).map(|p| p.ino_val()))
+                                    .unwrap_or(1);
+                                return match self.read_cold_into_outbuf(
+                                    &spec,
+                                    p_ino,
+                                    r.offset,
+                                    r.size as u64,
+                                    out_buf,
+                                ) {
+                                    Ok((got, src)) => {
+                                        let lbl = self.record_cold_read_metrics(got as u64, src);
+                                        (Ok(()), lbl)
+                                    }
+                                    Err(e) => (Err(e), "s3"),
+                                };
+                            }
+                        }
+                    }
+                }
                 out_buf.advance(n as usize);
                 self.metrics
                     .read_flash_bytes
@@ -2990,11 +3151,10 @@ impl ArcFs {
                     }
                 }
 
-                let fd_arc =
-                    match inode.get_or_open_ro_fd(self.is_tiering_active_for(inode.is_trash())) {
-                        Ok(f) => f,
-                        Err(e) => return (Err(e), "flash"),
-                    };
+                let fd_arc = match inode.get_or_open_ro_fd(self.s3.is_some()) {
+                    Ok(f) => f,
+                    Err(e) => return (Err(e), "flash"),
+                };
                 let raw_fd = fd_arc.as_raw_fd();
                 self.maybe_advise_hot_seq_read(&fh, raw_fd, r.offset, r.size);
 
@@ -3013,8 +3173,9 @@ impl ArcFs {
                 if n < 0 {
                     return (Err(sys::last_errno()), "flash");
                 }
-                // Guard against concurrent remote S3 tiering stubbing the file right after lookup
-                if n == 0 && r.offset == 0 && known_sz > 0 {
+                // Guard against concurrent local/remote S3 tiering stubbing the file at ANY offset (< known_sz),
+                // not just offset == 0 (prevents silent premature EOF on seeked/chunked reads!)
+                if n == 0 && (r.offset as i64) < known_sz {
                     if let Ok(cur_st) = sys::fstat_empty_path(raw_fd) {
                         if let Some(spec) = self.detect_tier(raw_fd, &cur_st) {
                             inode.set_tier(Some(spec.clone()));
@@ -3110,7 +3271,7 @@ impl ArcFs {
                 pack_id, off, len, ..
             } => {
                 let s3_key = s3
-                    .volume_pack_key(&self.vol_id, pack_id)
+                    .volume_pack_key(self.storage_id(), pack_id)
                     .map_err(|_| libc::EINVAL)?;
                 let abs_off = off.checked_add(offset).ok_or(libc::EOVERFLOW)?;
                 let clamped = to_read.min(len.saturating_sub(offset)) as usize;
@@ -3173,7 +3334,7 @@ impl ArcFs {
             }
             TierSpec::Large { blob_id, .. } => {
                 let s3_key = s3
-                    .volume_large_key(&self.vol_id, blob_id)
+                    .volume_large_key(self.storage_id(), blob_id)
                     .map_err(|_| libc::EINVAL)?;
                 let mut cur_pos = offset;
                 let end_pos = offset + to_read;
@@ -3190,7 +3351,10 @@ impl ArcFs {
                     // Spawn 112 MiB (14 x 8 MiB) async sliding-window lookahead ahead of sequential reads!
                     if total > LARGE_COLD_CHUNK_BYTES {
                         let next_probe = format!("{}#c{}", s3_key, chunk_idx + 1);
-                        if in_chunk_off == 0 || !self.cache.is_cached_in_ram(&next_probe) {
+                        if in_chunk_off == 0
+                            || (!self.cache.is_cached_in_ram(&next_probe)
+                                && !self.cache.is_cached_on_nvme(&next_probe))
+                        {
                             self.cache.spawn_large_window_prefetch(
                                 &self.rt,
                                 s3,
@@ -3209,6 +3373,11 @@ impl ArcFs {
                         self.cache
                             .copy_slice_into(&chunk_key, in_chunk_off, dst_slice)
                     {
+                        if got == 0 {
+                            self.cache.evict_key(&chunk_key);
+                            out_buf.truncate(start_out_len);
+                            return Err(libc::EIO);
+                        }
                         out_buf.advance(got);
                         total_copied += got;
                         cur_pos += got as u64;
@@ -3240,11 +3409,20 @@ impl ArcFs {
                             })?;
                         if src == ColdReadSource::S3 {
                             dominant_src = ColdReadSource::S3;
+                        } else if src == ColdReadSource::NvmeL2
+                            && dominant_src == ColdReadSource::RamPack
+                        {
+                            dominant_src = ColdReadSource::NvmeL2;
                         }
                         if let Some((got, _)) =
                             self.cache
                                 .copy_slice_into(&fetched_key, in_chunk_off, dst_slice)
                         {
+                            if got == 0 {
+                                self.cache.evict_key(&fetched_key);
+                                out_buf.truncate(start_out_len);
+                                return Err(libc::EIO);
+                            }
                             out_buf.advance(got);
                             total_copied += got;
                             cur_pos += got as u64;
@@ -3253,6 +3431,10 @@ impl ArcFs {
                                 .rt
                                 .block_on(s3.get_range(&self.vol_id, &s3_key, cur_pos, step as u64))
                                 .map_err(|_| libc::EIO)?;
+                            if data.is_empty() {
+                                out_buf.truncate(start_out_len);
+                                return Err(libc::EIO);
+                            }
                             out_buf.extend_from_slice(&data);
                             total_copied += data.len();
                             cur_pos += data.len() as u64;
@@ -3299,9 +3481,22 @@ impl ArcFs {
                         vol_id = %self.vol_id,
                         "cold read XXH3 integrity mismatch detected"
                     );
-                    if let TierSpec::Large { blob_id, .. } = spec {
-                        if let Ok(k) = s3.volume_large_key(&self.vol_id, blob_id) {
-                            self.cache.evict_key(&format!("{}#c0", k));
+                    match spec {
+                        TierSpec::Pack { pack_id, .. } => {
+                            if let Ok(k) = s3.volume_pack_key(self.storage_id(), pack_id) {
+                                self.cache.evict_key(&k);
+                            }
+                        }
+                        TierSpec::Large { blob_id, .. } => {
+                            if let Ok(k) = s3.volume_large_key(self.storage_id(), blob_id) {
+                                let num_chunks = total.div_ceil(LARGE_COLD_CHUNK_BYTES);
+                                for cidx in 0..num_chunks {
+                                    self.cache.evict_key(&format!("{}#c{}", k, cidx));
+                                }
+                            }
+                        }
+                        TierSpec::External { bucket, key, .. } => {
+                            self.cache.evict_key(&format!("ext://{}/{}", bucket, key));
                         }
                     }
                     out_buf.truncate(start_out_len);
@@ -3336,7 +3531,7 @@ impl ArcFs {
                 pack_id, off, len, ..
             } => {
                 let s3_key = s3
-                    .volume_pack_key(&self.vol_id, pack_id)
+                    .volume_pack_key(self.storage_id(), pack_id)
                     .map_err(|_| libc::EINVAL)?;
                 if let Some((data, _)) = self.cache.get_slice(&s3_key, *off, *len) {
                     use std::io::Write;
@@ -3360,7 +3555,7 @@ impl ArcFs {
             }
             TierSpec::Large { blob_id, .. } => {
                 let s3_key = s3
-                    .volume_large_key(&self.vol_id, blob_id)
+                    .volume_large_key(self.storage_id(), blob_id)
                     .map_err(|_| libc::EINVAL)?;
                 self.rt
                     .block_on(s3.download_to_writer(
@@ -3446,8 +3641,51 @@ impl ArcFs {
                                     (st.st_mode & 0o7777) as libc::mode_t,
                                 )
                             };
+                            // Preserve allowed user xattrs (including user.arc.pin / POSIX ACLs) across CoW rename
+                            if let Ok(raw_xattrs) = sys::listxattr_fd(efd.as_raw_fd()) {
+                                for item in raw_xattrs.split(|&b| b == 0) {
+                                    if item.is_empty() {
+                                        continue;
+                                    }
+                                    let xname = String::from_utf8_lossy(item);
+                                    if Self::is_allowed_user_xattr(&xname) {
+                                        if let Ok(cname) = CString::new(item) {
+                                            if let Ok(xval) =
+                                                sys::getxattr_fd(efd.as_raw_fd(), &cname)
+                                            {
+                                                let _ = sys::setxattr_fd(
+                                                    tmp_file.as_raw_fd(),
+                                                    &cname,
+                                                    &xval,
+                                                    0,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            // Preserve original atime/mtime across CoW hydration
+                            let orig_times = [
+                                libc::timespec {
+                                    tv_sec: st.st_atime,
+                                    tv_nsec: st.st_atime_nsec,
+                                },
+                                libc::timespec {
+                                    tv_sec: st.st_mtime,
+                                    tv_nsec: st.st_mtime_nsec,
+                                },
+                            ];
+                            let _ = unsafe {
+                                libc::futimens(tmp_file.as_raw_fd(), orig_times.as_ptr())
+                            };
                             let _ = sys::fdatasync_fd(tmp_file.as_raw_fd());
                             let new_st = sys::fstat_empty_path(tmp_file.as_raw_fd())?;
+                            // Capture stable O_PATH fd directly from tmp_file BEFORE rename (zero post-rename TOCTOU!)
+                            let pre_opath = sys::open_proc_fd_owned(
+                                tmp_file.as_raw_fd(),
+                                sys::O_PATH_FLAG | libc::O_CLOEXEC,
+                            )
+                            .ok();
                             drop(tmp_file);
 
                             if let Err(e) = sys::renameat2(
@@ -3469,8 +3707,8 @@ impl ArcFs {
                             ) {
                                 let _ = unsafe { libc::fsync(pdir_ro.as_raw_fd()) };
                             }
-                            if let Ok(new_opath) =
-                                Self::open_child_opath(pfd.as_raw_fd(), &target_name)
+                            if let Some(new_opath) = pre_opath
+                                .or_else(|| Self::open_child_opath(pfd.as_raw_fd(), &target_name).ok())
                             {
                                 ent.replace_fd(new_opath);
                                 #[allow(clippy::unnecessary_cast)]
@@ -3484,7 +3722,7 @@ impl ArcFs {
                             ent.last_known_size.store(total as i64, Ordering::Release);
                             if let Some(bid) = spec.managed_blob_id() {
                                 let _ = self.ledger.append_ref_delta(
-                                    &self.vol_id,
+                                    self.storage_id(),
                                     &self.node_name,
                                     bid,
                                     -(spec.ref_len() as i64),
@@ -3515,7 +3753,7 @@ impl ArcFs {
         if removed {
             if let Some(bid) = spec.managed_blob_id() {
                 let _ = self.ledger.append_ref_delta(
-                    &self.vol_id,
+                    self.storage_id(),
                     &self.node_name,
                     bid,
                     -(spec.ref_len() as i64),
@@ -3587,7 +3825,7 @@ impl ArcFs {
         if sys::removexattr_fd(wfile.as_raw_fd(), &cname).is_ok() {
             if let Some(bid) = cur_spec.managed_blob_id() {
                 let _ = self.ledger.append_ref_delta(
-                    &self.vol_id,
+                    self.storage_id(),
                     &self.node_name,
                     bid,
                     -(cur_spec.ref_len() as i64),
@@ -3626,6 +3864,17 @@ impl ArcFs {
             Some(ref e) => e.clone(),
             None => self.inodes.get(fh.nodeid).ok_or(libc::ENOENT)?,
         };
+
+        // Guard against writing to a Hot handle whose inode was zero-copy stubbed via copy_file_range
+        if ent.has_tier.load(Ordering::Acquire) {
+            let _hguard = ent.hydrate_lock.lock();
+            let cur_efd = ent.fd_guard();
+            if let Ok(cur_st) = sys::fstat_empty_path(cur_efd.as_raw_fd()) {
+                if let Some(cur_spec) = self.detect_tier(cur_efd.as_raw_fd(), &cur_st) {
+                    self.hydrate_cold_inode_locked(&ent, &cur_spec)?;
+                }
+            }
+        }
 
         // Checked arithmetic prevents signed offset overflow quota bypass
         let off_i64 = i64::try_from(w.offset).map_err(|_| libc::EFBIG)?;
@@ -3911,6 +4160,8 @@ impl ArcFs {
                             st_dev, st_ino, mode_u, st.st_gid, st_size, None,
                         ) {
                             let (et, at) = self.ttl_secs(ent.pinned() || pinned);
+                            let mut attr = self.stat_to_fuse_attr(ent.nodeid, &st, None);
+                            Self::apply_dirty_writebuf_size(&ent, &mut attr);
                             FuseEntryOut {
                                 nodeid: ent.nodeid,
                                 generation: 1,
@@ -3918,7 +4169,7 @@ impl ArcFs {
                                 attr_valid: at,
                                 entry_valid_nsec: 0,
                                 attr_valid_nsec: 0,
-                                attr: self.stat_to_fuse_attr(ent.nodeid, &st, None),
+                                attr,
                             }
                         } else {
                             let cfd = match Self::open_child_opath(pfd.as_raw_fd(), sname.as_cstr())
@@ -3940,6 +4191,8 @@ impl ArcFs {
                             });
                             ent.update_mode_gid(mode_u, st.st_gid);
                             let (et, at) = self.ttl_secs(pinned);
+                            let mut attr = self.stat_to_fuse_attr(ent.nodeid, &st, None);
+                            Self::apply_dirty_writebuf_size(&ent, &mut attr);
                             FuseEntryOut {
                                 nodeid: ent.nodeid,
                                 generation: 1,
@@ -3947,7 +4200,7 @@ impl ArcFs {
                                 attr_valid: at,
                                 entry_valid_nsec: 0,
                                 attr_valid_nsec: 0,
-                                attr: self.stat_to_fuse_attr(ent.nodeid, &st, None),
+                                attr,
                             }
                         }
                     } else {
@@ -3958,6 +4211,9 @@ impl ArcFs {
                             )
                         {
                             let (et, at) = self.ttl_secs(ent.pinned() || pinned);
+                            let mut attr =
+                                self.stat_to_fuse_attr(ent.nodeid, &st, cached_tier.as_ref());
+                            Self::apply_dirty_writebuf_size(&ent, &mut attr);
                             FuseEntryOut {
                                 nodeid: ent.nodeid,
                                 generation: 1,
@@ -3965,7 +4221,7 @@ impl ArcFs {
                                 attr_valid: at,
                                 entry_valid_nsec: 0,
                                 attr_valid_nsec: 0,
-                                attr: self.stat_to_fuse_attr(ent.nodeid, &st, cached_tier.as_ref()),
+                                attr,
                             }
                         } else {
                             let cfd = match Self::open_child_opath(pfd.as_raw_fd(), sname.as_cstr())
@@ -3988,6 +4244,8 @@ impl ArcFs {
                             });
                             ent.update_mode_gid(mode_u, st.st_gid);
                             let (et, at) = self.ttl_secs(pinned);
+                            let mut attr = self.stat_to_fuse_attr(ent.nodeid, &st, tier.as_ref());
+                            Self::apply_dirty_writebuf_size(&ent, &mut attr);
                             FuseEntryOut {
                                 nodeid: ent.nodeid,
                                 generation: 1,
@@ -3995,7 +4253,7 @@ impl ArcFs {
                                 attr_valid: at,
                                 entry_valid_nsec: 0,
                                 attr_valid_nsec: 0,
-                                attr: self.stat_to_fuse_attr(ent.nodeid, &st, tier.as_ref()),
+                                attr,
                             }
                         }
                     }
@@ -4093,7 +4351,7 @@ impl ArcFs {
                     let cached = self
                         .s3
                         .as_ref()
-                        .and_then(|s3| s3.volume_pack_key(&self.vol_id, &pack_id).ok())
+                        .and_then(|s3| s3.volume_pack_key(self.storage_id(), &pack_id).ok())
                         .map(|k| self.cache.is_cached_in_ram(&k))
                         .unwrap_or(false);
                     format!("tier=COLD_PACK,size={},cached_in_ram={}", sz, cached)
@@ -4190,7 +4448,19 @@ impl ArcFs {
                 if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
                     return Err(libc::EPERM);
                 }
-                if max_pin > 0 && (st.st_size.max(0) as u64) > max_pin {
+                // Check true logical size (including cold stubs whose st_size == 0 and dirty writebufs)
+                let logical_sz = self
+                    .detect_tier(efd.as_raw_fd(), &st)
+                    .map(|t| t.logical_size())
+                    .unwrap_or_else(|| {
+                        let disk_sz = st.st_size.max(0) as u64;
+                        if ent.has_dirty_writebuf.load(Ordering::Acquire) {
+                            disk_sz.max(ent.last_known_size.load(Ordering::Acquire).max(0) as u64)
+                        } else {
+                            disk_sz
+                        }
+                    });
+                if max_pin > 0 && logical_sz > max_pin {
                     return Err(libc::EPERM);
                 }
             }
@@ -4290,11 +4560,17 @@ impl ArcFs {
         if end > (16i64 << 40) {
             return Err(libc::EFBIG);
         }
+        const FALLOC_FL_PUNCH_HOLE_FLAG: u32 = 0x02;
+        const FALLOC_FL_COLLAPSE_RANGE_FLAG: u32 = 0x08;
         let prev = ent.last_known_size.load(Ordering::Acquire);
         let keep_size = (fa.mode & sys::FALLOC_FL_KEEP_SIZE_FLAG) != 0;
+        let is_dealloc = (fa.mode & (FALLOC_FL_PUNCH_HOLE_FLAG | FALLOC_FL_COLLAPSE_RANGE_FLAG)) != 0;
 
-        // Enforce quota even with FALLOC_FL_KEEP_SIZE since preallocated blocks consume real flash space!
-        let charge = if keep_size {
+        // Enforce quota for allocating modes (including FALLOC_FL_KEEP_SIZE preallocation),
+        // but NEVER charge quota or add flash bytes for hole-punching / collapsing!
+        let charge = if is_dealloc {
+            0
+        } else if keep_size {
             len_i64
         } else {
             end.saturating_sub(prev).max(0)
@@ -4442,18 +4718,42 @@ impl ArcFs {
                 if dst_st.st_size == 0 && self.detect_tier(dst_efd.as_raw_fd(), &dst_st).is_none() {
                     let cname = CString::new(XATTR_TIER).unwrap();
                     let encoded = spec.encode();
-                    sys::setxattr_fd(dst_efd.as_raw_fd(), &cname, encoded.as_bytes(), 0)?;
+                    // Append +ref_len to BlobLedger BEFORE setxattr (with rollback on setxattr failure)
+                    // so concurrent GC can NEVER delete the S3 blob between unlink(src) and clone(dst)!
+                    let mut bumped_ledger = false;
+                    if let Some(bid) = spec.managed_blob_id() {
+                        if self
+                            .ledger
+                            .append_ref_delta(
+                                self.storage_id(),
+                                &self.node_name,
+                                bid,
+                                spec.ref_len() as i64,
+                            )
+                            .is_ok()
+                        {
+                            bumped_ledger = true;
+                        }
+                    }
+                    if let Err(e) =
+                        sys::setxattr_fd(dst_efd.as_raw_fd(), &cname, encoded.as_bytes(), 0)
+                    {
+                        if bumped_ledger {
+                            if let Some(bid) = spec.managed_blob_id() {
+                                let _ = self.ledger.append_ref_delta(
+                                    self.storage_id(),
+                                    &self.node_name,
+                                    bid,
+                                    -(spec.ref_len() as i64),
+                                );
+                            }
+                        }
+                        return Err(e);
+                    }
                     dst_ent.set_tier(Some(spec.clone()));
                     dst_ent.last_known_size.store(sz_i64, Ordering::Release);
-                    if let Some(bid) = spec.managed_blob_id() {
-                        let _ = self.ledger.append_ref_delta(
-                            &self.vol_id,
-                            &self.node_name,
-                            bid,
-                            spec.ref_len() as i64,
-                        );
-                    }
                     self.quota.add_logical(sz_i64);
+                    self.quota.add_s3(sz_i64);
                     let out = FuseWriteOut {
                         size: sz as u32,
                         padding: 0,
@@ -4511,8 +4811,62 @@ impl ArcFs {
         };
         let off_in_i64 = i64::try_from(cfr.off_in).map_err(|_| libc::EFBIG)?;
         let off_out_i64 = i64::try_from(cfr.off_out).map_err(|_| libc::EFBIG)?;
-        let len_i64 = i64::try_from(req_len).map_err(|_| libc::EFBIG)?;
-        let end_pos = off_out_i64.checked_add(len_i64).ok_or(libc::EFBIG)?;
+        // Clamp copy length against actual remaining source file size so `cp` / Go `io.Copy`
+        // passing `len = 2 GiB` on a 4 KiB file NEVER triggers a false `-EDQUOT`!
+        let src_st = sys::fstat_empty_path(src_fd)?;
+        #[allow(clippy::unnecessary_cast)]
+        let src_size = src_st.st_size.max(0) as i64;
+        let effective_len = (req_len as i64).min(src_size.saturating_sub(off_in_i64).max(0));
+        if effective_len == 0 {
+            // Check if a HotLazyRead source was concurrently stubbed to cold S3
+            if let Some(spec) = self.detect_tier(src_fd, &src_st) {
+                if let FileHandleKind::HotLazyRead { ref inode, .. } = src_fh.kind {
+                    inode.set_tier(Some(spec.clone()));
+                }
+                let chunk_len = req_len.min(MAX_COLD_COPY_CHUNK);
+                let (data, _) = self.read_cold_range(&spec, 1, cfr.off_in, chunk_len)?;
+                let end_pos = off_out_i64
+                    .checked_add(data.len() as i64)
+                    .ok_or(libc::EFBIG)?;
+                let prev = dst_ent.last_known_size.load(Ordering::Acquire);
+                let growth = end_pos.saturating_sub(prev).max(0);
+                if growth > 0 {
+                    self.ensure_quota(growth, 0)?;
+                }
+                let n = unsafe {
+                    libc::pwrite(
+                        dst_fd,
+                        data.as_ptr() as *const libc::c_void,
+                        data.len(),
+                        off_out_i64 as libc::off_t,
+                    )
+                };
+                if n < 0 {
+                    return Err(sys::last_errno());
+                }
+                let actual_growth =
+                    Self::advance_inode_size(&dst_ent, off_out_i64.saturating_add(n as i64));
+                if actual_growth > 0 {
+                    self.quota.add_logical(actual_growth);
+                    self.quota.add_flash(actual_growth);
+                }
+                let out = FuseWriteOut {
+                    size: n as u32,
+                    padding: 0,
+                };
+                out_buf.extend_from_slice(as_bytes(&out));
+                return Ok(());
+            }
+            let out = FuseWriteOut {
+                size: 0,
+                padding: 0,
+            };
+            out_buf.extend_from_slice(as_bytes(&out));
+            return Ok(());
+        }
+        let end_pos = off_out_i64
+            .checked_add(effective_len)
+            .ok_or(libc::EFBIG)?;
         let prev = dst_ent.last_known_size.load(Ordering::Acquire);
         let growth = end_pos.saturating_sub(prev).max(0);
         if growth > 0 {
@@ -4521,8 +4875,13 @@ impl ArcFs {
 
         let mut off_in = off_in_i64;
         let mut off_out = off_out_i64;
-        let copied =
-            sys::copy_file_range_fd(src_fd, &mut off_in, dst_fd, &mut off_out, req_len as usize)?;
+        let copied = sys::copy_file_range_fd(
+            src_fd,
+            &mut off_in,
+            dst_fd,
+            &mut off_out,
+            effective_len as usize,
+        )?;
         let actual_growth =
             Self::advance_inode_size(&dst_ent, off_out_i64.saturating_add(copied as i64));
         if actual_growth > 0 {
@@ -4976,6 +5335,209 @@ mod tests {
             b"long file content"
         );
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_fuse_open_o_trunc_and_lookup_with_dirty_writebuf() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (root, fs) = make_test_fs(
+            &rt,
+            VolumePolicy {
+                trash_days: 0,
+                ..Default::default()
+            },
+        );
+        let uid = unsafe { libc::getuid() };
+        let gid = unsafe { libc::getgid() };
+
+        // 1. Create a new file and write 4 KiB into writebuf (disk size is still 0 before flush!)
+        let cr = FuseCreateIn {
+            flags: (libc::O_RDWR | libc::O_CREAT) as u32,
+            mode: 0o644,
+            umask: 0,
+            open_flags: 0,
+        };
+        let mut cbody = as_bytes(&cr).to_vec();
+        cbody.extend_from_slice(b"dirty_trunc.bin\0");
+        let (chdr, cpay) = send_fuse_req(&fs, FUSE_CREATE, FUSE_ROOT_ID, uid, gid, &cbody);
+        assert_eq!(chdr.error, 0);
+        let cout = read_struct::<FuseCreateOut>(&cpay).unwrap();
+
+        let wr = FuseWriteIn {
+            fh: cout.open.fh,
+            offset: 0,
+            size: 4096,
+            ..Default::default()
+        };
+        let mut wbody = as_bytes(&wr).to_vec();
+        wbody.extend_from_slice(&[0x55u8; 4096]);
+        let (whdr, _) = send_fuse_req(&fs, FUSE_WRITE, cout.entry.nodeid, uid, gid, &wbody);
+        assert_eq!(whdr.error, 0);
+        assert_eq!(fs.quota.logical_used(), 4096);
+
+        // 2. LOOKUP while writebuf is dirty MUST report size == 4096 (NOT 0!)
+        let (lhdr, lpay) = send_fuse_req(
+            &fs,
+            FUSE_LOOKUP,
+            FUSE_ROOT_ID,
+            uid,
+            gid,
+            b"dirty_trunc.bin\0",
+        );
+        assert_eq!(lhdr.error, 0);
+        let lout = read_struct::<FuseEntryOut>(&lpay).unwrap();
+        assert_eq!(lout.attr.size, 4096);
+
+        // 3. FUSE_OPEN with O_TRUNC on the dirty-writebuf file MUST flush + ftruncate to 0 bytes!
+        let oi = FuseOpenIn {
+            flags: (libc::O_WRONLY | libc::O_TRUNC) as u32,
+            open_flags: 0,
+        };
+        let (ohdr, opay) = send_fuse_req(&fs, FUSE_OPEN, cout.entry.nodeid, uid, gid, as_bytes(&oi));
+        assert_eq!(ohdr.error, 0);
+        let oout = read_struct::<FuseOpenOut>(&opay).unwrap();
+        assert_eq!(
+            std::fs::metadata(fs.data_root.join("dirty_trunc.bin"))
+                .unwrap()
+                .len(),
+            0,
+            "open(O_TRUNC) on dirty writebuf file MUST truncate backing file to 0"
+        );
+        assert_eq!(fs.quota.logical_used(), 0);
+        let rel = FuseReleaseIn {
+            fh: oout.fh,
+            ..Default::default()
+        };
+        let _ = send_fuse_req(&fs, FUSE_RELEASE, cout.entry.nodeid, uid, gid, as_bytes(&rel));
+
+        // 4. Write again to dirty writebuf and UNLINK without flushing -> quota MUST return cleanly to 0!
+        let (whdr2, _) = send_fuse_req(&fs, FUSE_WRITE, cout.entry.nodeid, uid, gid, &wbody);
+        assert_eq!(whdr2.error, 0);
+        assert_eq!(fs.quota.logical_used(), 4096);
+        let (uhdr, _) = send_fuse_req(
+            &fs,
+            FUSE_UNLINK,
+            FUSE_ROOT_ID,
+            uid,
+            gid,
+            b"dirty_trunc.bin\0",
+        );
+        assert_eq!(uhdr.error, 0);
+        assert_eq!(
+            fs.quota.logical_used(),
+            0,
+            "unlink of dirty writebuf file must not leak logical quota"
+        );
+        assert_eq!(fs.quota.flash_used(), 0);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_fuse_copy_file_range_huge_len_respects_source_size_not_edquot() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        // Tight 1 MiB PVC quota: cp calling copy_file_range(..., len=2GiB) on a 4 KiB file MUST succeed!
+        let (root, fs) = make_test_fs(
+            &rt,
+            VolumePolicy {
+                logical_quota: 1024 * 1024,
+                flash_quota: 1024 * 1024,
+                ..Default::default()
+            },
+        );
+        let uid = unsafe { libc::getuid() };
+        let gid = unsafe { libc::getgid() };
+
+        let cr = FuseCreateIn {
+            flags: (libc::O_RDWR | libc::O_CREAT) as u32,
+            mode: 0o644,
+            umask: 0,
+            open_flags: 0,
+        };
+        let mut sb = as_bytes(&cr).to_vec();
+        sb.extend_from_slice(b"src.bin\0");
+        let (_, sp) = send_fuse_req(&fs, FUSE_CREATE, FUSE_ROOT_ID, uid, gid, &sb);
+        let src = read_struct::<FuseCreateOut>(&sp).unwrap();
+
+        let wr = FuseWriteIn {
+            fh: src.open.fh,
+            offset: 0,
+            size: 4096,
+            ..Default::default()
+        };
+        let mut wb = as_bytes(&wr).to_vec();
+        wb.extend_from_slice(&[0x42u8; 4096]);
+        let (wh, _) = send_fuse_req(&fs, FUSE_WRITE, src.entry.nodeid, uid, gid, &wb);
+        assert_eq!(wh.error, 0);
+
+        let mut db = as_bytes(&cr).to_vec();
+        db.extend_from_slice(b"dst.bin\0");
+        let (_, dp) = send_fuse_req(&fs, FUSE_CREATE, FUSE_ROOT_ID, uid, gid, &db);
+        let dst = read_struct::<FuseCreateOut>(&dp).unwrap();
+
+        let cfr = FuseCopyFileRangeIn {
+            fh_in: src.open.fh,
+            off_in: 0,
+            nodeid_out: dst.entry.nodeid,
+            fh_out: dst.open.fh,
+            off_out: 0,
+            len: 0x7fff_f000, // ~2 GiB, as passed by GNU cp / Go io.Copy
+            flags: 0,
+        };
+        let (ch, cp) = send_fuse_req(
+            &fs,
+            FUSE_COPY_FILE_RANGE,
+            src.entry.nodeid,
+            uid,
+            gid,
+            as_bytes(&cfr),
+        );
+        assert_eq!(ch.error, 0, "copy_file_range with 2GiB len on 4KiB file must not fail EDQUOT");
+        assert_eq!(read_struct::<FuseWriteOut>(&cp).unwrap().size, 4096);
+        assert_eq!(std::fs::read(fs.data_root.join("dst.bin")).unwrap(), vec![0x42u8; 4096]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_fuse_pin_xattr_blocks_oversized_cold_stub_for_non_root() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (root, fs) = make_test_fs(
+            &rt,
+            VolumePolicy {
+                pin_max_file_size: 16 * 1024,
+                ..Default::default()
+            },
+        );
+        // Plant a 0-byte backing stub with 1 MiB logical TierSpec (> 16 KiB limit)
+        let stub_path = fs.data_root.join("cold_big.bin");
+        std::fs::write(&stub_path, b"").unwrap();
+        let spec = TierSpec::Large {
+            blob_id: "l_bigstub".into(),
+            sz: 1024 * 1024,
+            xxh3: 0x1234,
+        };
+        let cpath = CString::new(stub_path.to_string_lossy().as_bytes()).unwrap();
+        let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+        assert!(fd >= 0);
+        let _ = sys::setxattr_fd(fd, c"user.arc.tier", spec.encode().as_bytes(), 0);
+        unsafe { libc::close(fd) };
+
+        let (lh, lp) = send_fuse_req(&fs, FUSE_LOOKUP, FUSE_ROOT_ID, 1000, 1000, b"cold_big.bin\0");
+        assert_eq!(lh.error, 0);
+        let ent = read_struct::<FuseEntryOut>(&lp).unwrap();
+
+        let sx = FuseSetxattrIn { size: 1, flags: 0 };
+        let mut body = as_bytes(&sx).to_vec();
+        body.extend_from_slice(b"user.arc.pin\0");
+        body.extend_from_slice(b"1");
+        let (sh, _) = send_fuse_req(&fs, FUSE_SETXATTR, ent.nodeid, 1000, 1000, &body);
+        assert_eq!(
+            sh.error,
+            -libc::EPERM,
+            "non-root must not bypass pin_max_file_size via 0-byte cold stub"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

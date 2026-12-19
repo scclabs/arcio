@@ -116,8 +116,9 @@ pub fn openat2_strict_owned(
     }
     let err = last_errno();
     if err == libc::ENOSYS {
-        // Security boundary: NEVER allow multi-component fallback without kernel openat2 containment
-        if rel_path.to_bytes().contains(&b'/') {
+        // Security boundary: NEVER allow multi-component or '..' fallback without kernel openat2 containment
+        let b = rel_path.to_bytes();
+        if b.contains(&b'/') || b == b".." {
             return Err(libc::ENOSYS);
         }
         let safe_flags = (flags as libc::c_int) | libc::O_NOFOLLOW | libc::O_CLOEXEC;
@@ -141,7 +142,8 @@ pub fn openat2_strict_owned(
     mode: u64,
     _resolve: u64,
 ) -> Result<OwnedFd, i32> {
-    if rel_path.to_bytes().contains(&b'/') {
+    let b = rel_path.to_bytes();
+    if b.contains(&b'/') || b == b".." {
         return Err(libc::EINVAL);
     }
     let safe_flags = (flags as libc::c_int) | libc::O_NOFOLLOW | libc::O_CLOEXEC;
@@ -189,7 +191,8 @@ pub fn open_subpath_confined(
     rel_subpath: &Path,
     extra_flags: libc::c_int,
 ) -> Result<OwnedFd, i32> {
-    let croot = CString::new(root_dir.to_string_lossy().as_bytes()).map_err(|_| libc::EINVAL)?;
+    use std::os::unix::ffi::OsStrExt;
+    let croot = CString::new(root_dir.as_os_str().as_bytes()).map_err(|_| libc::EINVAL)?;
     let root_raw = unsafe {
         libc::open(
             croot.as_ptr(),
@@ -207,7 +210,7 @@ pub fn open_subpath_confined(
             std::path::Component::CurDir => continue,
             _ => return Err(libc::EINVAL),
         };
-        let cname = CString::new(seg.to_string_lossy().as_bytes()).map_err(|_| libc::EINVAL)?;
+        let cname = CString::new(seg.as_bytes()).map_err(|_| libc::EINVAL)?;
         let is_last = idx + 1 == comps.len();
         let flags = if is_last {
             (extra_flags | libc::O_NOFOLLOW | libc::O_CLOEXEC) as u64
@@ -601,8 +604,11 @@ pub fn renameat2(
     oldname: &CStr,
     newdir: RawFd,
     newname: &CStr,
-    _flags: u32,
+    flags: u32,
 ) -> Result<(), i32> {
+    if flags != 0 {
+        return Err(libc::EINVAL);
+    }
     if unsafe { libc::renameat(olddir, oldname.as_ptr(), newdir, newname.as_ptr()) } == 0 {
         Ok(())
     } else {
@@ -627,6 +633,10 @@ pub fn link_fd_at(old_fd: RawFd, new_dirfd: RawFd, new_name: &CStr) -> Result<()
     if ret == 0 {
         return Ok(());
     }
+    let first_err = last_errno();
+    if first_err != libc::ENOENT && first_err != libc::EACCES {
+        return Err(first_err);
+    }
     let empty = b"\0";
     if unsafe {
         libc::linkat(
@@ -640,7 +650,7 @@ pub fn link_fd_at(old_fd: RawFd, new_dirfd: RawFd, new_name: &CStr) -> Result<()
     {
         Ok(())
     } else {
-        Err(last_errno())
+        Err(first_err)
     }
 }
 
@@ -741,7 +751,11 @@ pub fn copy_file_range_fd(
             )
         };
         if n < 0 {
-            return Err(last_errno());
+            let e = last_errno();
+            if e == libc::EINTR {
+                continue;
+            }
+            return Err(e);
         }
         if n == 0 {
             break;
@@ -757,7 +771,14 @@ pub fn copy_file_range_fd(
                 )
             };
             if w < 0 {
-                return Err(last_errno());
+                let e = last_errno();
+                if e == libc::EINTR {
+                    continue;
+                }
+                return Err(e);
+            }
+            if w == 0 {
+                return Err(libc::EIO);
             }
             written += w as usize;
         }
@@ -888,8 +909,9 @@ pub fn fadvise_dontneed(_fd: RawFd, _offset: i64, _len: i64) {}
 
 #[cfg(target_os = "linux")]
 pub fn mount_fuse(mountpoint: &Path, fuse_fd: RawFd, fsname: &str) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
     let src = CString::new(fsname)?;
-    let tgt = CString::new(mountpoint.to_string_lossy().as_bytes())?;
+    let tgt = CString::new(mountpoint.as_os_str().as_bytes())?;
     let fstype = CString::new("fuse.arcio")?;
     let opts = CString::new(format!(
         "fd={},rootmode=40000,user_id=0,group_id=0,allow_other,default_permissions",
@@ -919,9 +941,10 @@ pub fn mount_fuse(_mountpoint: &Path, _fuse_fd: RawFd, _fsname: &str) -> io::Res
 
 #[cfg(target_os = "linux")]
 pub fn bind_mount(src: &Path, dst: &Path, readonly: bool) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
     std::fs::create_dir_all(dst)?;
-    let s = CString::new(src.to_string_lossy().as_bytes())?;
-    let d = CString::new(dst.to_string_lossy().as_bytes())?;
+    let s = CString::new(src.as_os_str().as_bytes())?;
+    let d = CString::new(dst.as_os_str().as_bytes())?;
     let ret = unsafe {
         libc::mount(
             s.as_ptr(),
@@ -935,12 +958,20 @@ pub fn bind_mount(src: &Path, dst: &Path, readonly: bool) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     if readonly {
+        // Preserve MS_NOSUID | MS_NODEV on MS_BIND | MS_REMOUNT so read-only mounts never weaken security!
+        let mut sv: libc::statvfs = unsafe { std::mem::zeroed() };
+        let mut remount_flags =
+            libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV;
+        if unsafe { libc::statvfs(d.as_ptr(), &mut sv) } == 0 && (sv.f_flag & libc::ST_NOEXEC) != 0
+        {
+            remount_flags |= libc::MS_NOEXEC;
+        }
         let ret2 = unsafe {
             libc::mount(
                 std::ptr::null(),
                 d.as_ptr(),
                 std::ptr::null(),
-                libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY,
+                remount_flags,
                 std::ptr::null(),
             )
         };
@@ -979,7 +1010,8 @@ pub fn bind_mount_fd(_src_fd: RawFd, _dst: &Path, _readonly: bool) -> io::Result
 
 #[cfg(target_os = "linux")]
 pub fn umount_lazy(target: &Path) -> io::Result<()> {
-    let t = CString::new(target.to_string_lossy().as_bytes())?;
+    use std::os::unix::ffi::OsStrExt;
+    let t = CString::new(target.as_os_str().as_bytes())?;
     let ret = unsafe { libc::umount2(t.as_ptr(), libc::MNT_DETACH) };
     if ret == 0 {
         Ok(())
@@ -1000,7 +1032,8 @@ pub fn umount_lazy(_target: &Path) -> io::Result<()> {
 
 /// Query real available bytes on backing filesystem via `statvfs`.
 pub fn statvfs_available_bytes(path: &Path) -> io::Result<i64> {
-    let cpath = CString::new(path.to_string_lossy().as_bytes())?;
+    use std::os::unix::ffi::OsStrExt;
+    let cpath = CString::new(path.as_os_str().as_bytes())?;
     let mut sv: libc::statvfs = unsafe { std::mem::zeroed() };
     if unsafe { libc::statvfs(cpath.as_ptr(), &mut sv) } != 0 {
         return Err(io::Error::last_os_error());
@@ -1016,8 +1049,9 @@ pub fn statvfs_available_bytes(path: &Path) -> io::Result<i64> {
 
 #[cfg(target_os = "linux")]
 pub fn tune_bdi_params(mountpoint: &Path, readahead_kb: u64, max_ratio: u32) {
+    use std::os::unix::ffi::OsStrExt;
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    let Ok(p) = CString::new(mountpoint.to_string_lossy().as_bytes()) else {
+    let Ok(p) = CString::new(mountpoint.as_os_str().as_bytes()) else {
         return;
     };
     if unsafe { libc::stat(p.as_ptr(), &mut st) } != 0 {
@@ -1108,18 +1142,23 @@ pub fn pwritev_at(fd: RawFd, iovs: &[libc::iovec], offset: i64) -> Result<usize,
     if iovs.is_empty() {
         return Ok(0);
     }
-    let ret = unsafe {
-        libc::pwritev(
-            fd,
-            iovs.as_ptr(),
-            iovs.len() as libc::c_int,
-            offset as libc::off_t,
-        )
-    };
-    if ret >= 0 {
-        Ok(ret as usize)
-    } else {
-        Err(last_errno())
+    loop {
+        let ret = unsafe {
+            libc::pwritev(
+                fd,
+                iovs.as_ptr(),
+                iovs.len() as libc::c_int,
+                offset as libc::off_t,
+            )
+        };
+        if ret >= 0 {
+            return Ok(ret as usize);
+        }
+        let err = last_errno();
+        if err == libc::EINTR {
+            continue;
+        }
+        return Err(err);
     }
 }
 
@@ -1143,11 +1182,11 @@ pub fn pwritev_at(fd: RawFd, iovs: &[libc::iovec], offset: i64) -> Result<usize,
                 )
             };
             if n < 0 {
-                return if total > 0 {
-                    Ok(total)
-                } else {
-                    Err(last_errno())
-                };
+                let err = last_errno();
+                if err == libc::EINTR {
+                    continue;
+                }
+                return if total > 0 { Ok(total) } else { Err(err) };
             }
             if n == 0 {
                 return Ok(total);
@@ -1201,7 +1240,8 @@ pub fn send_fds(sock: RawFd, payload: &[u8], fds: &[RawFd]) -> io::Result<()> {
         iov_len: payload.len(),
     };
     let cmsg_space = unsafe { libc::CMSG_SPACE((std::mem::size_of_val(fds)) as u32) as usize };
-    let mut cbuf = vec![0u8; cmsg_space];
+    // 8-byte aligned control buffer (avoids unaligned libc::cmsghdr UB!)
+    let mut cbuf = vec![0u64; cmsg_space.div_ceil(std::mem::size_of::<u64>())];
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = &iov as *const libc::iovec as *mut libc::iovec;
     msg.msg_iovlen = 1;
@@ -1210,6 +1250,12 @@ pub fn send_fds(sock: RawFd, payload: &[u8], fds: &[RawFd]) -> io::Result<()> {
         msg.msg_controllen = cmsg_space as _;
         unsafe {
             let cmsg = libc::CMSG_FIRSTHDR(&msg);
+            if cmsg.is_null() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "CMSG_FIRSTHDR returned null",
+                ));
+            }
             (*cmsg).cmsg_level = libc::SOL_SOCKET;
             (*cmsg).cmsg_type = libc::SCM_RIGHTS;
             (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of_val(fds) as u32) as _;
@@ -1220,7 +1266,13 @@ pub fn send_fds(sock: RawFd, payload: &[u8], fds: &[RawFd]) -> io::Result<()> {
             );
         }
     }
-    let n = unsafe { libc::sendmsg(sock, &msg, libc::MSG_NOSIGNAL) };
+    let n = loop {
+        let r = unsafe { libc::sendmsg(sock, &msg, libc::MSG_NOSIGNAL) };
+        if r < 0 && last_errno() == libc::EINTR {
+            continue;
+        }
+        break r;
+    };
     if n < 0 {
         Err(io::Error::last_os_error())
     } else if (n as usize) != payload.len() {
@@ -1247,14 +1299,21 @@ pub fn recv_fds(sock: RawFd, max_fds: usize) -> io::Result<(Vec<u8>, Vec<RawFd>)
     };
     let cmsg_space =
         unsafe { libc::CMSG_SPACE((max_fds * std::mem::size_of::<RawFd>()) as u32) as usize };
-    let mut cbuf = vec![0u8; cmsg_space];
+    // 8-byte aligned control buffer (avoids unaligned libc::cmsghdr UB!)
+    let mut cbuf = vec![0u64; cmsg_space.div_ceil(std::mem::size_of::<u64>())];
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
     msg.msg_control = cbuf.as_mut_ptr() as *mut libc::c_void;
     msg.msg_controllen = cmsg_space as _;
 
-    let n = unsafe { libc::recvmsg(sock, &mut msg, libc::MSG_CMSG_CLOEXEC) };
+    let n = loop {
+        let r = unsafe { libc::recvmsg(sock, &mut msg, libc::MSG_CMSG_CLOEXEC) };
+        if r < 0 && last_errno() == libc::EINTR {
+            continue;
+        }
+        break r;
+    };
     if n < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -1268,7 +1327,7 @@ pub fn recv_fds(sock: RawFd, max_fds: usize) -> io::Result<(Vec<u8>, Vec<RawFd>)
                 let count = len / std::mem::size_of::<RawFd>();
                 let ptr = libc::CMSG_DATA(cmsg) as *const RawFd;
                 for i in 0..count {
-                    fds.push(*ptr.add(i));
+                    fds.push(std::ptr::read_unaligned(ptr.add(i)));
                 }
             }
             cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
@@ -1310,7 +1369,17 @@ pub fn memfd_write(name: &str, data: &[u8]) -> io::Result<OwnedFd> {
             )
         };
         if n < 0 {
-            return Err(io::Error::last_os_error());
+            let e = last_errno();
+            if e == libc::EINTR {
+                continue;
+            }
+            return Err(io::Error::from_raw_os_error(e));
+        }
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "zero-byte write to memfd",
+            ));
         }
         off += n as usize;
     }

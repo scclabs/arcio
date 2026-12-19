@@ -40,6 +40,7 @@ struct DirPrefetchBatch {
     names: Vec<CString>,
     next_idx: AtomicUsize,
     user_hits: Arc<AtomicUsize>,
+    last_hit_ms: Arc<AtomicU64>,
     done: AtomicBool,
 }
 
@@ -52,6 +53,7 @@ impl DirPrefetchBatch {
 }
 
 struct GlobalPrefetchPool {
+    origin: std::time::Instant,
     active_batches: Mutex<Vec<Arc<DirPrefetchBatch>>>,
     cv: Condvar,
 }
@@ -62,6 +64,7 @@ impl GlobalPrefetchPool {
     fn get() -> &'static Arc<GlobalPrefetchPool> {
         PREFETCH_POOL.get_or_init(|| {
             let pool = Arc::new(Self {
+                origin: std::time::Instant::now(),
                 active_batches: Mutex::new(Vec::with_capacity(16)),
                 cv: Condvar::new(),
             });
@@ -76,24 +79,57 @@ impl GlobalPrefetchPool {
         })
     }
 
-    fn register_batch(&self, batch: Arc<DirPrefetchBatch>) {
+    #[inline]
+    fn now_ms(&self) -> u64 {
+        self.origin.elapsed().as_millis() as u64
+    }
+
+    fn prune_locked(batches: &mut Vec<Arc<DirPrefetchBatch>>, now_ms: u64) {
+        batches.retain(|b| {
+            if b.done.load(Ordering::Acquire) {
+                return false;
+            }
+            let last = b.last_hit_ms.load(Ordering::Acquire);
+            if now_ms.saturating_sub(last) > PREFETCH_WINDOW_MS {
+                b.done.store(true, Ordering::Release);
+                return false;
+            }
+            true
+        });
+    }
+
+    fn register_batch(&self, batch: Arc<DirPrefetchBatch>) -> bool {
+        let now_ms = self.now_ms();
+        batch.last_hit_ms.store(now_ms, Ordering::Release);
         let mut g = self.active_batches.lock();
-        g.retain(|b| !b.done.load(Ordering::Acquire));
-        if g.len() < 32 {
-            g.push(batch);
+        Self::prune_locked(&mut g, now_ms);
+        if g.len() >= 32 {
+            // Evict the stalest batch so partially-read directories never permanently exhaust slots or leak FDs
+            if let Some((stale_idx, _)) = g
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, b)| b.last_hit_ms.load(Ordering::Acquire))
+            {
+                let old = g.swap_remove(stale_idx);
+                old.done.store(true, Ordering::Release);
+            }
         }
-        drop(g);
+        g.push(batch);
         self.cv.notify_all();
+        true
     }
 
     fn nudge(&self) {
+        let _g = self.active_batches.lock();
         self.cv.notify_all();
     }
 
-    fn try_claim_item(&self) -> Option<(Arc<OwnedFd>, CString)> {
-        let mut g = self.active_batches.lock();
-        g.retain(|b| !b.done.load(Ordering::Acquire));
-        for b in g.iter() {
+    fn claim_locked(
+        batches: &mut Vec<Arc<DirPrefetchBatch>>,
+        now_ms: u64,
+    ) -> Option<(Arc<OwnedFd>, CString)> {
+        Self::prune_locked(batches, now_ms);
+        for b in batches.iter() {
             let total = b.names.len();
             let limit = b.allowed_limit();
             loop {
@@ -122,19 +158,31 @@ impl GlobalPrefetchPool {
     fn worker_loop(&self) {
         let mut scratch = vec![0u8; MAX_SMALL_PREFETCH_BYTES];
         loop {
-            let item = if let Some(it) = self.try_claim_item() {
-                it
-            } else {
+            // Claim and Condvar wait under the SAME MutexGuard (eliminates lost-wakeup race!)
+            let item = {
                 let mut g = self.active_batches.lock();
-                self.cv.wait(&mut g);
-                continue;
+                loop {
+                    let now_ms = self.now_ms();
+                    if let Some(it) = Self::claim_locked(&mut g, now_ms) {
+                        break it;
+                    }
+                    if g.is_empty() {
+                        self.cv.wait(&mut g);
+                    } else {
+                        // Wake periodically to expire idle batches and release their directory FDs
+                        let _ = self
+                            .cv
+                            .wait_for(&mut g, std::time::Duration::from_millis(2000));
+                    }
+                }
             };
 
             let (dir_opath, cname) = item;
+            // O_NONBLOCK prevents hanging forever if a FIFO is encountered (DT_UNKNOWN or raced rename)
             let Ok(fd) = sys::openat2_no_symlinks_owned(
                 dir_opath.as_raw_fd(),
                 &cname,
-                (libc::O_RDONLY | libc::O_CLOEXEC) as u64,
+                (libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC) as u64,
                 0,
             ) else {
                 continue;
@@ -163,6 +211,7 @@ impl GlobalPrefetchPool {
 struct DirHitState {
     window_start_ms: AtomicU64,
     hits: Arc<AtomicUsize>,
+    last_hit_ms: Arc<AtomicU64>,
     last_prefetched_ms: AtomicU64,
     active_batch: Mutex<Option<Arc<DirPrefetchBatch>>>,
 }
@@ -206,13 +255,14 @@ impl HotDirPrefetcher {
             self.dirs.clear();
         }
 
-        let (should_spawn, hits_arc, should_nudge) = {
+        let (should_spawn, hits_arc, last_hit_arc, should_nudge) = {
             let entry = self
                 .dirs
                 .entry((parent_dev, parent_ino))
                 .or_insert_with(|| DirHitState {
                     window_start_ms: AtomicU64::new(now_ms),
                     hits: Arc::new(AtomicUsize::new(0)),
+                    last_hit_ms: Arc::new(AtomicU64::new(0)),
                     last_prefetched_ms: AtomicU64::new(0),
                     active_batch: Mutex::new(None),
                 });
@@ -228,9 +278,14 @@ impl HotDirPrefetcher {
             if !active_unfinished && now_ms.saturating_sub(win_ms) > PREFETCH_WINDOW_MS {
                 entry.window_start_ms.store(now_ms, Ordering::Relaxed);
                 entry.hits.store(1, Ordering::Relaxed);
-                (false, entry.hits.clone(), false)
+                (false, entry.hits.clone(), entry.last_hit_ms.clone(), false)
             } else {
                 let h = entry.hits.fetch_add(1, Ordering::Relaxed) + 1;
+                if active_unfinished {
+                    entry
+                        .last_hit_ms
+                        .store(GlobalPrefetchPool::get().now_ms(), Ordering::Release);
+                }
                 let nudge = active_unfinished && (h & 7) == 0;
                 let spawn = if h >= PREFETCH_TRIGGER_HITS && !active_unfinished {
                     let prev_ms = entry.last_prefetched_ms.load(Ordering::Acquire);
@@ -250,7 +305,7 @@ impl HotDirPrefetcher {
                 } else {
                     false
                 };
-                (spawn, entry.hits.clone(), nudge)
+                (spawn, entry.hits.clone(), entry.last_hit_ms.clone(), nudge)
             }
         };
 
@@ -267,11 +322,12 @@ impl HotDirPrefetcher {
                 .name("arcio-pf-scan".into())
                 .stack_size(256 * 1024)
                 .spawn(move || {
-                    if let Some(batch) = build_dir_batch(dir_fd, hits_arc) {
-                        if let Some(ent) = dirs_c.get(&key) {
-                            *ent.active_batch.lock() = Some(batch.clone());
+                    if let Some(batch) = build_dir_batch(dir_fd, hits_arc, last_hit_arc) {
+                        if GlobalPrefetchPool::get().register_batch(batch.clone()) {
+                            if let Some(ent) = dirs_c.get(&key) {
+                                *ent.active_batch.lock() = Some(batch);
+                            }
                         }
-                        GlobalPrefetchPool::get().register_batch(batch);
                     }
                 });
         }
@@ -281,6 +337,7 @@ impl HotDirPrefetcher {
 fn build_dir_batch(
     dir_opath: Arc<OwnedFd>,
     user_hits: Arc<AtomicUsize>,
+    last_hit_ms: Arc<AtomicU64>,
 ) -> Option<Arc<DirPrefetchBatch>> {
     let mut stream = DirStream::open_from_opath(dir_opath.as_raw_fd()).ok()?;
     let mut raw_names: Vec<Vec<u8>> = Vec::with_capacity(512);
@@ -316,6 +373,7 @@ fn build_dir_batch(
         names,
         next_idx: AtomicUsize::new(16),
         user_hits,
+        last_hit_ms,
         done: AtomicBool::new(false),
     }))
 }

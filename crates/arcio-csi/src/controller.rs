@@ -7,7 +7,10 @@ use crate::csi_proto::controller_server::{Controller, ControllerServer};
 use crate::csi_proto::identity_server::{Identity, IdentityServer};
 use crate::csi_proto::*;
 use crate::metrics::{render_controller_metrics, VolumeLimitInfo};
-use crate::tiering::{run_controller_blob_gc, run_controller_vol_trash_reaper};
+use crate::tiering::{
+    is_storage_id_shared, release_volume_stub_refs, run_controller_blob_gc_with_grace,
+    run_controller_vol_trash_reaper,
+};
 use crate::{DRIVER_NAME, DRIVER_VERSION};
 use anyhow::Result;
 use arcio_common::slot::read_node_slot_frame;
@@ -17,6 +20,7 @@ use arcio_common::{
 };
 use arcio_fuse::sys;
 use arcio_s3::S3Client;
+use axum::http::StatusCode;
 use axum::routing::get;
 use axum::Router;
 use dashmap::DashMap;
@@ -24,7 +28,7 @@ use k8s_openapi::api::coordination::v1::Lease;
 use k8s_openapi::api::core::v1::{PersistentVolume, PersistentVolumeClaim};
 use kube::api::{Api, ListParams, PostParams};
 use parking_lot::{Mutex, RwLock};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -37,15 +41,16 @@ const MAX_SLICE_BYTES: i64 = 256 * 1024 * 1024;
 const MAX_SLICE_INODES: i64 = 10_000;
 const LEASE_TTL_MS: u64 = 10_000;
 const TIERING_OWNER_TTL_MS: u64 = 45_000;
+const BLOB_GC_GRACE_SECS: u64 = 120;
 
-/// Constant-time token comparison to avoid timing side channels.
+/// Constant-time token comparison without length-based early return to avoid timing side channels.
 pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
+    let max_len = a.len().max(b.len());
+    let mut diff: usize = a.len() ^ b.len();
+    for i in 0..max_len {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= (x ^ y) as usize;
     }
     diff == 0
 }
@@ -71,7 +76,8 @@ pub struct TierOwnerEntry {
 struct LeaseGrant {
     bytes: i64,
     inodes: i64,
-    granted_at_ms: u64,
+    bytes_granted_at_ms: u64,
+    inodes_granted_at_ms: u64,
 }
 
 pub struct ControllerState {
@@ -82,12 +88,16 @@ pub struct ControllerState {
     pub summary: RwLock<ClusterSummary>,
     /// Map vol_id -> (namespace, pvc_name, logical_limit, flash_limit, inode_limit)
     pub volume_limits: RwLock<HashMap<String, VolumeLimitInfo>>,
-    /// Serializes concurrent AllocateQuotaSlice checks/updates so RWX nodes cannot over-allocate
+    /// Serializes concurrent AllocateQuotaSlice & summary updates so RWX nodes cannot over-allocate
     lease_alloc_lock: Mutex<()>,
     /// Per-(vol_id, node_id) time-bounded quota slice grants for RWX >= 95% tightening zone
     leased_slices: DashMap<(String, String), LeaseGrant>,
     /// Single Tiering Owner map: vol_id -> TierOwnerEntry
     pub tier_owners: DashMap<String, TierOwnerEntry>,
+    /// Active mounts across ALL nodes: vol_id -> { node_id -> last_seen_ms }
+    pub active_mounts: DashMap<String, HashMap<String, u64>>,
+    /// Per-volume mutex serializing CreateVolume / DeleteVolume / ExpandVolume
+    vol_op_locks: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
 }
 
 impl ControllerState {
@@ -109,7 +119,16 @@ impl ControllerState {
             lease_alloc_lock: Mutex::new(()),
             leased_slices: DashMap::new(),
             tier_owners: DashMap::new(),
+            active_mounts: DashMap::new(),
+            vol_op_locks: DashMap::new(),
         })
+    }
+
+    fn vol_lock(&self, vol_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.vol_op_locks
+            .entry(vol_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 
     fn verify_internal_auth<T>(&self, req: &Request<T>) -> Result<(), Status> {
@@ -162,22 +181,19 @@ impl ControllerState {
             }
         }
 
-        // Load baseline.slot created by `arcctl quota-reconcile` (carries authoritative baseline_epoch)
+        // Load baseline.slot created by `arcctl quota-reconcile` (skip deleted/unknown volumes)
         let base_path = self.paths.baseline_slot_path();
         if base_path.exists() {
             if let Ok(base_sum) = ClusterSummary::read(&base_path) {
                 for (k, v) in base_sum.volumes {
-                    let e = vol_map.entry(k).or_insert_with(|| PvcSummaryEntry {
-                        vol_uuid: v.vol_uuid,
-                        vol_id: v.vol_id.clone(),
-                        ..Default::default()
-                    });
-                    e.baseline_epoch = v.baseline_epoch;
-                    e.logical_used = e.logical_used.saturating_add(v.logical_used);
-                    e.flash_used = e.flash_used.saturating_add(v.flash_used);
-                    e.s3_used = e.s3_used.saturating_add(v.s3_used);
-                    e.trash_used = e.trash_used.saturating_add(v.trash_used);
-                    e.inodes_used = e.inodes_used.saturating_add(v.inodes_used);
+                    if let Some(e) = vol_map.get_mut(&k) {
+                        e.baseline_epoch = v.baseline_epoch;
+                        e.logical_used = e.logical_used.saturating_add(v.logical_used);
+                        e.flash_used = e.flash_used.saturating_add(v.flash_used);
+                        e.s3_used = e.s3_used.saturating_add(v.s3_used);
+                        e.trash_used = e.trash_used.saturating_add(v.trash_used);
+                        e.inodes_used = e.inodes_used.saturating_add(v.inodes_used);
+                    }
                 }
             }
         }
@@ -188,29 +204,25 @@ impl ControllerState {
         if let Ok(rd) = std::fs::read_dir(&stats_dir) {
             for ent in rd.flatten() {
                 let fname = ent.file_name().to_string_lossy().to_string();
-                if !fname.starts_with("node_") || !fname.ends_with(".slot") {
+                let Some(node) = fname
+                    .strip_prefix("node_")
+                    .and_then(|s| s.strip_suffix(".slot"))
+                    .filter(|s| !s.is_empty())
+                else {
                     continue;
-                }
+                };
                 if let Ok((hdr, deltas)) = read_node_slot_frame(&ent.path()) {
-                    let node = fname
-                        .trim_start_matches("node_")
-                        .trim_end_matches(".slot")
-                        .to_string();
+                    let node = node.to_string();
                     node_seqs.insert(node.clone(), hdr.seq_no);
                     if now_ms.saturating_sub(hdr.timestamp_ms) < 30_000 {
                         active_nodes.push(node);
                     }
                     for d in deltas {
                         let key = hex::encode(d.vol_uuid);
-                        let vol_id = uuid_to_vol_id
-                            .get(&key)
-                            .cloned()
-                            .unwrap_or_else(|| key.clone());
-                        let e = vol_map.entry(key).or_insert_with(|| PvcSummaryEntry {
-                            vol_uuid: d.vol_uuid,
-                            vol_id,
-                            ..Default::default()
-                        });
+                        // Skip deltas for deleted/unknown volumes so metrics and summary never accumulate zombies
+                        let Some(e) = vol_map.get_mut(&key) else {
+                            continue;
+                        };
                         // Only fold deltas matching the current reconciled baseline_epoch (fixes ROB-03 2x count)
                         if d.baseline_epoch == e.baseline_epoch {
                             e.logical_used = e.logical_used.saturating_add(d.logical_delta);
@@ -249,13 +261,24 @@ impl ControllerState {
             volumes: vol_map,
         };
         summary.write_atomic(&self.paths.cluster_summary_path())?;
-        *self.summary.write() = summary;
+        {
+            let _alloc_guard = self.lease_alloc_lock.lock();
+            *self.summary.write() = summary;
 
-        // Expire only aged quota slice leases (10s TTL) & stale tiering owners (fixes RACE-10 & ROB-09)
-        self.leased_slices
-            .retain(|_, g| now_ms.saturating_sub(g.granted_at_ms) < LEASE_TTL_MS);
+            // Expire only aged quota slice leases (10s TTL) atomically with summary refresh
+            self.leased_slices.retain(|_, g| {
+                let b_live = g.bytes > 0 && now_ms.saturating_sub(g.bytes_granted_at_ms) < LEASE_TTL_MS;
+                let i_live =
+                    g.inodes > 0 && now_ms.saturating_sub(g.inodes_granted_at_ms) < LEASE_TTL_MS;
+                b_live || i_live
+            });
+        }
         self.tier_owners
             .retain(|_, t| now_ms.saturating_sub(t.last_seen_ms) < TIERING_OWNER_TTL_MS * 2);
+        self.active_mounts.retain(|_, nodes| {
+            nodes.retain(|_, ts| now_ms.saturating_sub(*ts) < TIERING_OWNER_TTL_MS * 2);
+            !nodes.is_empty()
+        });
         Ok(())
     }
 }
@@ -321,20 +344,48 @@ impl Controller for ArcioControllerSvc {
         request: Request<CreateVolumeRequest>,
     ) -> Result<Response<CreateVolumeResponse>, Status> {
         let req = request.into_inner();
+        if req.name.trim().is_empty() {
+            return Err(Status::invalid_argument("volume name must be non-empty"));
+        }
+        if req.volume_capabilities.is_empty() {
+            return Err(Status::invalid_argument(
+                "volume_capabilities must be non-empty",
+            ));
+        }
+        if req.volume_content_source.is_some() {
+            return Err(Status::invalid_argument(
+                "ArcIO CSI does not support volume_content_source cloning/snapshots",
+            ));
+        }
         // Reject unsupported BlockVolume capabilities early
         for cap in &req.volume_capabilities {
-            if matches!(cap.access_type, Some(volume_capability::AccessType::Block(_))) {
+            if !matches!(cap.access_type, Some(volume_capability::AccessType::Mount(_))) {
                 return Err(Status::invalid_argument(
                     "ArcIO CSI supports MountVolume only (BlockVolume unsupported)",
                 ));
             }
         }
-        let cap = req
-            .capacity_range
-            .as_ref()
-            .map(|c| c.required_bytes)
-            .filter(|&b| b > 0)
-            .unwrap_or(10 * 1024 * 1024 * 1024);
+        let cap = if let Some(ref cr) = req.capacity_range {
+            if cr.required_bytes < 0 || cr.limit_bytes < 0 {
+                return Err(Status::invalid_argument(
+                    "capacity_range bytes must be non-negative",
+                ));
+            }
+            if cr.limit_bytes > 0 && cr.required_bytes > cr.limit_bytes {
+                return Err(Status::invalid_argument(
+                    "capacity_range required_bytes exceeds limit_bytes",
+                ));
+            }
+            if cr.required_bytes > 0 {
+                cr.required_bytes
+            } else if cr.limit_bytes > 0 {
+                cr.limit_bytes.min(10 * 1024 * 1024 * 1024)
+            } else {
+                10 * 1024 * 1024 * 1024
+            }
+        } else {
+            10 * 1024 * 1024 * 1024
+        };
 
         let ns = req
             .parameters
@@ -373,6 +424,9 @@ impl Controller for ArcioControllerSvc {
             .map(|s| s.prefix().to_string())
             .unwrap_or_default();
 
+        let vlock = self.state.vol_lock(&vol_id);
+        let _vguard = vlock.lock().await;
+
         let paths = self.state.paths.clone();
         let vid_c = vol_id.clone();
         let ns_c = ns.clone();
@@ -393,18 +447,22 @@ impl Controller for ArcioControllerSvc {
                 .volume_meta_path(&vid_c)
                 .map_err(|e| Status::invalid_argument(e.to_string()))?;
 
-            // Guard against cross-PVC pathPattern collision (SEC-08)
+            // Guard against cross-PVC pathPattern collision (SEC-08); fail closed on corrupt .meta.json
             if meta_path.exists() {
-                if let Ok(existing) = VolumeMeta::load(&meta_path) {
-                    if existing.namespace != ns_c
-                        || existing.pvc_name != pvc_c
-                        || existing.pv_name != pv_c
-                    {
-                        return Err(Status::already_exists(format!(
-                            "volume path '{}' already owned by {}/{} ({})",
-                            vid_c, existing.namespace, existing.pvc_name, existing.pv_name
-                        )));
-                    }
+                let existing = VolumeMeta::load(&meta_path).map_err(|e| {
+                    Status::internal(format!(
+                        "existing volume '{}' has unreadable .meta.json: {}",
+                        vid_c, e
+                    ))
+                })?;
+                if existing.namespace != ns_c
+                    || existing.pvc_name != pvc_c
+                    || existing.pv_name != pv_c
+                {
+                    return Err(Status::already_exists(format!(
+                        "volume path '{}' already owned by {}/{} ({})",
+                        vid_c, existing.namespace, existing.pvc_name, existing.pv_name
+                    )));
                 }
             }
 
@@ -456,9 +514,24 @@ impl Controller for ArcioControllerSvc {
         validate_vol_id(&vol_id)
             .map_err(|e| Status::invalid_argument(format!("invalid volume_id: {}", e)))?;
 
-        // Refuse deletion while an active node still holds a recent mount heartbeat
+        let vlock = self.state.vol_lock(&vol_id);
+        let _vguard = vlock.lock().await;
+
+        let now = now_millis();
+        // Refuse deletion while ANY node still holds a recent mount heartbeat
+        if let Some(nodes) = self.state.active_mounts.get(&vol_id) {
+            if let Some((node_id, _)) = nodes
+                .iter()
+                .find(|(_, ts)| now.saturating_sub(**ts) < TIERING_OWNER_TTL_MS)
+            {
+                return Err(Status::failed_precondition(format!(
+                    "volume '{}' is still actively mounted on node '{}'",
+                    vol_id, node_id
+                )));
+            }
+        }
         if let Some(owner) = self.state.tier_owners.get(&vol_id) {
-            if now_millis().saturating_sub(owner.last_seen_ms) < TIERING_OWNER_TTL_MS {
+            if now.saturating_sub(owner.last_seen_ms) < TIERING_OWNER_TTL_MS {
                 return Err(Status::failed_precondition(format!(
                     "volume '{}' is still actively mounted on node '{}'",
                     vol_id, owner.node_id
@@ -468,22 +541,27 @@ impl Controller for ArcioControllerSvc {
 
         let paths = self.state.paths.clone();
         let vid_c = vol_id.clone();
-        let (exists, retain_days) = tokio::task::spawn_blocking(move || -> Result<(bool, u64), Status> {
-            let vol_root = paths
-                .volume_root(&vid_c)
-                .map_err(|e| Status::invalid_argument(e.to_string()))?;
-            if !vol_root.exists() {
-                return Ok((false, 0));
-            }
-            let meta_path = paths
-                .volume_meta_path(&vid_c)
-                .map_err(|e| Status::invalid_argument(e.to_string()))?;
-            let meta = VolumeMeta::load(&meta_path).ok();
-            let retain = meta.as_ref().map(|m| m.vol_trash_days).unwrap_or(7);
-            Ok((true, retain))
-        })
-        .await
-        .map_err(|e| Status::internal(format!("join error: {}", e)))??;
+        let (exists, retain_days, storage_id) =
+            tokio::task::spawn_blocking(move || -> Result<(bool, u64, String), Status> {
+                let vol_root = paths
+                    .volume_root(&vid_c)
+                    .map_err(|e| Status::invalid_argument(e.to_string()))?;
+                if !vol_root.exists() {
+                    return Ok((false, 0, vid_c));
+                }
+                let meta_path = paths
+                    .volume_meta_path(&vid_c)
+                    .map_err(|e| Status::invalid_argument(e.to_string()))?;
+                let meta = VolumeMeta::load(&meta_path).ok();
+                let retain = meta.as_ref().map(|m| m.vol_trash_days).unwrap_or(7);
+                let sid = meta
+                    .as_ref()
+                    .map(|m| m.storage_id().to_string())
+                    .unwrap_or_else(|| vid_c.clone());
+                Ok((true, retain, sid))
+            })
+            .await
+            .map_err(|e| Status::internal(format!("join error: {}", e)))??;
 
         if !exists {
             return Ok(Response::new(DeleteVolumeResponse {}));
@@ -492,7 +570,7 @@ impl Controller for ArcioControllerSvc {
         if retain_days > 0 {
             let paths = self.state.paths.clone();
             let vid_c = vol_id.clone();
-            let dst = tokio::task::spawn_blocking(move || -> Result<PathBuf, Status> {
+            let dst = tokio::task::spawn_blocking(move || -> Result<Option<PathBuf>, Status> {
                 let vol_root = paths
                     .volume_root(&vid_c)
                     .map_err(|e| Status::invalid_argument(e.to_string()))?;
@@ -501,43 +579,69 @@ impl Controller for ArcioControllerSvc {
                 let dst = paths
                     .vol_trash_dir()
                     .join(format!("{}_{}_{}", vid_c, now_secs(), suffix));
-                std::fs::rename(&vol_root, &dst)
-                    .map_err(|e| Status::internal(format!("rename to .vol_trash failed: {}", e)))?;
-                Ok(dst)
+                match std::fs::rename(&vol_root, &dst) {
+                    Ok(()) => Ok(Some(dst)),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                    Err(e) => Err(Status::internal(format!(
+                        "rename to .vol_trash failed: {}",
+                        e
+                    ))),
+                }
             })
             .await
             .map_err(|e| Status::internal(format!("join error: {}", e)))??;
-            tracing::info!(
-                vol_id = %vol_id,
-                dst = %dst.display(),
-                retain_days,
-                "CSI DeleteVolume moved PVC to .vol_trash"
-            );
+            if let Some(dst) = dst {
+                tracing::info!(
+                    vol_id = %vol_id,
+                    dst = %dst.display(),
+                    retain_days,
+                    "CSI DeleteVolume moved PVC to .vol_trash"
+                );
+            }
         } else {
-            // Propagate S3 deletion errors instead of silently orphaning cloud objects
-            if let Some(ref s3) = self.state.s3 {
-                s3.delete_volume_prefix(&vol_id)
-                    .await
-                    .map_err(|e| Status::internal(format!("S3 prefix deletion failed: {}", e)))?;
+            let p_chk = self.state.paths.clone();
+            let sid_chk = storage_id.clone();
+            let vid_chk = vol_id.clone();
+            let shared = tokio::task::spawn_blocking(move || {
+                is_storage_id_shared(&p_chk, &sid_chk, Some(&vid_chk), None)
+            })
+            .await
+            .map_err(|e| Status::internal(format!("join error: {}", e)))?;
+
+            if !shared {
+                // Propagate S3 deletion errors instead of silently orphaning cloud objects
+                if let Some(ref s3) = self.state.s3 {
+                    s3.delete_volume_prefix(&storage_id)
+                        .await
+                        .map_err(|e| Status::internal(format!("S3 prefix deletion failed: {}", e)))?;
+                }
             }
             let paths = self.state.paths.clone();
             let vid_c = vol_id.clone();
+            let sid_c = storage_id.clone();
             tokio::task::spawn_blocking(move || -> Result<(), Status> {
-                if let Ok(bdir) = paths.volume_blobs_dir(&vid_c) {
-                    let _ = std::fs::remove_dir_all(bdir);
-                }
                 let vol_root = paths
                     .volume_root(&vid_c)
                     .map_err(|e| Status::invalid_argument(e.to_string()))?;
-                std::fs::remove_dir_all(&vol_root)
-                    .map_err(|e| Status::internal(format!("remove_dir_all failed: {}", e)))?;
-                Ok(())
+                if shared {
+                    if vol_root.exists() {
+                        release_volume_stub_refs(&paths, &sid_c, &vol_root);
+                    }
+                } else if let Ok(bdir) = paths.volume_blobs_dir(&sid_c) {
+                    let _ = std::fs::remove_dir_all(bdir);
+                }
+                match std::fs::remove_dir_all(&vol_root) {
+                    Ok(()) => Ok(()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(e) => Err(Status::internal(format!("remove_dir_all failed: {}", e))),
+                }
             })
             .await
             .map_err(|e| Status::internal(format!("join error: {}", e)))??;
-            tracing::info!(vol_id = %vol_id, "CSI DeleteVolume permanently removed PVC");
+            tracing::info!(vol_id = %vol_id, storage_id = %storage_id, shared, "CSI DeleteVolume permanently removed PVC");
         }
         self.state.tier_owners.remove(&vol_id);
+        self.state.active_mounts.remove(&vol_id);
         Ok(Response::new(DeleteVolumeResponse {}))
     }
 
@@ -564,7 +668,17 @@ impl Controller for ArcioControllerSvc {
         let req = request.into_inner();
         validate_vol_id(&req.volume_id)
             .map_err(|e| Status::invalid_argument(format!("invalid volume_id: {}", e)))?;
-        if !self.state.volume_exists(&req.volume_id) {
+        if req.volume_capabilities.is_empty() {
+            return Err(Status::invalid_argument(
+                "volume_capabilities must be non-empty",
+            ));
+        }
+        let st = self.state.clone();
+        let vid = req.volume_id.clone();
+        let exists = tokio::task::spawn_blocking(move || st.volume_exists(&vid))
+            .await
+            .map_err(|e| Status::internal(format!("join error: {}", e)))?;
+        if !exists {
             return Err(Status::not_found("volume not found"));
         }
         for cap in &req.volume_capabilities {
@@ -634,9 +748,44 @@ impl Controller for ArcioControllerSvc {
         let req = request.into_inner();
         validate_vol_id(&req.volume_id)
             .map_err(|e| Status::invalid_argument(format!("invalid volume_id: {}", e)))?;
-        let cap = req.capacity_range.map(|c| c.required_bytes).unwrap_or(0);
-        if cap <= 0 {
+        let Some(cr) = req.capacity_range else {
+            return Err(Status::invalid_argument("capacity_range is required"));
+        };
+        if cr.required_bytes <= 0 || cr.limit_bytes < 0 {
             return Err(Status::invalid_argument("required_bytes must be positive"));
+        }
+        if cr.limit_bytes > 0 && cr.required_bytes > cr.limit_bytes {
+            return Err(Status::out_of_range(
+                "required_bytes exceeds limit_bytes",
+            ));
+        }
+
+        let vlock = self.state.vol_lock(&req.volume_id);
+        let _vguard = vlock.lock().await;
+
+        let st = self.state.clone();
+        let vid = req.volume_id.clone();
+        let exists = tokio::task::spawn_blocking(move || st.volume_exists(&vid))
+            .await
+            .map_err(|e| Status::internal(format!("join error: {}", e)))?;
+        if !exists {
+            return Err(Status::not_found(format!(
+                "volume '{}' not found",
+                req.volume_id
+            )));
+        }
+
+        let mut cap = cr.required_bytes;
+        {
+            let mut lims = self.state.volume_limits.write();
+            if let Some(entry) = lims.get_mut(&req.volume_id) {
+                if entry.2 > cap {
+                    // CSI spec: expansion is idempotent when existing capacity already satisfies required_bytes
+                    cap = entry.2;
+                } else {
+                    entry.2 = cap;
+                }
+            }
         }
         tracing::info!(
             vol_id = %req.volume_id,
@@ -695,26 +844,28 @@ impl ArcioInternal for ArcioInternalSvc {
                 }
             }
         };
-        let (cur_bytes, cur_inodes) = {
-            let sum = self.state.summary.read();
-            sum.volumes
-                .values()
-                .find(|v| v.vol_id == req.volume_id)
-                .map(|v| (v.logical_used, v.inodes_used))
-                .unwrap_or((0, 0))
-        };
-
         let (eff_bytes, eff_inodes, granted_bytes, granted_inodes) = {
             let _alloc_guard = self.state.lease_alloc_lock.lock();
             let now = now_millis();
+            let (cur_bytes, cur_inodes) = {
+                let sum = self.state.summary.read();
+                sum.volumes
+                    .values()
+                    .find(|v| v.vol_id == req.volume_id)
+                    .map(|v| (v.logical_used, v.inodes_used))
+                    .unwrap_or((0, 0))
+            };
             let mut leased_b = 0i64;
             let mut leased_i = 0i64;
             for entry in self.state.leased_slices.iter() {
-                if entry.key().0 == req.volume_id
-                    && now.saturating_sub(entry.value().granted_at_ms) < LEASE_TTL_MS
-                {
-                    leased_b = leased_b.saturating_add(entry.value().bytes);
-                    leased_i = leased_i.saturating_add(entry.value().inodes);
+                if entry.key().0 == req.volume_id {
+                    let g = entry.value();
+                    if g.bytes > 0 && now.saturating_sub(g.bytes_granted_at_ms) < LEASE_TTL_MS {
+                        leased_b = leased_b.saturating_add(g.bytes);
+                    }
+                    if g.inodes > 0 && now.saturating_sub(g.inodes_granted_at_ms) < LEASE_TTL_MS {
+                        leased_i = leased_i.saturating_add(g.inodes);
+                    }
                 }
             }
 
@@ -728,19 +879,30 @@ impl ArcioInternal for ArcioInternalSvc {
             let granted_bytes = capped_req_b.min(avail_bytes);
             let granted_inodes = capped_req_i.min(avail_inodes);
 
-            let key = (req.volume_id, req.node_id);
-            let mut slot = self.state.leased_slices.entry(key).or_insert(LeaseGrant {
-                bytes: 0,
-                inodes: 0,
-                granted_at_ms: now,
-            });
-            if now.saturating_sub(slot.granted_at_ms) >= LEASE_TTL_MS {
-                slot.bytes = 0;
-                slot.inodes = 0;
+            // Only update lease timestamps when positive quota was actually granted (prevents 0-grant livelock!)
+            if granted_bytes > 0 || granted_inodes > 0 {
+                let key = (req.volume_id, req.node_id);
+                let mut slot = self.state.leased_slices.entry(key).or_insert(LeaseGrant {
+                    bytes: 0,
+                    inodes: 0,
+                    bytes_granted_at_ms: 0,
+                    inodes_granted_at_ms: 0,
+                });
+                if now.saturating_sub(slot.bytes_granted_at_ms) >= LEASE_TTL_MS {
+                    slot.bytes = 0;
+                }
+                if now.saturating_sub(slot.inodes_granted_at_ms) >= LEASE_TTL_MS {
+                    slot.inodes = 0;
+                }
+                if granted_bytes > 0 {
+                    slot.bytes = slot.bytes.saturating_add(granted_bytes);
+                    slot.bytes_granted_at_ms = now;
+                }
+                if granted_inodes > 0 {
+                    slot.inodes = slot.inodes.saturating_add(granted_inodes);
+                    slot.inodes_granted_at_ms = now;
+                }
             }
-            slot.bytes = slot.bytes.saturating_add(granted_bytes);
-            slot.inodes = slot.inodes.saturating_add(granted_inodes);
-            slot.granted_at_ms = now;
             (eff_bytes, eff_inodes, granted_bytes, granted_inodes)
         };
 
@@ -771,30 +933,64 @@ impl ArcioInternal for ArcioInternalSvc {
             return Err(Status::invalid_argument("too many mounted_volume_ids"));
         }
         let now = now_millis();
-        let mut owned = Vec::new();
+        let node_id = req.node_id;
+        let candidates: Vec<String> = req
+            .mounted_volume_ids
+            .into_iter()
+            .filter(|v| validate_vol_id(v).is_ok())
+            .collect();
+        let st_check = self.state.clone();
+        let valid_vols: Vec<String> = tokio::task::spawn_blocking(move || {
+            candidates
+                .into_iter()
+                .filter(|v| st_check.volume_exists(v))
+                .collect()
+        })
+        .await
+        .map_err(|e| Status::internal(format!("join error: {}", e)))?;
 
-        for vol_id in req.mounted_volume_ids {
-            if validate_vol_id(&vol_id).is_err() || !self.state.volume_exists(&vol_id) {
-                continue;
+        let mounted_set: HashSet<String> = valid_vols.iter().cloned().collect();
+
+        // Release tiering ownership & active mount tracking for any volumes this node unmounted
+        self.state
+            .tier_owners
+            .retain(|vid, cur| cur.node_id != node_id || mounted_set.contains(vid));
+        self.state.active_mounts.retain(|vid, nodes| {
+            if !mounted_set.contains(vid) {
+                nodes.remove(&node_id);
             }
+            !nodes.is_empty()
+        });
+
+        let mut owned = Vec::new();
+        for vol_id in mounted_set {
+            // Record active mount heartbeat across ALL mounting nodes (protects RWX DeleteVolume)
+            self.state
+                .active_mounts
+                .entry(vol_id.clone())
+                .or_default()
+                .insert(node_id.clone(), now);
+
+            // Atomic entry-level check-and-claim eliminates dual-owner TOCTOU race
             let mut take = false;
-            if let Some(mut cur) = self.state.tier_owners.get_mut(&vol_id) {
-                if cur.node_id == req.node_id
-                    || now.saturating_sub(cur.last_seen_ms) > TIERING_OWNER_TTL_MS
-                {
-                    cur.node_id = req.node_id.clone();
-                    cur.last_seen_ms = now;
+            match self.state.tier_owners.entry(vol_id.clone()) {
+                dashmap::mapref::entry::Entry::Occupied(mut occ) => {
+                    let cur = occ.get_mut();
+                    if cur.node_id == node_id
+                        || now.saturating_sub(cur.last_seen_ms) > TIERING_OWNER_TTL_MS
+                    {
+                        cur.node_id = node_id.clone();
+                        cur.last_seen_ms = now;
+                        take = true;
+                    }
+                }
+                dashmap::mapref::entry::Entry::Vacant(vac) => {
+                    vac.insert(TierOwnerEntry {
+                        node_id: node_id.clone(),
+                        last_seen_ms: now,
+                    });
                     take = true;
                 }
-            } else {
-                self.state.tier_owners.insert(
-                    vol_id.clone(),
-                    TierOwnerEntry {
-                        node_id: req.node_id.clone(),
-                        last_seen_ms: now,
-                    },
-                );
-                take = true;
             }
             if take {
                 owned.push(vol_id);
@@ -827,35 +1023,54 @@ struct LeaseObserver {
 pub async fn run_controller(cfg: ControllerConfig) -> Result<()> {
     let paths = PoolPaths::new(&cfg.flash_root);
     paths.ensure_base_dirs()?;
+    if cfg.internal_token.as_deref().unwrap_or("").is_empty() {
+        tracing::warn!(
+            "ARCIO_INTERNAL_TOKEN is unset; controller internal gRPC endpoints are unauthenticated"
+        );
+    }
     let state = ControllerState::new(paths.clone(), cfg.s3.clone(), cfg.internal_token.clone());
 
-    // 1. K8s Lease leader election (optimistic CAS via resourceVersion + local monotonic clock)
+    let k8s_client = match kube::Client::try_default().await {
+        Ok(c) => Some(c),
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "running controller without K8s client; assuming standalone leader"
+            );
+            state.is_leader.store(true, Ordering::Release);
+            None
+        }
+    };
+
+    // 1a. K8s Lease leader election (dedicated task so slow PV/PVC lists never stall Lease renewal)
     let st_k8s = state.clone();
     let ns = cfg.namespace.clone();
     let pod = cfg.pod_name.clone();
+    let k8s_lease = k8s_client.clone();
     tokio::spawn(async move {
         let observer = Mutex::new(LeaseObserver::default());
-        let client = match kube::Client::try_default().await {
-            Ok(c) => Some(c),
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    "running controller without K8s client; assuming standalone leader"
-                );
-                st_k8s.is_leader.store(true, Ordering::Release);
-                None
-            }
-        };
         loop {
-            if let Some(ref c) = client {
+            if let Some(ref c) = k8s_lease {
                 let leader =
                     try_acquire_k8s_lease(c, &ns, "arcio-controller-leader", &pod, &observer).await;
                 st_k8s.is_leader.store(leader, Ordering::Release);
-                if leader {
-                    sync_pvc_limits_from_k8s(c, &st_k8s).await;
-                }
             }
             tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    });
+
+    // 1b. Independent PVC/PV quota limit sync loop (leader only)
+    let st_lim = state.clone();
+    let k8s_lim = k8s_client.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(5));
+        loop {
+            tick.tick().await;
+            if st_lim.is_leader.load(Ordering::Acquire) {
+                if let Some(ref c) = k8s_lim {
+                    sync_pvc_limits_from_k8s(c, &st_lim).await;
+                }
+            }
         }
     });
 
@@ -876,7 +1091,7 @@ pub async fn run_controller(cfg: ControllerConfig) -> Result<()> {
         }
     });
 
-    // 3. 60-second S3 Blob GC & `.vol_trash` Reaper loop (leader only)
+    // 3. 60-second S3 Blob GC (with 2-phase grace) & `.vol_trash` Reaper loop (leader only)
     let st_gc = state.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(60));
@@ -886,18 +1101,33 @@ pub async fn run_controller(cfg: ControllerConfig) -> Result<()> {
                 continue;
             }
             if let Some(ref s3) = st_gc.s3 {
-                let _ = run_controller_blob_gc(&st_gc.paths, s3).await;
+                let _ = run_controller_blob_gc_with_grace(&st_gc.paths, s3, BLOB_GC_GRACE_SECS).await;
             }
             let _ = run_controller_vol_trash_reaper(&st_gc.paths, st_gc.s3.as_deref()).await;
         }
     });
 
-    // 4. Prometheus & Healthz HTTP server
+    // 4. Prometheus, Healthz & Readiness HTTP server (bind synchronously so failures surface immediately)
     let st_http = state.clone();
-    let metrics_addr = cfg.metrics_addr.clone();
+    let st_ready = state.clone();
+    let metrics_listener = tokio::net::TcpListener::bind(&cfg.metrics_addr).await?;
+    tracing::info!(addr = %cfg.metrics_addr, "controller metrics server listening");
     tokio::spawn(async move {
         let app = Router::new()
             .route("/healthz", get(|| async { "ok\n" }))
+            .route(
+                "/readyz",
+                get(move || {
+                    let s = st_ready.clone();
+                    async move {
+                        if s.is_leader.load(Ordering::Acquire) {
+                            (StatusCode::OK, "ready\n")
+                        } else {
+                            (StatusCode::SERVICE_UNAVAILABLE, "standby\n")
+                        }
+                    }
+                }),
+            )
             .route(
                 "/metrics",
                 get(move || {
@@ -909,24 +1139,28 @@ pub async fn run_controller(cfg: ControllerConfig) -> Result<()> {
                     }
                 }),
             );
-        if let Ok(listener) = tokio::net::TcpListener::bind(&metrics_addr).await {
-            tracing::info!(addr = %metrics_addr, "controller metrics server listening");
-            let _ = axum::serve(listener, app).await;
+        if let Err(e) = axum::serve(metrics_listener, app).await {
+            tracing::error!(error = %e, "controller metrics server exited");
         }
     });
 
-    // 5. Internal gRPC server (authenticated AllocateQuotaSlice + ClaimTieringOwnership)
+    // 5. Internal gRPC server (bind synchronously so address conflicts fail fast)
     let st_int = state.clone();
     let internal_addr: std::net::SocketAddr = cfg.internal_addr.parse()?;
+    let int_listener = tokio::net::TcpListener::bind(internal_addr).await?;
+    let int_stream = tokio_stream::wrappers::TcpListenerStream::new(int_listener);
+    tracing::info!(addr = %internal_addr, "controller internal gRPC listening");
     tokio::spawn(async move {
-        tracing::info!(addr = %internal_addr, "controller internal gRPC listening");
-        let _ = tonic::transport::Server::builder()
+        if let Err(e) = tonic::transport::Server::builder()
             .add_service(ArcioInternalServer::new(ArcioInternalSvc { state: st_int }))
-            .serve(internal_addr)
-            .await;
+            .serve_with_incoming(int_stream)
+            .await
+        {
+            tracing::error!(error = %e, "controller internal gRPC server exited");
+        }
     });
 
-    // 6. CSI Unix Domain Socket gRPC server
+    // 6. CSI Unix Domain Socket gRPC server with graceful SIGTERM/SIGINT Lease release
     let sock_path = cfg.endpoint.strip_prefix("unix://").unwrap_or(&cfg.endpoint);
     if let Some(parent) = std::path::Path::new(sock_path).parent() {
         std::fs::create_dir_all(parent)?;
@@ -937,12 +1171,77 @@ pub async fn run_controller(cfg: ControllerConfig) -> Result<()> {
     let uds_stream = tokio_stream::wrappers::UnixListenerStream::new(uds);
     tracing::info!(endpoint = %cfg.endpoint, "ArcIO CSI Controller listening");
 
+    let st_sd = state.clone();
+    let k8s_sd = k8s_client.clone();
+    let ns_sd = cfg.namespace.clone();
+    let pod_sd = cfg.pod_name.clone();
     tonic::transport::Server::builder()
         .add_service(IdentityServer::new(ArcioIdentity))
         .add_service(ControllerServer::new(ArcioControllerSvc { state }))
-        .serve_with_incoming(uds_stream)
+        .serve_with_incoming_shutdown(uds_stream, async move {
+            wait_for_shutdown_signal().await;
+            tracing::info!("controller received shutdown signal; releasing leader Lease");
+            st_sd.is_leader.store(false, Ordering::Release);
+            if let Some(ref c) = k8s_sd {
+                release_k8s_lease(c, &ns_sd, "arcio-controller-leader", &pod_sd).await;
+            }
+        })
         .await?;
     Ok(())
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        let mut sigint = signal(SignalKind::interrupt()).ok();
+        tokio::select! {
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+            _ = async {
+                if let Some(ref mut s) = sigint {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+async fn release_k8s_lease(
+    client: &kube::Client,
+    namespace: &str,
+    lease_name: &str,
+    holder: &str,
+) {
+    let leases: Api<Lease> = Api::namespaced(client.clone(), namespace);
+    if let Ok(Some(mut lease)) = leases.get_opt(lease_name).await {
+        let is_ours = lease
+            .spec
+            .as_ref()
+            .and_then(|s| s.holder_identity.as_deref())
+            == Some(holder);
+        if is_ours {
+            if let Some(spec) = lease.spec.as_mut() {
+                spec.holder_identity = None;
+                spec.lease_duration_seconds = Some(1);
+            }
+            let _ = leases
+                .replace(lease_name, &PostParams::default(), &lease)
+                .await;
+        }
+    }
 }
 
 /// Safe K8s Lease leader election using optimistic concurrency (`create` / `replace` with `resourceVersion`)
@@ -1415,6 +1714,12 @@ mod tests {
         let err_coll = svc
             .create_volume(Request::new(CreateVolumeRequest {
                 name: "pv-b".into(),
+                volume_capabilities: vec![VolumeCapability {
+                    access_type: Some(volume_capability::AccessType::Mount(
+                        volume_capability::MountVolume::default(),
+                    )),
+                    access_mode: None,
+                }],
                 parameters: params_b,
                 ..Default::default()
             }))
@@ -1473,6 +1778,145 @@ mod tests {
             total_granted += j.await.unwrap();
         }
         assert_eq!(total_granted, 1000);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_aggregate_slots_preserves_node_prefix_and_skips_deleted_volumes() {
+        use arcio_common::{NodeSlotWriter, PvcStatDelta};
+        let dir = std::env::temp_dir().join(format!("arcio_agg_node_name_{}", Uuid::new_v4()));
+        let paths = PoolPaths::new(&dir);
+        paths.ensure_base_dirs().unwrap();
+
+        let vol_id = "vol-live".to_string();
+        std::fs::create_dir_all(paths.volume_data_dir(&vol_id).unwrap()).unwrap();
+        let meta = VolumeMeta::new(
+            vol_id.clone(),
+            "default".into(),
+            "pvc".into(),
+            "pv".into(),
+            7,
+            "arcio/".into(),
+        );
+        meta.save_atomic(&paths.volume_meta_path(&vol_id).unwrap())
+            .unwrap();
+        let live_key = hex::encode(meta.vol_uuid);
+        let ghost_uuid = *Uuid::new_v4().as_bytes();
+        let ghost_key = hex::encode(ghost_uuid);
+
+        // Node name starts with "node-" (must NOT be mangled to "-01" by trim_start_matches!)
+        let mut writer = NodeSlotWriter::new(paths.node_slot_path("node-01"));
+        writer
+            .write_frame(&[
+                PvcStatDelta {
+                    vol_uuid: meta.vol_uuid,
+                    logical_delta: 4096,
+                    flash_delta: 4096,
+                    ..Default::default()
+                },
+                PvcStatDelta {
+                    vol_uuid: ghost_uuid,
+                    logical_delta: 9999,
+                    ..Default::default()
+                },
+            ])
+            .unwrap();
+
+        let state = ControllerState::new(paths, None, None);
+        state.aggregate_slots().unwrap();
+        let sum = state.summary.read();
+        assert_eq!(sum.node_seqs.get("node-01"), Some(&1));
+        assert!(sum.volumes.contains_key(&live_key));
+        assert!(!sum.volumes.contains_key(&ghost_key));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_allocate_quota_slice_zero_grant_does_not_refresh_ttl_and_rwx_delete_guard() {
+        let dir = std::env::temp_dir().join(format!("arcio_zero_ttl_{}", Uuid::new_v4()));
+        let paths = PoolPaths::new(&dir);
+        let state = ControllerState::new(paths.clone(), None, Some("tok".into()));
+        state.is_leader.store(true, Ordering::Release);
+        std::fs::create_dir_all(paths.volume_data_dir("vol-rwx").unwrap()).unwrap();
+        state.volume_limits.write().insert(
+            "vol-rwx".into(),
+            ("default".into(), "pvc".into(), 1000, 500, 100),
+        );
+        let int_svc = ArcioInternalSvc {
+            state: state.clone(),
+        };
+        let ctrl_svc = ArcioControllerSvc {
+            state: state.clone(),
+        };
+
+        // 1. Grant full 1000 bytes to node-1
+        let mut req1 = Request::new(AllocateQuotaSliceRequest {
+            volume_id: "vol-rwx".into(),
+            node_id: "node-1".into(),
+            requested_bytes: 1000,
+            requested_inodes: 0,
+        });
+        req1.metadata_mut()
+            .insert(INTERNAL_TOKEN_HEADER, "tok".parse().unwrap());
+        let r1 = int_svc.allocate_quota_slice(req1).await.unwrap().into_inner();
+        assert_eq!(r1.granted_bytes, 1000);
+        let first_ts = state
+            .leased_slices
+            .get(&("vol-rwx".into(), "node-1".into()))
+            .unwrap()
+            .bytes_granted_at_ms;
+
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        // 2. Retry when quota is full -> granted_bytes == 0 -> MUST NOT refresh bytes_granted_at_ms
+        let mut req2 = Request::new(AllocateQuotaSliceRequest {
+            volume_id: "vol-rwx".into(),
+            node_id: "node-1".into(),
+            requested_bytes: 100,
+            requested_inodes: 0,
+        });
+        req2.metadata_mut()
+            .insert(INTERNAL_TOKEN_HEADER, "tok".parse().unwrap());
+        let r2 = int_svc.allocate_quota_slice(req2).await.unwrap().into_inner();
+        assert_eq!(r2.granted_bytes, 0);
+        assert!(r2.quota_exhausted);
+        let second_ts = state
+            .leased_slices
+            .get(&("vol-rwx".into(), "node-1".into()))
+            .unwrap()
+            .bytes_granted_at_ms;
+        assert_eq!(first_ts, second_ts);
+
+        // 3. Multi-node RWX DeleteVolume guard: node-1 claims owner, node-2 also mounts;
+        //    even after node-1 unmounts, node-2 still blocks DeleteVolume!
+        for n in ["node-1", "node-2"] {
+            let mut r = Request::new(ClaimTieringOwnershipRequest {
+                node_id: n.into(),
+                mounted_volume_ids: vec!["vol-rwx".into()],
+            });
+            r.metadata_mut()
+                .insert(INTERNAL_TOKEN_HEADER, "tok".parse().unwrap());
+            int_svc.claim_tiering_ownership(r).await.unwrap();
+        }
+        // node-1 unmounts -> sends empty mounted list -> releases tier_owner
+        let mut r_unmount1 = Request::new(ClaimTieringOwnershipRequest {
+            node_id: "node-1".into(),
+            mounted_volume_ids: vec![],
+        });
+        r_unmount1
+            .metadata_mut()
+            .insert(INTERNAL_TOKEN_HEADER, "tok".parse().unwrap());
+        int_svc.claim_tiering_ownership(r_unmount1).await.unwrap();
+        assert!(!state.tier_owners.contains_key("vol-rwx"));
+        // node-2 still mounted -> DeleteVolume MUST still fail with FailedPrecondition!
+        let err = ctrl_svc
+            .delete_volume(Request::new(DeleteVolumeRequest {
+                volume_id: "vol-rwx".into(),
+                secrets: HashMap::new(),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

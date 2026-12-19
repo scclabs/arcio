@@ -19,12 +19,12 @@ spec:
       ports:
         - protocol: TCP
           port: 9107
-    # Allow Prometheus/health scrapes on 9108 from same namespace or kube-system
+    # Allow Prometheus/health scrapes on 9108 from configured Prometheus pods or same namespace
     - from:
         - namespaceSelector: {}
           podSelector:
             matchLabels:
-              app.kubernetes.io/name: prometheus
+              {{- toYaml .Values.networkPolicy.prometheusPodLabels | nindent 14 }}
         - podSelector: {}
       ports:
         - protocol: TCP
@@ -46,9 +46,13 @@ spec:
         - namespaceSelector: {}
           podSelector:
             matchLabels:
-              app.kubernetes.io/name: prometheus
+              {{- toYaml .Values.networkPolicy.prometheusPodLabels | nindent 14 }}
         - podSelector: {}
       ports:
         - protocol: TCP
           port: 9108
+    # Allow kubelet health probe to csi-node-driver-registrar on port 9809
+    - ports:
+        - protocol: TCP
+          port: 9809
 {{- end }}

@@ -90,13 +90,14 @@ impl TimeWheelBloom {
 
     /// Returns true if the inode was accessed within `within_secs`.
     /// If `within_secs` is finer than one bloom slot, skips bloom so exact `mtime` age governs.
+    /// Includes `+ 1` extra slot so an epoch rotation boundary never drops accesses from 1s earlier.
     pub fn was_accessed_within(&self, ino: u64, within_secs: u64) -> bool {
-        if within_secs < self.slot_duration_secs {
+        if within_secs == 0 || within_secs < self.slot_duration_secs {
             return false;
         }
         let idx = self.maybe_rotate();
         let (b1, b2) = self.hashes(ino);
-        let check_slots = within_secs.div_ceil(self.slot_duration_secs).max(1) as usize;
+        let check_slots = (within_secs.div_ceil(self.slot_duration_secs) + 1) as usize;
         let check_slots = check_slots.min(self.slots.len());
         for off in 0..check_slots {
             let s_idx = (idx + self.slots.len() - off) % self.slots.len();

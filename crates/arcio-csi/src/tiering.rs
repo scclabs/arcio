@@ -33,7 +33,10 @@ struct TierCandidate {
     size: u64,
     mtime_sec: i64,
     mtime_nsec: i64,
+    ctime_sec: i64,
+    ctime_nsec: i64,
     mode: u32,
+    age_eligible: bool,
 }
 
 /// Run one background tiering pass on a volume (called ONLY on its designated Single Tiering Owner node).
@@ -75,34 +78,76 @@ async fn tier_directory_tree(
     let now = now_secs();
 
     // Execute blocking dirfd-confined iterative walk off the Tokio async worker pool
-    let (small_by_parent, large_files) = tokio::task::spawn_blocking(move || {
+    let (small_by_parent, mut large_files) = tokio::task::spawn_blocking(move || {
         collect_candidates_confined(&fs_c, &base_owned, is_trash, &policy_c, over_watermark, now)
     })
     .await?;
 
+    let low_watermark = if over_watermark && policy.flash_quota > 0 {
+        ((policy.flash_quota as i128 * 9) / 10) as i64
+    } else {
+        0
+    };
     let mut total_tiered = 0usize;
 
-    // Pack same-directory small files (< 16MiB) in natural filename order into uncompressed 64MiB .tar
-    for (_parent_dir, mut cands) in small_by_parent {
-        cands.sort_by(|a, b| a.rel_str.cmp(&b.rel_str));
+    // Order small-file groups oldest-first when relieving flash watermark pressure;
+    // otherwise preserve directory-local filename order for sequential read locality.
+    let mut small_groups: Vec<(PathBuf, Vec<TierCandidate>)> = small_by_parent.into_iter().collect();
+    if over_watermark {
+        for (_, cands) in &mut small_groups {
+            cands.sort_by(|a, b| {
+                (a.mtime_sec, a.mtime_nsec)
+                    .cmp(&(b.mtime_sec, b.mtime_nsec))
+                    .then_with(|| a.rel_str.cmp(&b.rel_str))
+            });
+        }
+        small_groups.sort_by_key(|(_, cands)| {
+            cands
+                .first()
+                .map(|c| (c.mtime_sec, c.mtime_nsec))
+                .unwrap_or((i64::MAX, i64::MAX))
+        });
+        large_files.sort_by(|a, b| (a.mtime_sec, a.mtime_nsec).cmp(&(b.mtime_sec, b.mtime_nsec)));
+    } else {
+        for (_, cands) in &mut small_groups {
+            cands.sort_by(|a, b| a.rel_str.cmp(&b.rel_str));
+        }
+    }
+
+    // Pack same-directory small files (< 16MiB) into uncompressed 64MiB .tar
+    for (_parent_dir, cands) in small_groups {
         let mut batch: Vec<TierCandidate> = Vec::new();
         let mut batch_bytes = 0usize;
         for c in cands {
+            if over_watermark && !c.age_eligible && fs.quota.flash_used() <= low_watermark {
+                continue;
+            }
             if !batch.is_empty() && batch_bytes + (c.size as usize) > TARGET_PACK_SIZE {
                 total_tiered += pack_and_stub_batch(fs, s3, &batch).await.unwrap_or(0);
                 batch.clear();
                 batch_bytes = 0;
+                if over_watermark && !c.age_eligible && fs.quota.flash_used() <= low_watermark {
+                    continue;
+                }
             }
             batch_bytes += c.size as usize;
             batch.push(c);
         }
         if !batch.is_empty() {
-            total_tiered += pack_and_stub_batch(fs, s3, &batch).await.unwrap_or(0);
+            if over_watermark && fs.quota.flash_used() <= low_watermark {
+                batch.retain(|c| c.age_eligible);
+            }
+            if !batch.is_empty() {
+                total_tiered += pack_and_stub_batch(fs, s3, &batch).await.unwrap_or(0);
+            }
         }
     }
 
     // Upload large cold files (>= 16MiB) directly as multipart S3 objects
     for lc in large_files {
+        if over_watermark && !lc.age_eligible && fs.quota.flash_used() <= low_watermark {
+            continue;
+        }
         if tier_single_large(fs, s3, &lc).await.unwrap_or(false) {
             total_tiered += 1;
         }
@@ -199,11 +244,22 @@ fn collect_candidates_confined(
             let mtime_sec = st.st_mtime as i64;
             #[allow(clippy::unnecessary_cast)]
             let mtime_nsec = st.st_mtime_nsec as i64;
+            #[allow(clippy::unnecessary_cast)]
+            let ctime_sec = st.st_ctime as i64;
+            #[allow(clippy::unnecessary_cast)]
+            let ctime_nsec = st.st_ctime_nsec as i64;
             let age = now.saturating_sub(mtime_sec.max(0) as u64);
             let dev = sys::stat_dev(&st);
             let ino = sys::stat_ino(&st);
 
-            let eligible = if is_trash {
+            // Never tier an inode that still has uncommitted userspace write-behind data
+            if let Some(ent) = fs.inodes.find_by_dev_ino(dev, ino) {
+                if ent.has_dirty_writebuf.load(Ordering::Acquire) {
+                    continue;
+                }
+            }
+
+            let age_eligible = if is_trash {
                 // Fix ROB-13: cool_after_secs == 0 means disabled for data/, NOT 0s for trash!
                 let trash_cool = if policy.cool_after_secs == 0 {
                     600
@@ -211,15 +267,17 @@ fn collect_candidates_confined(
                     policy.cool_after_secs.min(600)
                 };
                 age >= trash_cool
-            } else if over_watermark {
-                !fs.bloom.was_accessed_within(ino, 60) && age >= 5
             } else {
                 policy.cool_after_secs > 0
                     && age >= policy.cool_after_secs
                     && !fs.bloom.was_accessed_within(ino, policy.cool_after_secs)
             };
+            let watermark_eligible = !is_trash
+                && over_watermark
+                && !fs.recent_bloom.was_accessed_within(ino, 60)
+                && age >= 5;
 
-            if !eligible {
+            if !(age_eligible || watermark_eligible) {
                 continue;
             }
             let rel_str = child_rel.to_string_lossy().into_owned();
@@ -232,7 +290,10 @@ fn collect_candidates_confined(
                 size,
                 mtime_sec,
                 mtime_nsec,
+                ctime_sec,
+                ctime_nsec,
                 mode: sys::mode_u32(st.st_mode),
+                age_eligible,
             };
             if size < SMALL_FILE_THRESHOLD {
                 small_by_parent.entry(rel_dir.clone()).or_default().push(cand);
@@ -278,12 +339,18 @@ fn matches_candidate(st: &libc::stat, c: &TierCandidate) -> bool {
     let mtime_sec = st.st_mtime as i64;
     #[allow(clippy::unnecessary_cast)]
     let mtime_nsec = st.st_mtime_nsec as i64;
+    #[allow(clippy::unnecessary_cast)]
+    let ctime_sec = st.st_ctime as i64;
+    #[allow(clippy::unnecessary_cast)]
+    let ctime_nsec = st.st_ctime_nsec as i64;
     (st.st_mode & libc::S_IFMT) == libc::S_IFREG
         && sys::stat_dev(st) == c.dev
         && sys::stat_ino(st) == c.ino
         && sys::stat_size(st).max(0) as u64 == c.size
         && mtime_sec == c.mtime_sec
         && mtime_nsec == c.mtime_nsec
+        && ctime_sec == c.ctime_sec
+        && ctime_nsec == c.ctime_nsec
 }
 
 async fn pack_and_stub_batch(
@@ -292,6 +359,7 @@ async fn pack_and_stub_batch(
     batch: &[TierCandidate],
 ) -> Result<usize> {
     let batch_owned = batch.to_vec();
+    let fs_read = fs.clone();
     let (tar_bytes, packed, total_payload_bytes) = tokio::task::spawn_blocking(move || {
         let cap = batch_owned
             .iter()
@@ -303,6 +371,11 @@ async fn pack_and_stub_batch(
         let mut total_payload_bytes = 0i64;
 
         for c in batch_owned {
+            if let Some(ent) = fs_read.inodes.find_by_dev_ino(c.dev, c.ino) {
+                if ent.has_dirty_writebuf.load(Ordering::Acquire) {
+                    continue;
+                }
+            }
             // Symlink-confined open (immune to intermediate directory symlink swap)
             let Ok(fd) = sys::open_subpath_confined(&c.base_dir, &c.rel_path, libc::O_RDONLY) else {
                 continue;
@@ -342,15 +415,22 @@ async fn pack_and_stub_batch(
         return Ok(0);
     }
 
+    let storage_id = fs.storage_id().to_string();
     let ym = Utc::now().format("%Y-%m").to_string();
     let pack_id = format!("{}/p_{}.tar", ym, &Uuid::new_v4().simple().to_string()[..12]);
-    let s3_key = s3.volume_pack_key(&fs.vol_id, &pack_id)?;
+    let s3_key = s3.volume_pack_key(&storage_id, &pack_id)?;
 
-    // 1. Pre-register per-blob inflight marker
-    fs.ledger.record_inflight(&fs.vol_id, &pack_id, &s3_key)?;
+    // 1. Pre-register per-blob inflight marker off the async executor
+    {
+        let ledger = fs.ledger.clone();
+        let sid = storage_id.clone();
+        let pid = pack_id.clone();
+        let key = s3_key.clone();
+        tokio::task::spawn_blocking(move || ledger.record_inflight(&sid, &pid, &key)).await??;
+    }
     // 2. Upload uncompressed .tar to S3
     s3.put_object(&fs.vol_id, &s3_key, tar_bytes).await?;
-    // 3. Commit BlobMeta and remove ONLY this blob's inflight marker
+    // 3. Atomically commit BlobMeta only if orphan GC did not reclaim `.inflight`
     let meta = BlobMeta {
         blob_id: pack_id.clone(),
         s3_key: s3_key.clone(),
@@ -359,19 +439,46 @@ async fn pack_and_stub_batch(
         created_at_secs: now_secs(),
         member_paths: packed.iter().map(|(c, _)| c.rel_str.clone()).collect(),
     };
-    fs.ledger.write_meta(&fs.vol_id, &meta)?;
-    fs.ledger.remove_inflight(&fs.vol_id, &pack_id)?;
+    let committed = {
+        let ledger = fs.ledger.clone();
+        let sid = storage_id.clone();
+        tokio::task::spawn_blocking(move || ledger.commit_meta_if_inflight(&sid, &meta)).await??
+    };
+    if !committed {
+        tracing::warn!(
+            vol_id = %fs.vol_id,
+            storage_id = %storage_id,
+            pack = %pack_id,
+            "aborting pack stubbing because orphan GC already claimed the inflight marker"
+        );
+        return Ok(0);
+    }
 
-    // 4. Stub each member under exclusive OFD write lock + exact (dev, ino, size, mtime_sec, mtime_nsec) verification
+    // 4. Stub each member under hydrate_lock + exclusive OFD write lock + exact stat verification
     let fs_c = fs.clone();
+    let sid_c = storage_id.clone();
     let pack_id_c = pack_id.clone();
     let stubbed = tokio::task::spawn_blocking(move || {
         let mut count = 0usize;
         let cname = CString::new(XATTR_TIER).unwrap();
         for (c, pm) in packed {
+            let tracked = fs_c.inodes.find_by_dev_ino(c.dev, c.ino);
+            let _hguard = tracked.as_ref().map(|e| e.hydrate_lock.lock());
+            if tracked
+                .as_ref()
+                .is_some_and(|e| e.has_dirty_writebuf.load(Ordering::Acquire))
+            {
+                let _ = fs_c.ledger.append_ref_delta(
+                    &sid_c,
+                    &fs_c.node_name,
+                    &pack_id_c,
+                    -(pm.len as i64),
+                );
+                continue;
+            }
             let Ok(fd) = sys::open_subpath_confined(&c.base_dir, &c.rel_path, libc::O_RDWR) else {
                 let _ = fs_c.ledger.append_ref_delta(
-                    &fs_c.vol_id,
+                    &sid_c,
                     &fs_c.node_name,
                     &pack_id_c,
                     -(pm.len as i64),
@@ -418,7 +525,7 @@ async fn pack_and_stub_batch(
                 }
             }
             let _ = fs_c.ledger.append_ref_delta(
-                &fs_c.vol_id,
+                &sid_c,
                 &fs_c.node_name,
                 &pack_id_c,
                 -(pm.len as i64),
@@ -440,11 +547,20 @@ async fn pack_and_stub_batch(
 }
 
 async fn tier_single_large(fs: &Arc<ArcFs>, s3: &Arc<S3Client>, c: &TierCandidate) -> Result<bool> {
-    // Open confined fd first to verify no intermediate symlinks and capture stable proc path
+    // Open confined fd and hold F_RDLCK across multipart upload to guard against concurrent writers
     let c_clone = c.clone();
+    let fs_pre = fs.clone();
     let confined_fd = tokio::task::spawn_blocking(move || {
+        if let Some(ent) = fs_pre.inodes.find_by_dev_ino(c_clone.dev, c_clone.ino) {
+            if ent.has_dirty_writebuf.load(Ordering::Acquire) {
+                anyhow::bail!("large file has dirty writebuf");
+            }
+        }
         let fd = sys::open_subpath_confined(&c_clone.base_dir, &c_clone.rel_path, libc::O_RDONLY)
             .map_err(|e| anyhow::anyhow!("confined open failed errno={}", e))?;
+        #[allow(clippy::unnecessary_cast)]
+        sys::try_ofd_lock(fd.as_raw_fd(), libc::F_RDLCK as i16)
+            .map_err(|e| anyhow::anyhow!("large file busy/locked errno={}", e))?;
         let st = sys::fstat_empty_path(fd.as_raw_fd())
             .map_err(|e| anyhow::anyhow!("fstat failed errno={}", e))?;
         if !matches_candidate(&st, &c_clone) {
@@ -454,9 +570,16 @@ async fn tier_single_large(fs: &Arc<ArcFs>, s3: &Arc<S3Client>, c: &TierCandidat
     })
     .await??;
 
+    let storage_id = fs.storage_id().to_string();
     let blob_id = format!("l_{}", &Uuid::new_v4().simple().to_string()[..12]);
-    let s3_key = s3.volume_large_key(&fs.vol_id, &blob_id)?;
-    fs.ledger.record_inflight(&fs.vol_id, &blob_id, &s3_key)?;
+    let s3_key = s3.volume_large_key(&storage_id, &blob_id)?;
+    {
+        let ledger = fs.ledger.clone();
+        let sid = storage_id.clone();
+        let bid = blob_id.clone();
+        let key = s3_key.clone();
+        tokio::task::spawn_blocking(move || ledger.record_inflight(&sid, &bid, &key)).await??;
+    }
 
     #[cfg(target_os = "linux")]
     let upload_path = PathBuf::from(format!("/proc/self/fd/{}", confined_fd.as_raw_fd()));
@@ -466,7 +589,26 @@ async fn tier_single_large(fs: &Arc<ArcFs>, s3: &Arc<S3Client>, c: &TierCandidat
     let xxh3 = s3
         .put_large_file(&fs.vol_id, &s3_key, &upload_path, c.size)
         .await?;
-    drop(confined_fd);
+
+    // Verify file was not modified concurrently during multipart upload before committing metadata
+    let c_post = c.clone();
+    let still_unchanged = tokio::task::spawn_blocking(move || {
+        let ok = sys::fstat_empty_path(confined_fd.as_raw_fd())
+            .map(|st| matches_candidate(&st, &c_post))
+            .unwrap_or(false);
+        drop(confined_fd);
+        ok
+    })
+    .await?;
+
+    if !still_unchanged {
+        let _ = s3.delete_object(&s3_key).await;
+        let ledger = fs.ledger.clone();
+        let sid = storage_id.clone();
+        let bid = blob_id.clone();
+        let _ = tokio::task::spawn_blocking(move || ledger.remove_inflight(&sid, &bid)).await;
+        return Ok(false);
+    }
 
     let meta = BlobMeta {
         blob_id: blob_id.clone(),
@@ -476,16 +618,43 @@ async fn tier_single_large(fs: &Arc<ArcFs>, s3: &Arc<S3Client>, c: &TierCandidat
         created_at_secs: now_secs(),
         member_paths: vec![c.rel_str.clone()],
     };
-    fs.ledger.write_meta(&fs.vol_id, &meta)?;
-    fs.ledger.remove_inflight(&fs.vol_id, &blob_id)?;
+    let committed = {
+        let ledger = fs.ledger.clone();
+        let sid = storage_id.clone();
+        tokio::task::spawn_blocking(move || ledger.commit_meta_if_inflight(&sid, &meta)).await??
+    };
+    if !committed {
+        tracing::warn!(
+            vol_id = %fs.vol_id,
+            storage_id = %storage_id,
+            blob = %blob_id,
+            "aborting large stubbing because orphan GC already claimed the inflight marker"
+        );
+        return Ok(false);
+    }
 
     let fs_c = fs.clone();
+    let sid_c = storage_id.clone();
     let c_c = c.clone();
     let blob_c = blob_id.clone();
     let ok = tokio::task::spawn_blocking(move || {
+        let tracked = fs_c.inodes.find_by_dev_ino(c_c.dev, c_c.ino);
+        let _hguard = tracked.as_ref().map(|e| e.hydrate_lock.lock());
+        if tracked
+            .as_ref()
+            .is_some_and(|e| e.has_dirty_writebuf.load(Ordering::Acquire))
+        {
+            let _ = fs_c.ledger.append_ref_delta(
+                &sid_c,
+                &fs_c.node_name,
+                &blob_c,
+                -(c_c.size as i64),
+            );
+            return false;
+        }
         let Ok(fd) = sys::open_subpath_confined(&c_c.base_dir, &c_c.rel_path, libc::O_RDWR) else {
             let _ = fs_c.ledger.append_ref_delta(
-                &fs_c.vol_id,
+                &sid_c,
                 &fs_c.node_name,
                 &blob_c,
                 -(c_c.size as i64),
@@ -528,7 +697,7 @@ async fn tier_single_large(fs: &Arc<ArcFs>, s3: &Arc<S3Client>, c: &TierCandidat
             }
         }
         let _ = fs_c.ledger.append_ref_delta(
-            &fs_c.vol_id,
+            &sid_c,
             &fs_c.node_name,
             &blob_c,
             -(c_c.size as i64),
@@ -588,20 +757,25 @@ pub async fn run_volume_warmup(
             // RAM-only prefetch (strictly capped to prevent OOM on multi-GB cold files)
             match &spec {
                 TierSpec::Pack { pack_id, .. } => {
-                    if let Ok(s3_key) = s3.volume_pack_key(&fs.vol_id, pack_id) {
-                        if !fs.cache.is_cached_in_ram(&s3_key) {
-                            if let Ok(pack_data) = s3.get_object(&fs.vol_id, &s3_key).await {
-                                fs.cache.insert_pack(s3_key, pack_data);
-                            }
+                    if let Ok(s3_key) = s3.volume_pack_key(fs.storage_id(), pack_id) {
+                        let ok = if fs.cache.is_cached_in_ram(&s3_key) {
+                            true
+                        } else if let Ok(pack_data) = s3.get_object(&fs.vol_id, &s3_key).await {
+                            fs.cache.insert_pack_async(s3_key, pack_data).await;
+                            true
+                        } else {
+                            false
+                        };
+                        if ok {
+                            warmed += 1;
+                            bytes = bytes.saturating_add(sz);
                         }
-                        warmed += 1;
-                        bytes = bytes.saturating_add(sz);
                     }
                 }
                 TierSpec::External { bucket, key, .. } if sz <= MAX_WARMUP_RAM_OBJECT => {
                     if let Ok(data) = s3.get_range_external(&fs.vol_id, bucket, key, 0, sz).await {
                         let cache_key = format!("ext://{}/{}", bucket, key);
-                        fs.cache.insert_pack(cache_key, data);
+                        fs.cache.insert_pack_async(cache_key, data).await;
                         warmed += 1;
                         bytes = bytes.saturating_add(sz);
                     }
@@ -692,8 +866,17 @@ fn collect_cold_stubs_confined(data_root: &Path, clean_sub: &Path) -> Vec<(PathB
     out
 }
 
-/// Controller-side S3 Blob GC (aged orphan inflight cleanup + ref_deltas fold delete)
+/// Controller-side S3 Blob GC (immediate mode for unit/integration tests).
 pub async fn run_controller_blob_gc(paths: &PoolPaths, s3: &S3Client) -> Result<usize> {
+    run_controller_blob_gc_with_grace(paths, s3, 0).await
+}
+
+/// Controller-side S3 Blob GC (atomic orphan inflight claim + two-phase grace period on ref_deltas fold).
+pub async fn run_controller_blob_gc_with_grace(
+    paths: &PoolPaths,
+    s3: &S3Client,
+    grace_secs: u64,
+) -> Result<usize> {
     let paths_c = paths.clone();
     let vol_ids: Vec<String> = tokio::task::spawn_blocking(move || {
         let blobs_root = paths_c.blobs_dir();
@@ -714,7 +897,7 @@ pub async fn run_controller_blob_gc(paths: &PoolPaths, s3: &S3Client) -> Result<
 
     let mut deleted = 0usize;
     for vol_id in vol_ids {
-        // 1. Clean aged orphan inflight uploads (> 1 hour without committed .meta)
+        // 1. Clean aged orphan inflight uploads (> 1 hour without committed .meta) via atomic claim
         let p_orph = paths.clone();
         let v_orph = vol_id.clone();
         let orphans = tokio::task::spawn_blocking(move || {
@@ -724,50 +907,201 @@ pub async fn run_controller_blob_gc(paths: &PoolPaths, s3: &S3Client) -> Result<
                 .unwrap_or_default()
         })
         .await?;
+        let mut all_orphans_cleared = true;
         for (blob_id, s3_key) in orphans {
+            let p_claim = paths.clone();
+            let v_claim = vol_id.clone();
+            let b_claim = blob_id.clone();
+            let claimed = tokio::task::spawn_blocking(move || {
+                BlobLedger::new(p_claim)
+                    .claim_orphan_inflight_for_reap(&v_claim, &b_claim)
+                    .unwrap_or(false)
+            })
+            .await?;
+            if !claimed {
+                continue;
+            }
             match s3.delete_object(&s3_key).await {
                 Ok(()) => {
-                    let ledger = BlobLedger::new(paths.clone());
-                    let _ = ledger.remove_inflight(&vol_id, &blob_id);
+                    let p_rm = paths.clone();
+                    let v_rm = vol_id.clone();
+                    let b_rm = blob_id.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = BlobLedger::new(p_rm).remove_inflight(&v_rm, &b_rm);
+                    })
+                    .await;
                     deleted += 1;
                 }
                 Err(e) => {
+                    all_orphans_cleared = false;
                     tracing::warn!(vol_id, key = %s3_key, error = %e, "orphan inflight S3 delete failed");
                 }
             }
         }
+        if all_orphans_cleared {
+            let p_leg = paths.clone();
+            let v_leg = vol_id.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let ledger = BlobLedger::new(p_leg.clone());
+                if let Ok(lp) = p_leg.volume_inflight_log(&v_leg) {
+                    if lp.exists() {
+                        let age = std::fs::metadata(&lp)
+                            .ok()
+                            .and_then(|m| m.modified().ok())
+                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                            .map(|d| now_secs().saturating_sub(d.as_secs()))
+                            .unwrap_or(0);
+                        if age >= ORPHAN_INFLIGHT_GRACE_SECS {
+                            let _ = ledger.remove_legacy_inflight_log(&v_leg);
+                        }
+                    }
+                }
+            })
+            .await;
+        }
 
-        // 2. Delete managed S3 blobs whose net live_ref_bytes <= 0
+        // 2. Delete managed S3 blobs whose net live_ref_bytes <= 0 (with optional two-phase grace period)
         let p_fold = paths.clone();
         let v_fold = vol_id.clone();
         let folded = tokio::task::spawn_blocking(move || {
             let ledger = BlobLedger::new(p_fold);
-            ledger.fold_volume_blobs(&v_fold).unwrap_or_default()
+            ledger.fold_volume_blobs(&v_fold)
         })
         .await?;
+        let folded = match folded {
+            Ok(f) => f,
+            Err(e) => {
+                tracing::warn!(vol_id, error = %e, "skipping S3 blob GC for volume due to ledger fold error");
+                continue;
+            }
+        };
         for (meta, live_bytes) in folded {
             if live_bytes <= 0 {
+                let p_gr = paths.clone();
+                let v_gr = vol_id.clone();
+                let b_gr = meta.blob_id.clone();
+                let ready = tokio::task::spawn_blocking(move || {
+                    BlobLedger::new(p_gr)
+                        .check_or_mark_gc_grace(&v_gr, &b_gr, grace_secs)
+                        .unwrap_or(false)
+                })
+                .await?;
+                if !ready {
+                    continue;
+                }
                 if let Err(e) = s3.delete_object(&meta.s3_key).await {
                     tracing::warn!(vol_id, key = %meta.s3_key, error = %e, "S3 GC delete failed");
                 } else {
-                    let ledger = BlobLedger::new(paths.clone());
-                    let _ = ledger.remove_meta(&vol_id, &meta.blob_id);
+                    let p_rm = paths.clone();
+                    let v_rm = vol_id.clone();
+                    let b_rm = meta.blob_id.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let ledger = BlobLedger::new(p_rm);
+                        let _ = ledger.remove_meta(&v_rm, &b_rm);
+                        ledger.clear_gc_grace(&v_rm, &b_rm);
+                    })
+                    .await;
                     deleted += 1;
                 }
+            } else if grace_secs > 0 {
+                let p_cl = paths.clone();
+                let v_cl = vol_id.clone();
+                let b_cl = meta.blob_id.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    BlobLedger::new(p_cl).clear_gc_grace(&v_cl, &b_cl);
+                })
+                .await;
             }
         }
     }
     Ok(deleted)
 }
 
-/// Controller-side expired `.vol_trash` reaper (only removes local dir AFTER S3 prefix deletion succeeds)
+/// Returns `true` if `storage_id` is referenced by any live volume (excluding `exclude_live_vol_id`)
+/// or any `.vol_trash` entry (excluding `exclude_trash_path`).
+pub(crate) fn is_storage_id_shared(
+    paths: &PoolPaths,
+    storage_id: &str,
+    exclude_live_vol_id: Option<&str>,
+    exclude_trash_path: Option<&Path>,
+) -> bool {
+    // 1. Check all live volumes
+    if let Ok(rd) = std::fs::read_dir(paths.volumes_dir()) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let vid = ent.file_name().to_string_lossy().into_owned();
+            if exclude_live_vol_id == Some(vid.as_str()) {
+                continue;
+            }
+            if vid == storage_id {
+                return true;
+            }
+            if let Ok(m) = arcio_common::VolumeMeta::load(&p.join(".meta.json")) {
+                if m.storage_id() == storage_id {
+                    return true;
+                }
+            }
+        }
+    }
+    // 2. Check all .vol_trash entries
+    if let Ok(rd) = std::fs::read_dir(paths.vol_trash_dir()) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if !p.is_dir() || exclude_trash_path == Some(p.as_path()) {
+                continue;
+            }
+            if let Ok(m) = arcio_common::VolumeMeta::load(&p.join(".meta.json")) {
+                if m.storage_id() == storage_id {
+                    return true;
+                }
+            } else if let Some((tvid, _)) =
+                parse_vol_trash_dirname(&ent.file_name().to_string_lossy())
+            {
+                if tvid == storage_id {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Emit negative ref deltas to `BlobLedger` for all cold stubs under `vol_dir` (`data/` and `.trash/`),
+/// used when purging a volume whose `storage_id` is still shared with another live/trashed volume.
+pub(crate) fn release_volume_stub_refs(paths: &PoolPaths, storage_id: &str, vol_dir: &Path) {
+    let ledger = BlobLedger::new(paths.clone());
+    for sub in ["data", ".trash"] {
+        let root = vol_dir.join(sub);
+        if !root.exists() {
+            continue;
+        }
+        let stubs = collect_cold_stubs_confined(&root, Path::new(""));
+        for (_, spec) in stubs {
+            match spec {
+                TierSpec::Pack { pack_id, len, .. } => {
+                    let _ = ledger.append_ref_delta(storage_id, "controller", &pack_id, -(len as i64));
+                }
+                TierSpec::Large { blob_id, sz, .. } => {
+                    let _ = ledger.append_ref_delta(storage_id, "controller", &blob_id, -(sz as i64));
+                }
+                TierSpec::External { .. } => {}
+            }
+        }
+    }
+}
+
+/// Controller-side expired `.vol_trash` reaper (only removes local dir AFTER S3 prefix deletion succeeds,
+/// and never wipes a shared S3 prefix still referenced by a live or sibling trashed volume).
 pub async fn run_controller_vol_trash_reaper(
     paths: &PoolPaths,
     s3: Option<&S3Client>,
 ) -> Result<usize> {
     let paths_c = paths.clone();
     let now = now_secs();
-    let expired: Vec<(String, PathBuf)> = tokio::task::spawn_blocking(move || {
+    let expired: Vec<(String, String, PathBuf)> = tokio::task::spawn_blocking(move || {
         let vt_dir = paths_c.vol_trash_dir();
         let mut out = Vec::new();
         if let Ok(rd) = std::fs::read_dir(&vt_dir) {
@@ -784,10 +1118,14 @@ pub async fn run_controller_vol_trash_reaper(
                     continue;
                 }
                 let meta = arcio_common::VolumeMeta::load(&p.join(".meta.json")).ok();
+                let storage_id = meta
+                    .as_ref()
+                    .map(|m| m.storage_id().to_string())
+                    .unwrap_or_else(|| vol_id.to_string());
                 let retain_days = meta.as_ref().map(|m| m.vol_trash_days).unwrap_or(7);
                 let retain_secs = retain_days.saturating_mul(86400);
                 if now.saturating_sub(deleted_ts) >= retain_secs {
-                    out.push((vol_id.to_string(), p));
+                    out.push((vol_id.to_string(), storage_id, p));
                 }
             }
         }
@@ -796,18 +1134,46 @@ pub async fn run_controller_vol_trash_reaper(
     .await?;
 
     let mut purged = 0usize;
-    for (vol_id, p) in expired {
+    for (vol_id, storage_id, p) in expired {
+        let p_chk = paths.clone();
+        let sid_chk = storage_id.clone();
+        let path_chk = p.clone();
+        let shared = tokio::task::spawn_blocking(move || {
+            is_storage_id_shared(&p_chk, &sid_chk, None, Some(&path_chk))
+        })
+        .await?;
+
+        if shared {
+            // S3 prefix & ledger belong to another active/trashed volume; release stub refs only
+            let p_rel = paths.clone();
+            let sid_rel = storage_id.clone();
+            let ok = tokio::task::spawn_blocking(move || {
+                release_volume_stub_refs(&p_rel, &sid_rel, &p);
+                std::fs::remove_dir_all(&p).is_ok()
+            })
+            .await?;
+            if ok {
+                purged += 1;
+                tracing::info!(
+                    vol_id,
+                    storage_id,
+                    "purged expired .vol_trash entry without wiping shared S3 prefix"
+                );
+            }
+            continue;
+        }
+
         // Never remove local trash entry if S3 deletion fails (prevents permanent orphan S3 billing leak)
         if let Some(s3c) = s3 {
-            if let Err(e) = s3c.delete_volume_prefix(&vol_id).await {
-                tracing::warn!(vol_id, error = %e, "deferring .vol_trash purge because S3 prefix deletion failed");
+            if let Err(e) = s3c.delete_volume_prefix(&storage_id).await {
+                tracing::warn!(vol_id, storage_id, error = %e, "deferring .vol_trash purge because S3 prefix deletion failed");
                 continue;
             }
         }
         let paths_rm = paths.clone();
-        let vid_rm = vol_id.clone();
+        let sid_rm = storage_id.clone();
         let ok = tokio::task::spawn_blocking(move || {
-            if let Ok(bdir) = paths_rm.volume_blobs_dir(&vid_rm) {
+            if let Ok(bdir) = paths_rm.volume_blobs_dir(&sid_rm) {
                 let _ = std::fs::remove_dir_all(bdir);
             }
             std::fs::remove_dir_all(&p).is_ok()
@@ -815,22 +1181,31 @@ pub async fn run_controller_vol_trash_reaper(
         .await?;
         if ok {
             purged += 1;
-            tracing::info!(vol_id, "purged expired volume from .vol_trash and S3");
+            tracing::info!(vol_id, storage_id, "purged expired volume from .vol_trash and S3");
         }
     }
     Ok(purged)
 }
 
-/// Parse `<vol_id>_<unix_ts>` or `<vol_id>_<unix_ts>_<uuid6>` safely.
+/// Parse `<vol_id>_<unix_ts>_<6hex>` or legacy `<vol_id>_<unix_ts>` safely.
+/// Checks the 3-segment format first so all-digit 6-hex suffixes (e.g. `049218`) are never misparsed as timestamps.
 pub fn parse_vol_trash_dirname(name: &str) -> Option<(&str, u64)> {
     let (left, tail) = name.rsplit_once('_')?;
-    if let Ok(ts) = tail.parse::<u64>() {
-        return Some((left, ts));
+    if tail.len() == 6 && tail.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if let Some((vol_id, ts_str)) = left.rsplit_once('_') {
+            if let Ok(ts) = ts_str.parse::<u64>() {
+                if !vol_id.is_empty() {
+                    return Some((vol_id, ts));
+                }
+            }
+        }
     }
-    // Support `<vol_id>_<ts>_<short_uuid>` format
-    let (vol_id, ts_str) = left.rsplit_once('_')?;
-    let ts = ts_str.parse::<u64>().ok()?;
-    Some((vol_id, ts))
+    if let Ok(ts) = tail.parse::<u64>() {
+        if !left.is_empty() {
+            return Some((left, ts));
+        }
+    }
+    None
 }
 
 fn is_fd_pinned(fd: RawFd) -> bool {
@@ -860,7 +1235,40 @@ mod tests {
             parse_vol_trash_dirname("ns-pvc-1_1700000000_a1b2c3"),
             Some(("ns-pvc-1", 1700000000))
         );
+        // All-digit 6-hex suffix must NOT be misparsed as a tiny unix timestamp
+        assert_eq!(
+            parse_vol_trash_dirname("team-a-pvc_1770000000_049218"),
+            Some(("team-a-pvc", 1770000000))
+        );
         assert_eq!(parse_vol_trash_dirname("malformed"), None);
+    }
+
+    #[test]
+    fn test_is_storage_id_shared_protects_restored_and_recreated_volumes() {
+        let root = std::env::temp_dir().join(format!("arcio_shared_sid_{}", Uuid::new_v4()));
+        let paths = PoolPaths::new(&root);
+        paths.ensure_base_dirs().unwrap();
+
+        // Live restored volume under a new vol_id pointing to original storage_id "orig-vol"
+        let live_dir = paths.volume_root("restored-vol").unwrap();
+        std::fs::create_dir_all(&live_dir).unwrap();
+        let mut meta = VolumeMeta::new(
+            "restored-vol".into(),
+            "default".into(),
+            "pvc".into(),
+            "pv".into(),
+            7,
+            "arcio/".into(),
+        );
+        meta.storage_id = Some("orig-vol".into());
+        meta.save_atomic(&live_dir.join(".meta.json")).unwrap();
+
+        let trash_entry = paths.vol_trash_dir().join("orig-vol_1700000000_049218");
+        std::fs::create_dir_all(&trash_entry).unwrap();
+
+        assert!(is_storage_id_shared(&paths, "orig-vol", None, Some(&trash_entry)));
+        assert!(!is_storage_id_shared(&paths, "unrelated-vol", None, Some(&trash_entry)));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

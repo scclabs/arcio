@@ -62,6 +62,11 @@ pub fn validate_managed_object_id(id: &str, allow_slash: bool) -> Result<()> {
     if id.starts_with('/') || id.ends_with('/') || id.contains("..") || id.contains("//") {
         bail!("invalid traversal in managed blob/pack id: '{}'", id);
     }
+    for seg in id.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            bail!("invalid segment in managed blob/pack id: '{}'", id);
+        }
+    }
     for b in id.bytes() {
         let ok = b.is_ascii_alphanumeric()
             || b == b'-'
@@ -89,6 +94,9 @@ impl TierSpec {
                 if *sz > MAX_TIER_FILE_SIZE || *len > MAX_TIER_FILE_SIZE {
                     bail!("pack tier spec size exceeds limit");
                 }
+                if *len != *sz {
+                    bail!("pack tier spec len ({}) must equal sz ({})", len, sz);
+                }
                 if off.checked_add(*len).is_none() {
                     bail!("pack tier spec offset + len overflows u64");
                 }
@@ -106,10 +114,21 @@ impl TierSpec {
                 if key.is_empty() || key.len() > 1024 {
                     bail!("invalid external S3 key length");
                 }
+                if key.starts_with('/') || key.trim() != key {
+                    bail!("external S3 key must not have leading '/' or surrounding whitespace");
+                }
                 if key.bytes().any(|b| b == 0 || b < 0x20 || b == b'\\') {
                     bail!("invalid control character in external S3 key");
                 }
-                validate_relative_subpath(key)?;
+                for seg in key.split('/') {
+                    if seg == "." || seg == ".." {
+                        bail!("external S3 key must not contain dot segments");
+                    }
+                }
+                let clean = validate_relative_subpath(key)?;
+                if clean.as_os_str().is_empty() {
+                    bail!("external S3 key resolves to empty path");
+                }
                 if *sz > MAX_TIER_FILE_SIZE {
                     bail!("external tier spec size exceeds limit");
                 }
@@ -297,5 +316,10 @@ mod tests {
             "pack://2026-12/p_1.tar?off=18446744073709551610&len=100&sz=100"
         )
         .is_err());
+        assert!(TierSpec::decode("pack://2026-12/./p_1.tar?off=0&len=10&sz=10").is_err());
+        assert!(TierSpec::decode("pack://2026-12/p_1.tar?off=0&len=10&sz=20").is_err());
+        assert!(TierSpec::decode("ext://s3://valid-bkt/a/./b?sz=10").is_err());
+        assert!(TierSpec::decode("ext://s3://valid-bkt/%2Fetc%2Fpasswd?sz=10").is_err());
+        assert!(TierSpec::decode("ext://s3://valid-bkt/%20?sz=10").is_err());
     }
 }
