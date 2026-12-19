@@ -11,11 +11,15 @@ spec:
   policyTypes:
     - Ingress
   ingress:
-    # Restrict internal coordination gRPC (9107) strictly to arcio-node pods in this namespace
+    # Restrict internal coordination gRPC (9107) to arcio-node and arcio-controller peers in this namespace
+    # (Standby controller queries Leader via CheckVolumeInUse on 9107 before DeleteVolume)
     - from:
         - podSelector:
             matchLabels:
               app.kubernetes.io/name: arcio-node
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: arcio-controller
       ports:
         - protocol: TCP
           port: 9107

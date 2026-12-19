@@ -290,6 +290,54 @@ impl NodeState {
         }))
     }
 
+    async fn report_mounted_volumes(&self, mounted_vols: Vec<String>) -> Option<HashSet<String>> {
+        if self.cfg.controller_internal_addr.is_empty() {
+            return None;
+        }
+        for &delay_ms in &[50u64, 150, 300, 0] {
+            let Some(ch) = self.get_ctrl_channel().await else {
+                if delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    continue;
+                }
+                break;
+            };
+            let mut cli = ArcioInternalClient::new(ch);
+            let mut req = Request::new(ClaimTieringOwnershipRequest {
+                node_id: self.cfg.node_name.clone(),
+                mounted_volume_ids: mounted_vols.clone(),
+            });
+            if let Some(ref tok) = self.cfg.internal_token {
+                if let Ok(mv) = tok.parse() {
+                    req.metadata_mut().insert(INTERNAL_TOKEN_HEADER, mv);
+                }
+            }
+            match cli.claim_tiering_ownership(req).await {
+                Ok(r) => {
+                    return Some(r.into_inner().owned_volume_ids.into_iter().collect());
+                }
+                Err(status) => {
+                    if matches!(
+                        status.code(),
+                        tonic::Code::FailedPrecondition
+                            | tonic::Code::Unavailable
+                            | tonic::Code::Unknown
+                            | tonic::Code::DeadlineExceeded
+                    ) {
+                        self.apply_leader_redirect(&status);
+                        self.reset_ctrl_channel().await;
+                        if delay_ms > 0 {
+                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        None
+    }
+
     async fn fetch_pvc_annotations(
         &self,
         ns: &str,
@@ -302,20 +350,7 @@ impl NodeState {
         let pvc = tokio::time::timeout(Duration::from_secs(3), api.get(pvc_name))
             .await
             .map_err(|_| anyhow::anyhow!("K8s PVC get timed out after 3s"))??;
-        let cap = pvc
-            .status
-            .as_ref()
-            .and_then(|s| s.capacity.as_ref())
-            .and_then(|m| m.get("storage"))
-            .or_else(|| {
-                pvc.spec
-                    .as_ref()
-                    .and_then(|s| s.resources.as_ref())
-                    .and_then(|r| r.requests.as_ref())
-                    .and_then(|m| m.get("storage"))
-            })
-            .and_then(|q| parse_k8s_quantity(&q.0).ok())
-            .unwrap_or(0) as i64;
+        let cap = extract_pvc_capacity_bytes(&pvc);
         let ann: HashMap<String, String> = pvc
             .metadata
             .annotations
@@ -878,7 +913,7 @@ impl Node for ArcioNodeSvc {
             .fetch_pvc_annotations(&vol_meta.namespace, &vol_meta.pvc_name)
             .await
             .unwrap_or_else(|_| (0, HashMap::new()));
-        let cap = if k8s_cap > 0 { k8s_cap } else { ctx_cap };
+        let cap = k8s_cap.max(vol_meta.capacity_bytes).max(ctx_cap);
         let policy = VolumePolicy::from_params(cap, &req.volume_context, &ann, is_rwo);
         let warmup_paths = policy.warmup_paths.clone();
 
@@ -1081,6 +1116,18 @@ impl Node for ArcioNodeSvc {
         self.state
             .stage_locks
             .remove_if(&vol_id, |_, v| Arc::strong_count(v) == 1);
+
+        // Notify controller leader immediately (best-effort, bounded timeout) so active_mounts clears
+        // without waiting up to 15s for the next tiering heartbeat before DeleteVolume can proceed.
+        if !self.state.cfg.controller_internal_addr.is_empty() {
+            let remaining: Vec<String> = self.state.mounts.iter().map(|e| e.key().clone()).collect();
+            let st_notify = self.state.clone();
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                st_notify.report_mounted_volumes(remaining),
+            )
+            .await;
+        }
 
         tracing::info!(vol_id = %vol_id, "CSI NodeUnstageVolume unmounted");
         Ok(Response::new(NodeUnstageVolumeResponse {}))
@@ -1312,17 +1359,21 @@ impl Node for ArcioNodeSvc {
                 "node daemon has handed off FUSE sessions to successor Pod",
             ));
         }
-        let (fs, sc_params, ns, pvc_name, is_rwo) = {
+        let (fs, sc_params, ns, pvc_name, is_rwo, cur_cap) = {
             let Some(mv) = self.state.mounts.get(&req.volume_id) else {
                 return Err(Status::not_found("volume not staged on this node"));
             };
-            let is_rwo = mv.fs.policy.read().is_rwo;
+            let p = mv.fs.policy.read();
+            let is_rwo = p.is_rwo;
+            let cur_cap = p.logical_quota;
+            drop(p);
             (
                 mv.fs.clone(),
                 mv.sc_params.clone(),
                 mv.fs.vol_meta.namespace.clone(),
                 mv.fs.vol_meta.pvc_name.clone(),
                 is_rwo,
+                cur_cap,
             )
         };
         let ann = self
@@ -1331,10 +1382,16 @@ impl Node for ArcioNodeSvc {
             .await
             .map(|(_, a)| a)
             .unwrap_or_default();
-        let new_policy = VolumePolicy::from_params(new_cap, &sc_params, &ann, is_rwo);
+        let effective_cap = new_cap.max(cur_cap);
+        let new_policy = VolumePolicy::from_params(effective_cap, &sc_params, &ann, is_rwo);
         fs.update_policy(new_policy);
+        tracing::info!(
+            vol_id = %req.volume_id,
+            new_capacity = effective_cap,
+            "CSI NodeExpandVolume updated live policy"
+        );
         Ok(Response::new(NodeExpandVolumeResponse {
-            capacity_bytes: new_cap,
+            capacity_bytes: effective_cap,
         }))
     }
 
@@ -1371,6 +1428,34 @@ impl Node for ArcioNodeSvc {
             accessible_topology: None,
         }))
     }
+}
+
+fn extract_pvc_capacity_bytes(pvc: &PersistentVolumeClaim) -> i64 {
+    let status_cap = pvc
+        .status
+        .as_ref()
+        .and_then(|s| s.capacity.as_ref())
+        .and_then(|m| m.get("storage"))
+        .and_then(|q| parse_k8s_quantity(&q.0).ok())
+        .unwrap_or(0) as i64;
+    let alloc_cap = pvc
+        .status
+        .as_ref()
+        .and_then(|s| s.allocated_resources.as_ref())
+        .and_then(|m| m.get("storage"))
+        .and_then(|q| parse_k8s_quantity(&q.0).ok())
+        .unwrap_or(0) as i64;
+    let best_status = status_cap.max(alloc_cap);
+    if best_status > 0 {
+        return best_status;
+    }
+    pvc.spec
+        .as_ref()
+        .and_then(|s| s.resources.as_ref())
+        .and_then(|r| r.requests.as_ref())
+        .and_then(|m| m.get("storage"))
+        .and_then(|q| parse_k8s_quantity(&q.0).ok())
+        .unwrap_or(0) as i64
 }
 
 fn is_already_unmounted_err(e: &anyhow::Error) -> bool {
@@ -1805,7 +1890,7 @@ pub async fn run_node(cfg: NodeConfig) -> Result<()> {
                     continue;
                 };
                 if let Some(mv) = st_ann.mounts.get(&vid) {
-                    let cap = if k8s_cap > 0 { k8s_cap } else { cur_cap };
+                    let cap = if k8s_cap > 0 { k8s_cap.max(cur_cap) } else { cur_cap };
                     let new_policy = VolumePolicy::from_params(cap, &sc_params, &ann, is_rwo);
                     let changed = *mv.fs.policy.read() != new_policy;
                     if changed {
@@ -1850,56 +1935,13 @@ pub async fn run_node(cfg: NodeConfig) -> Result<()> {
                     .collect()
             };
 
-            let mut rpc_succeeded = false;
-            let owned: HashSet<String> = if !st_tier.cfg.controller_internal_addr.is_empty() {
-                let mut claimed_opt: Option<HashSet<String>> = None;
-                for &delay_ms in &[50u64, 150, 300, 0] {
-                    let Some(ch) = st_tier.get_ctrl_channel().await else {
-                        if delay_ms > 0 {
-                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                            continue;
-                        }
-                        break;
-                    };
-                    let mut cli = ArcioInternalClient::new(ch);
-                    let mut req = Request::new(ClaimTieringOwnershipRequest {
-                        node_id: st_tier.cfg.node_name.clone(),
-                        mounted_volume_ids: mounted_vols.clone(),
-                    });
-                    if let Some(ref tok) = st_tier.cfg.internal_token {
-                        if let Ok(mv) = tok.parse() {
-                            req.metadata_mut().insert(INTERNAL_TOKEN_HEADER, mv);
-                        }
-                    }
-                    match cli.claim_tiering_ownership(req).await {
-                        Ok(r) => {
-                            rpc_succeeded = true;
-                            claimed_opt = Some(r.into_inner().owned_volume_ids.into_iter().collect());
-                            break;
-                        }
-                        Err(status) => {
-                            if matches!(
-                                status.code(),
-                                tonic::Code::FailedPrecondition
-                                    | tonic::Code::Unavailable
-                                    | tonic::Code::Unknown
-                                    | tonic::Code::DeadlineExceeded
-                            ) {
-                                st_tier.apply_leader_redirect(&status);
-                                st_tier.reset_ctrl_channel().await;
-                                if delay_ms > 0 {
-                                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                                    continue;
-                                }
-                            }
-                            break;
-                        }
-                    }
+            let (rpc_succeeded, owned) = if !st_tier.cfg.controller_internal_addr.is_empty() {
+                match st_tier.report_mounted_volumes(mounted_vols).await {
+                    Some(set) => (true, set),
+                    None => (false, rwo_only_fallback()),
                 }
-                claimed_opt.unwrap_or_else(rwo_only_fallback)
             } else {
-                rpc_succeeded = true;
-                rwo_only_fallback()
+                (true, rwo_only_fallback())
             };
             // Only clear `had_mounts` once empty-list unmount notification actually reached Controller Leader!
             if !mounted_info.is_empty() {
@@ -2197,5 +2239,43 @@ mod tests {
         assert!(ro_ok.is_ok());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_extract_pvc_capacity_prefers_allocated_and_falls_back_to_request() {
+        use k8s_openapi::api::core::v1::{
+            PersistentVolumeClaimSpec, PersistentVolumeClaimStatus, VolumeResourceRequirements,
+        };
+        use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
+        use std::collections::BTreeMap;
+
+        let mut pvc = PersistentVolumeClaim {
+            spec: Some(PersistentVolumeClaimSpec {
+                resources: Some(VolumeResourceRequirements {
+                    requests: Some(BTreeMap::from([(
+                        "storage".to_string(),
+                        Quantity("1Gi".to_string()),
+                    )])),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(extract_pvc_capacity_bytes(&pvc), 1024 * 1024 * 1024);
+
+        // During controller->node resize handoff, allocated_resources may advance ahead of status.capacity
+        pvc.status = Some(PersistentVolumeClaimStatus {
+            capacity: Some(BTreeMap::from([(
+                "storage".to_string(),
+                Quantity("1Gi".to_string()),
+            )])),
+            allocated_resources: Some(BTreeMap::from([(
+                "storage".to_string(),
+                Quantity("2Gi".to_string()),
+            )])),
+            ..Default::default()
+        });
+        assert_eq!(extract_pvc_capacity_bytes(&pvc), 2 * 1024 * 1024 * 1024);
     }
 }

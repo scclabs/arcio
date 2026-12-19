@@ -76,7 +76,7 @@ flowchart TB
 
 官方正式制品均发布至 GitHub Container Registry（`ghcr.io`）与 [GitHub Releases](https://github.com/scclabs/arcio/releases)：
 
-* **Helm Chart (OCI)**：`oci://ghcr.io/scclabs/charts/arcio`（默认拉取最新已发布版本，如需锁定版本可追加 `--version <version>`，例如 `--version 0.1.0`）
+* **Helm Chart (OCI)**：`oci://ghcr.io/scclabs/charts/arcio`（默认拉取最新已发布版本，如需锁定版本可追加 `--version <version>`，例如 `--version 0.2.0`）
 * **容器镜像**：`ghcr.io/scclabs/arcio:<version>`（Chart 默认已配置 `image.repository=ghcr.io/scclabs/arcio`，如需切换私有镜像源或版本可覆盖 `--set image.repository=... --set image.tag=...`）
 
 ```bash

@@ -1,6 +1,6 @@
 FROM alpine:3.20.3
 
-ARG VERSION=0.1.0
+ARG VERSION=0.2.0
 ARG REVISION=unknown
 
 LABEL org.opencontainers.image.source="https://github.com/scclabs/arcio"

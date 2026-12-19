@@ -1,7 +1,7 @@
 IMAGE ?= ghcr.io/scclabs/arcio:dev
 TARGET ?= x86_64-unknown-linux-musl
 DOCKER_PLATFORM ?= $(if $(findstring aarch64,$(TARGET)),linux/arm64,linux/amd64)
-VERSION ?= 0.1.0
+VERSION ?= 0.2.0
 REVISION ?= $(shell git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)
 CHART_VERSION ?= $(VERSION)
 
