@@ -97,8 +97,10 @@ impl TimeWheelBloom {
         }
         let idx = self.maybe_rotate();
         let (b1, b2) = self.hashes(ino);
-        let check_slots = (within_secs.div_ceil(self.slot_duration_secs) + 1) as usize;
-        let check_slots = check_slots.min(self.slots.len());
+        let check_slots = within_secs
+            .div_ceil(self.slot_duration_secs)
+            .saturating_add(1)
+            .min(self.slots.len() as u64) as usize;
         for off in 0..check_slots {
             let s_idx = (idx + self.slots.len() - off) % self.slots.len();
             let slot = &self.slots[s_idx];

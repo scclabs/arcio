@@ -299,6 +299,7 @@ impl QuotaTracker {
     ) {
         let _g = self.sync_write_lock.lock();
         self.sync_seq.fetch_add(1, Ordering::AcqRel);
+        std::sync::atomic::fence(Ordering::Release);
         self.synced.baseline_epoch.store(epoch, Ordering::Relaxed);
         self.local_logical_delta.store(logical, Ordering::Release);
         self.local_flash_delta.store(flash, Ordering::Release);
@@ -315,6 +316,7 @@ impl QuotaTracker {
             return;
         }
         self.sync_seq.fetch_add(1, Ordering::AcqRel);
+        std::sync::atomic::fence(Ordering::Release);
         if u.baseline_epoch > cur_epoch {
             // Reconcile epoch advanced: subtract previously synced local deltas (via fetch_sub)
             // instead of store(0) so concurrent/in-flight add_*() writes are never clobbered!
@@ -422,6 +424,7 @@ impl QuotaTracker {
     ) {
         let _g = self.sync_write_lock.lock();
         self.sync_seq.fetch_add(1, Ordering::AcqRel);
+        std::sync::atomic::fence(Ordering::Release);
         self.synced.baseline_epoch.store(epoch, Ordering::Relaxed);
         self.synced
             .remote_logical_base

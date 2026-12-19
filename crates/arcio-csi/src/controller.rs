@@ -1,15 +1,17 @@
+use crate::arcio_proto::arcio_internal_client::ArcioInternalClient;
 use crate::arcio_proto::arcio_internal_server::{ArcioInternal, ArcioInternalServer};
 use crate::arcio_proto::{
-    AllocateQuotaSliceRequest, AllocateQuotaSliceResponse, ClaimTieringOwnershipRequest,
-    ClaimTieringOwnershipResponse, TriggerWarmupRequest, TriggerWarmupResponse,
+    AllocateQuotaSliceRequest, AllocateQuotaSliceResponse, CheckVolumeInUseRequest,
+    CheckVolumeInUseResponse, ClaimTieringOwnershipRequest, ClaimTieringOwnershipResponse,
+    TriggerWarmupRequest, TriggerWarmupResponse,
 };
 use crate::csi_proto::controller_server::{Controller, ControllerServer};
 use crate::csi_proto::identity_server::{Identity, IdentityServer};
 use crate::csi_proto::*;
 use crate::metrics::{render_controller_metrics, VolumeLimitInfo};
 use crate::tiering::{
-    is_storage_id_shared, release_volume_stub_refs, run_controller_blob_gc_with_grace,
-    run_controller_vol_trash_reaper,
+    is_storage_id_shared, release_volume_stub_refs, remove_volume_payload_dirs,
+    run_controller_blob_gc_with_grace, run_controller_vol_trash_reaper,
 };
 use crate::{DRIVER_NAME, DRIVER_VERSION};
 use anyhow::Result;
@@ -28,11 +30,12 @@ use k8s_openapi::api::coordination::v1::Lease;
 use k8s_openapi::api::core::v1::{PersistentVolume, PersistentVolumeClaim};
 use kube::api::{Api, ListParams, PostParams};
 use parking_lot::{Mutex, RwLock};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tonic::transport::Endpoint;
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
@@ -44,15 +47,17 @@ const MAX_SLICE_INODES: i64 = 10_000;
 const LEASE_TTL_MS: u64 = 10_000;
 const TIERING_OWNER_TTL_MS: u64 = 45_000;
 const BLOB_GC_GRACE_SECS: u64 = 120;
+const LEADER_DELETE_GRACE_SECS: u64 = 20;
+const LEASE_LOCAL_VALIDITY_SECS: u64 = 12;
 
-/// Constant-time token comparison without length-based early return to avoid timing side channels.
+/// Constant-time token comparison via SHA-256 digest (zero length or prefix timing leak).
 pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    let max_len = a.len().max(b.len());
-    let mut diff: usize = a.len() ^ b.len();
-    for i in 0..max_len {
-        let x = a.get(i).copied().unwrap_or(0);
-        let y = b.get(i).copied().unwrap_or(0);
-        diff |= (x ^ y) as usize;
+    use sha2::{Digest, Sha256};
+    let ha = Sha256::digest(a);
+    let hb = Sha256::digest(b);
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= ha[i] ^ hb[i];
     }
     diff == 0
 }
@@ -76,19 +81,112 @@ pub struct TierOwnerEntry {
     last_seen_ms: u64,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Default)]
 struct LeaseGrant {
-    bytes: i64,
-    inodes: i64,
+    byte_grants: VecDeque<(i64, u64)>,
+    inode_grants: VecDeque<(i64, u64)>,
     bytes_granted_at_ms: u64,
     inodes_granted_at_ms: u64,
 }
+
+impl LeaseGrant {
+    fn prune_expired(&mut self, now_ms: u64) {
+        while let Some(&(_, ts)) = self.byte_grants.front() {
+            if now_ms.saturating_sub(ts) >= LEASE_TTL_MS {
+                self.byte_grants.pop_front();
+            } else {
+                break;
+            }
+        }
+        while let Some(&(_, ts)) = self.inode_grants.front() {
+            if now_ms.saturating_sub(ts) >= LEASE_TTL_MS {
+                self.inode_grants.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn deduct_absorbed(&mut self, absorbed_bytes: i64, absorbed_inodes: i64) {
+        let mut rem_b = absorbed_bytes.max(0);
+        while rem_b > 0 {
+            if let Some(front) = self.byte_grants.front_mut() {
+                if front.0 <= rem_b {
+                    rem_b -= front.0;
+                    self.byte_grants.pop_front();
+                } else {
+                    front.0 -= rem_b;
+                    rem_b = 0;
+                }
+            } else {
+                break;
+            }
+        }
+        let mut rem_i = absorbed_inodes.max(0);
+        while rem_i > 0 {
+            if let Some(front) = self.inode_grants.front_mut() {
+                if front.0 <= rem_i {
+                    rem_i -= front.0;
+                    self.inode_grants.pop_front();
+                } else {
+                    front.0 -= rem_i;
+                    rem_i = 0;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn live_bytes(&self, now_ms: u64) -> i64 {
+        let mut total = 0i64;
+        for &(amt, ts) in &self.byte_grants {
+            if amt > 0 && now_ms.saturating_sub(ts) < LEASE_TTL_MS {
+                total = total.saturating_add(amt);
+            }
+        }
+        total
+    }
+
+    fn live_inodes(&self, now_ms: u64) -> i64 {
+        let mut total = 0i64;
+        for &(amt, ts) in &self.inode_grants {
+            if amt > 0 && now_ms.saturating_sub(ts) < LEASE_TTL_MS {
+                total = total.saturating_add(amt);
+            }
+        }
+        total
+    }
+
+    fn is_empty(&self) -> bool {
+        self.byte_grants.is_empty() && self.inode_grants.is_empty()
+    }
+}
+
+struct VolLockCleanup {
+    state: Arc<ControllerState>,
+    vol_id: String,
+}
+
+impl Drop for VolLockCleanup {
+    fn drop(&mut self) {
+        self.state
+            .vol_op_locks
+            .remove_if(&self.vol_id, |_, lk| Arc::strong_count(lk) == 1);
+    }
+}
+
+type NodeVolDeltaMap = HashMap<(String, String), (u64, i64, i64)>;
 
 pub struct ControllerState {
     pub paths: PoolPaths,
     pub s3: Option<Arc<S3Client>>,
     pub internal_token: Option<String>,
     pub is_leader: AtomicBool,
+    pub shutting_down: AtomicBool,
+    pub has_k8s_ha: AtomicBool,
+    pub leader_elected_at: Mutex<Option<Instant>>,
+    pub lease_valid_until: Mutex<Option<Instant>>,
     /// Cached internal gRPC `ip:port` of the current Leader Pod (observed from K8s Lease annotation)
     pub leader_addr: RwLock<Option<String>>,
     pub summary: RwLock<ClusterSummary>,
@@ -96,8 +194,10 @@ pub struct ControllerState {
     pub volume_limits: RwLock<HashMap<String, VolumeLimitInfo>>,
     /// Serializes concurrent AllocateQuotaSlice & summary updates so RWX nodes cannot over-allocate
     lease_alloc_lock: Mutex<()>,
-    /// Per-(vol_id, node_id) time-bounded quota slice grants for RWX >= 95% tightening zone
+    /// Per-(vol_id, node_id) time-bounded FIFO quota slice grants for RWX >= 95% tightening zone
     leased_slices: DashMap<(String, String), LeaseGrant>,
+    /// Last aggregated slot delta per (vol_id, sanitized_node_id) -> (baseline_epoch, logical_delta, inode_delta)
+    prev_node_vol_deltas: Mutex<NodeVolDeltaMap>,
     /// Single Tiering Owner map: vol_id -> TierOwnerEntry
     pub tier_owners: DashMap<String, TierOwnerEntry>,
     /// Active mounts across ALL nodes: vol_id -> { node_id -> last_seen_ms }
@@ -120,22 +220,80 @@ impl ControllerState {
             s3,
             internal_token: internal_token.filter(|t| !t.is_empty()),
             is_leader: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
+            has_k8s_ha: AtomicBool::new(false),
+            leader_elected_at: Mutex::new(None),
+            lease_valid_until: Mutex::new(None),
             leader_addr: RwLock::new(None),
             summary: RwLock::new(initial_summary),
             volume_limits: RwLock::new(HashMap::new()),
             lease_alloc_lock: Mutex::new(()),
             leased_slices: DashMap::new(),
+            prev_node_vol_deltas: Mutex::new(HashMap::new()),
             tier_owners: DashMap::new(),
             active_mounts: DashMap::new(),
             vol_op_locks: DashMap::new(),
         })
     }
 
-    fn vol_lock(&self, vol_id: &str) -> Arc<tokio::sync::Mutex<()>> {
-        self.vol_op_locks
+    pub fn is_valid_leader(&self) -> bool {
+        if !self.is_leader.load(Ordering::Acquire) || self.shutting_down.load(Ordering::Acquire) {
+            return false;
+        }
+        if self.has_k8s_ha.load(Ordering::Acquire) {
+            self.lease_valid_until
+                .lock()
+                .is_some_and(|deadline| Instant::now() < deadline)
+        } else {
+            true
+        }
+    }
+
+    fn is_leader_delete_ready(&self) -> bool {
+        if !self.has_k8s_ha.load(Ordering::Acquire) {
+            return true;
+        }
+        self.leader_elected_at
+            .lock()
+            .is_some_and(|t| t.elapsed() >= Duration::from_secs(LEADER_DELETE_GRACE_SECS))
+    }
+
+    async fn lock_vol(self: &Arc<Self>, vol_id: &str) -> (VolLockCleanup, tokio::sync::OwnedMutexGuard<()>) {
+        // Tuple fields drop in order? No! Local variables drop in reverse declaration order,
+        // and tuple elements drop left-to-right! So return `(cleanup, guard)` and destructure
+        // `let (_cleanup, _vguard) = ...` so `_vguard` drops FIRST (releasing Arc ref) and
+        // `_cleanup` drops SECOND (observing `strong_count == 1` and removing the map entry!).
+        let lk = self
+            .vol_op_locks
             .entry(vol_id.to_string())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone()
+            .clone();
+        let guard = lk.lock_owned().await;
+        (
+            VolLockCleanup {
+                state: self.clone(),
+                vol_id: vol_id.to_string(),
+            },
+            guard,
+        )
+    }
+
+    fn check_local_volume_in_use(&self, vol_id: &str) -> Option<String> {
+        let now = now_millis();
+        if let Some(nodes) = self.active_mounts.get(vol_id) {
+            if let Some((node_id, _)) = nodes
+                .iter()
+                .find(|(_, ts)| now.saturating_sub(**ts) < TIERING_OWNER_TTL_MS)
+            {
+                return Some(node_id.clone());
+            }
+        }
+        if let Some(owner) = self.tier_owners.get(vol_id) {
+            if now.saturating_sub(owner.last_seen_ms) < TIERING_OWNER_TTL_MS {
+                return Some(owner.node_id.clone());
+            }
+        }
+        None
     }
 
     fn not_leader_status(&self) -> Status {
@@ -218,6 +376,7 @@ impl ControllerState {
         let now_ms = now_millis();
         let mut active_nodes = Vec::new();
         let mut node_seqs = HashMap::new();
+        let mut cur_node_vol_deltas: HashMap<(String, String), (u64, i64, i64)> = HashMap::new();
         if let Ok(rd) = std::fs::read_dir(&stats_dir) {
             for ent in rd.flatten() {
                 let fname = ent.file_name().to_string_lossy().to_string();
@@ -232,7 +391,7 @@ impl ControllerState {
                     let node = node.to_string();
                     node_seqs.insert(node.clone(), hdr.seq_no);
                     if now_ms.saturating_sub(hdr.timestamp_ms) < 30_000 {
-                        active_nodes.push(node);
+                        active_nodes.push(node.clone());
                     }
                     for d in deltas {
                         let key = hex::encode(d.vol_uuid);
@@ -247,6 +406,10 @@ impl ControllerState {
                             e.s3_used = e.s3_used.saturating_add(d.s3_delta);
                             e.trash_used = e.trash_used.saturating_add(d.trash_delta);
                             e.inodes_used = e.inodes_used.saturating_add(d.inode_delta);
+                            cur_node_vol_deltas.insert(
+                                (e.vol_id.clone(), node.clone()),
+                                (d.baseline_epoch, d.logical_delta, d.inode_delta),
+                            );
                         }
                         e.meta_ops = e.meta_ops.saturating_add(d.meta_ops);
                         e.read_flash_bytes = e.read_flash_bytes.saturating_add(d.read_flash_bytes);
@@ -282,12 +445,33 @@ impl ControllerState {
             let _alloc_guard = self.lease_alloc_lock.lock();
             *self.summary.write() = summary;
 
-            // Expire only aged quota slice leases (10s TTL) atomically with summary refresh
-            self.leased_slices.retain(|_, g| {
-                let b_live = g.bytes > 0 && now_ms.saturating_sub(g.bytes_granted_at_ms) < LEASE_TTL_MS;
-                let i_live =
-                    g.inodes > 0 && now_ms.saturating_sub(g.inodes_granted_at_ms) < LEASE_TTL_MS;
-                b_live || i_live
+            // Compute newly absorbed per-(vol_id, node) positive deltas and deduct them FIFO from
+            // outstanding tightening-zone leases so written bytes are NEVER double-counted for 10s!
+            let mut prev_map = self.prev_node_vol_deltas.lock();
+            let mut absorbed: HashMap<(String, String), (i64, i64)> = HashMap::new();
+            for ((vid, node), &(ep, ld, id)) in &cur_node_vol_deltas {
+                let (db, di) = match prev_map.get(&(vid.clone(), node.clone())) {
+                    Some(&(prev_ep, prev_l, prev_i)) if prev_ep == ep => (
+                        ld.saturating_sub(prev_l).max(0),
+                        id.saturating_sub(prev_i).max(0),
+                    ),
+                    _ => (ld.max(0), id.max(0)),
+                };
+                if db > 0 || di > 0 {
+                    absorbed.insert((vid.clone(), node.clone()), (db, di));
+                }
+            }
+            *prev_map = cur_node_vol_deltas;
+            drop(prev_map);
+
+            // Deduct absorbed slot deltas & expire individually aged FIFO grants atomically
+            self.leased_slices.retain(|k, g| {
+                let san_node = arcio_common::sanitize_name(&k.1);
+                if let Some(&(db, di)) = absorbed.get(&(k.0.clone(), san_node)) {
+                    g.deduct_absorbed(db, di);
+                }
+                g.prune_expired(now_ms);
+                !g.is_empty()
             });
         }
         self.tier_owners
@@ -434,6 +618,11 @@ impl Controller for ArcioControllerSvc {
             .get("volTrashDays")
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(7);
+        let count_trash_in_quota = req
+            .parameters
+            .get("countTrashInQuota")
+            .map(|v| v.eq_ignore_ascii_case("true"))
+            .unwrap_or(true);
         let s3_prefix = self
             .state
             .s3
@@ -441,79 +630,99 @@ impl Controller for ArcioControllerSvc {
             .map(|s| s.prefix().to_string())
             .unwrap_or_default();
 
-        let vlock = self.state.vol_lock(&vol_id);
-        let _vguard = vlock.lock().await;
+        let (_vcleanup, _vguard) = self.state.lock_vol(&vol_id).await;
 
         let paths = self.state.paths.clone();
         let vid_c = vol_id.clone();
         let ns_c = ns.clone();
         let pvc_c = pvc.clone();
         let pv_c = pv.clone();
+        let req_cr = req.capacity_range;
 
-        let vol_root = tokio::task::spawn_blocking(move || -> Result<PathBuf, Status> {
-            let vol_root = paths
-                .volume_root(&vid_c)
-                .map_err(|e| Status::invalid_argument(e.to_string()))?;
-            let data_dir = paths
-                .volume_data_dir(&vid_c)
-                .map_err(|e| Status::invalid_argument(e.to_string()))?;
-            let trash_dir = paths
-                .volume_trash_dir(&vid_c)
-                .map_err(|e| Status::invalid_argument(e.to_string()))?;
-            let meta_path = paths
-                .volume_meta_path(&vid_c)
-                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let (vol_root, final_cap) =
+            tokio::task::spawn_blocking(move || -> Result<(PathBuf, i64), Status> {
+                let vol_root = paths
+                    .volume_root(&vid_c)
+                    .map_err(|e| Status::invalid_argument(e.to_string()))?;
+                let data_dir = paths
+                    .volume_data_dir(&vid_c)
+                    .map_err(|e| Status::invalid_argument(e.to_string()))?;
+                let trash_dir = paths
+                    .volume_trash_dir(&vid_c)
+                    .map_err(|e| Status::invalid_argument(e.to_string()))?;
+                let meta_path = paths
+                    .volume_meta_path(&vid_c)
+                    .map_err(|e| Status::invalid_argument(e.to_string()))?;
 
-            // Guard against cross-PVC pathPattern collision (SEC-08); fail closed on corrupt .meta.json
-            if meta_path.exists() {
-                let existing = VolumeMeta::load(&meta_path).map_err(|e| {
-                    Status::internal(format!(
-                        "existing volume '{}' has unreadable .meta.json: {}",
-                        vid_c, e
-                    ))
-                })?;
-                if existing.namespace != ns_c
-                    || existing.pvc_name != pvc_c
-                    || existing.pv_name != pv_c
-                {
-                    return Err(Status::already_exists(format!(
-                        "volume path '{}' already owned by {}/{} ({})",
-                        vid_c, existing.namespace, existing.pvc_name, existing.pv_name
-                    )));
+                let mut effective_cap = cap;
+                // Guard against cross-PVC pathPattern collision (SEC-08); fail closed on corrupt .meta.json
+                if meta_path.exists() {
+                    let existing = VolumeMeta::load(&meta_path).map_err(|e| {
+                        Status::internal(format!(
+                            "existing volume '{}' has unreadable .meta.json: {}",
+                            vid_c, e
+                        ))
+                    })?;
+                    if existing.namespace != ns_c
+                        || existing.pvc_name != pvc_c
+                        || existing.pv_name != pv_c
+                    {
+                        return Err(Status::already_exists(format!(
+                            "volume path '{}' already owned by {}/{} ({})",
+                            vid_c, existing.namespace, existing.pvc_name, existing.pv_name
+                        )));
+                    }
+                    if existing.capacity_bytes > 0 {
+                        if let Some(cr) = req_cr {
+                            if (cr.required_bytes > 0
+                                && existing.capacity_bytes < cr.required_bytes)
+                                || (cr.limit_bytes > 0
+                                    && existing.capacity_bytes > cr.limit_bytes)
+                            {
+                                return Err(Status::already_exists(format!(
+                                    "volume '{}' already exists with incompatible capacity {} bytes",
+                                    vid_c, existing.capacity_bytes
+                                )));
+                            }
+                        }
+                        effective_cap = existing.capacity_bytes;
+                    }
                 }
-            }
 
-            std::fs::create_dir_all(&data_dir)
-                .map_err(|e| Status::internal(format!("mkdir data failed: {}", e)))?;
-            std::fs::create_dir_all(&trash_dir)
-                .map_err(|e| Status::internal(format!("mkdir trash failed: {}", e)))?;
-            let _ = set_path_mode(&trash_dir, 0o755);
+                std::fs::create_dir_all(&data_dir)
+                    .map_err(|e| Status::internal(format!("mkdir data failed: {}", e)))?;
+                std::fs::create_dir_all(&trash_dir)
+                    .map_err(|e| Status::internal(format!("mkdir trash failed: {}", e)))?;
+                let _ = set_path_mode(&trash_dir, 0o755);
 
-            if !meta_path.exists() {
-                let meta = VolumeMeta::new(vid_c, ns_c, pvc_c, pv_c, vol_trash_days, s3_prefix);
-                meta.save_atomic(&meta_path)
-                    .map_err(|e| Status::internal(format!("save .meta.json failed: {}", e)))?;
-            }
-            Ok(vol_root)
-        })
-        .await
-        .map_err(|e| Status::internal(format!("join error: {}", e)))??;
+                if !meta_path.exists() {
+                    let mut meta =
+                        VolumeMeta::new(vid_c, ns_c, pvc_c, pv_c, vol_trash_days, s3_prefix);
+                    meta.capacity_bytes = effective_cap;
+                    meta.count_trash_in_quota = count_trash_in_quota;
+                    meta.save_atomic(&meta_path)
+                        .map_err(|e| Status::internal(format!("save .meta.json failed: {}", e)))?;
+                }
+                Ok((vol_root, effective_cap))
+            })
+            .await
+            .map_err(|e| Status::internal(format!("join error: {}", e)))??;
 
         let mut volume_context = req.parameters.clone();
-        volume_context.insert("capacityBytes".to_string(), cap.to_string());
+        volume_context.insert("capacityBytes".to_string(), final_cap.to_string());
         volume_context.insert("namespace".to_string(), ns);
         volume_context.insert("pvcName".to_string(), pvc);
 
         tracing::info!(
             vol_id = %vol_id,
-            capacity_bytes = cap,
+            capacity_bytes = final_cap,
             root = %vol_root.display(),
             "CSI CreateVolume succeeded"
         );
 
         Ok(Response::new(CreateVolumeResponse {
             volume: Some(Volume {
-                capacity_bytes: cap,
+                capacity_bytes: final_cap,
                 volume_id: vol_id,
                 volume_context,
                 content_source: None,
@@ -531,29 +740,84 @@ impl Controller for ArcioControllerSvc {
         validate_vol_id(&vol_id)
             .map_err(|e| Status::invalid_argument(format!("invalid volume_id: {}", e)))?;
 
-        let vlock = self.state.vol_lock(&vol_id);
-        let _vguard = vlock.lock().await;
+        let (_vcleanup, _vguard) = self.state.lock_vol(&vol_id).await;
 
-        let now = now_millis();
-        // Refuse deletion while ANY node still holds a recent mount heartbeat
-        if let Some(nodes) = self.state.active_mounts.get(&vol_id) {
-            if let Some((node_id, _)) = nodes
-                .iter()
-                .find(|(_, ts)| now.saturating_sub(**ts) < TIERING_OWNER_TTL_MS)
-            {
+        // Authoritative active-mount safety check across 2-replica HA deployments:
+        // - Leader enforces post-election warmup grace (20s) + checks local active_mounts/tier_owners.
+        // - Standby queries Leader via `CheckVolumeInUse` RPC and fails closed if Leader is unreachable/not ready.
+        if self.state.is_valid_leader() {
+            if !self.state.is_leader_delete_ready() {
+                return Err(Status::unavailable(
+                    "controller leader warming up mount table after election; retry shortly",
+                ));
+            }
+            if let Some(node_id) = self.state.check_local_volume_in_use(&vol_id) {
                 return Err(Status::failed_precondition(format!(
                     "volume '{}' is still actively mounted on node '{}'",
                     vol_id, node_id
                 )));
             }
-        }
-        if let Some(owner) = self.state.tier_owners.get(&vol_id) {
-            if now.saturating_sub(owner.last_seen_ms) < TIERING_OWNER_TTL_MS {
+        } else if self.state.has_k8s_ha.load(Ordering::Acquire) {
+            let leader_addr = self.state.leader_addr.read().clone().ok_or_else(|| {
+                Status::unavailable(
+                    "standby controller cannot reach leader to verify volume mount status",
+                )
+            })?;
+            let endpoint_url =
+                if leader_addr.starts_with("http://") || leader_addr.starts_with("https://") {
+                    leader_addr
+                } else {
+                    format!("http://{}", leader_addr)
+                };
+            let ep = Endpoint::from_shared(endpoint_url).map_err(|e| {
+                Status::unavailable(format!("invalid leader_addr for mount check: {}", e))
+            })?;
+            let ch = ep
+                .connect_timeout(Duration::from_secs(2))
+                .timeout(Duration::from_secs(3))
+                .connect()
+                .await
+                .map_err(|e| {
+                    Status::unavailable(format!(
+                        "failed to connect to controller leader for mount check: {}",
+                        e
+                    ))
+                })?;
+            let mut cli = ArcioInternalClient::new(ch);
+            let mut creq = Request::new(CheckVolumeInUseRequest {
+                volume_id: vol_id.clone(),
+            });
+            if let Some(ref t) = self.state.internal_token {
+                if let Ok(mv) = t.parse() {
+                    creq.metadata_mut().insert(INTERNAL_TOKEN_HEADER, mv);
+                }
+            }
+            let cresp = cli
+                .check_volume_in_use(creq)
+                .await
+                .map_err(|e| {
+                    Status::unavailable(format!(
+                        "leader CheckVolumeInUse RPC failed; failing closed: {}",
+                        e
+                    ))
+                })?
+                .into_inner();
+            if !cresp.leader_ready {
+                return Err(Status::unavailable(
+                    "controller leader warming up mount table after election; retry shortly",
+                ));
+            }
+            if cresp.in_use {
                 return Err(Status::failed_precondition(format!(
                     "volume '{}' is still actively mounted on node '{}'",
-                    vol_id, owner.node_id
+                    vol_id, cresp.mounted_node_id
                 )));
             }
+        } else if let Some(node_id) = self.state.check_local_volume_in_use(&vol_id) {
+            return Err(Status::failed_precondition(format!(
+                "volume '{}' is still actively mounted on node '{}'",
+                vol_id, node_id
+            )));
         }
 
         let paths = self.state.paths.clone();
@@ -623,47 +887,88 @@ impl Controller for ArcioControllerSvc {
                 is_storage_id_shared(&p_chk, &sid_chk, Some(&vid_chk), None)
             })
             .await
-            .map_err(|e| Status::internal(format!("join error: {}", e)))?;
+            .map_err(|e| Status::internal(format!("join error: {}", e)))?
+            .map_err(|e| {
+                Status::internal(format!(
+                    "failed to verify storage_id sharing (failing closed): {}",
+                    e
+                ))
+            })?;
 
-            if !shared {
-                // Propagate S3 deletion errors instead of silently orphaning cloud objects
+            if shared {
+                let paths = self.state.paths.clone();
+                let vid_c = vol_id.clone();
+                let sid_c = storage_id.clone();
+                tokio::task::spawn_blocking(move || -> Result<(), Status> {
+                    let vol_root = paths
+                        .volume_root(&vid_c)
+                        .map_err(|e| Status::invalid_argument(e.to_string()))?;
+                    if vol_root.exists() {
+                        release_volume_stub_refs(&paths, &sid_c, &vol_root).map_err(|e| {
+                            Status::internal(format!("release_volume_stub_refs failed: {}", e))
+                        })?;
+                    }
+                    match std::fs::remove_dir_all(&vol_root) {
+                        Ok(()) => Ok(()),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                        Err(e) => Err(Status::internal(format!("remove_dir_all failed: {}", e))),
+                    }
+                })
+                .await
+                .map_err(|e| Status::internal(format!("join error: {}", e)))??;
+            } else {
+                // Step 1: Remove local payload dirs (`data/` + `.trash/`) BEFORE S3 deletion while keeping `.meta.json`
+                let paths_pay = self.state.paths.clone();
+                let vid_pay = vol_id.clone();
+                tokio::task::spawn_blocking(move || -> Result<(), Status> {
+                    let vol_root = paths_pay
+                        .volume_root(&vid_pay)
+                        .map_err(|e| Status::invalid_argument(e.to_string()))?;
+                    if vol_root.exists() {
+                        remove_volume_payload_dirs(&vol_root).map_err(|e| {
+                            Status::internal(format!("remove payload dirs failed: {}", e))
+                        })?;
+                    }
+                    Ok(())
+                })
+                .await
+                .map_err(|e| Status::internal(format!("join error: {}", e)))??;
+
+                // Step 2: Delete S3 prefix (propagating errors; `.meta.json` stays intact for retry)
                 if let Some(ref s3) = self.state.s3 {
                     s3.delete_volume_prefix(&storage_id)
                         .await
                         .map_err(|e| Status::internal(format!("S3 prefix deletion failed: {}", e)))?;
                 }
-            }
-            let paths = self.state.paths.clone();
-            let vid_c = vol_id.clone();
-            let sid_c = storage_id.clone();
-            tokio::task::spawn_blocking(move || -> Result<(), Status> {
-                let vol_root = paths
-                    .volume_root(&vid_c)
-                    .map_err(|e| Status::invalid_argument(e.to_string()))?;
-                if shared {
-                    if vol_root.exists() {
-                        release_volume_stub_refs(&paths, &sid_c, &vol_root);
+
+                // Step 3: Remove blob ledger dir and outer volume dir (including `.meta.json`)
+                let paths = self.state.paths.clone();
+                let vid_c = vol_id.clone();
+                let sid_c = storage_id.clone();
+                tokio::task::spawn_blocking(move || -> Result<(), Status> {
+                    let vol_root = paths
+                        .volume_root(&vid_c)
+                        .map_err(|e| Status::invalid_argument(e.to_string()))?;
+                    if let Ok(bdir) = paths.volume_blobs_dir(&sid_c) {
+                        if bdir.exists() {
+                            std::fs::remove_dir_all(bdir).map_err(|e| {
+                                Status::internal(format!("remove blobs dir failed: {}", e))
+                            })?;
+                        }
                     }
-                } else if let Ok(bdir) = paths.volume_blobs_dir(&sid_c) {
-                    let _ = std::fs::remove_dir_all(bdir);
-                }
-                match std::fs::remove_dir_all(&vol_root) {
-                    Ok(()) => Ok(()),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                    Err(e) => Err(Status::internal(format!("remove_dir_all failed: {}", e))),
-                }
-            })
-            .await
-            .map_err(|e| Status::internal(format!("join error: {}", e)))??;
+                    match std::fs::remove_dir_all(&vol_root) {
+                        Ok(()) => Ok(()),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                        Err(e) => Err(Status::internal(format!("remove_dir_all failed: {}", e))),
+                    }
+                })
+                .await
+                .map_err(|e| Status::internal(format!("join error: {}", e)))??;
+            }
             tracing::info!(vol_id = %vol_id, storage_id = %storage_id, shared, "CSI DeleteVolume permanently removed PVC");
         }
         self.state.tier_owners.remove(&vol_id);
         self.state.active_mounts.remove(&vol_id);
-        drop(_vguard);
-        drop(vlock);
-        self.state
-            .vol_op_locks
-            .remove_if(&vol_id, |_, lk| Arc::strong_count(lk) == 1);
         Ok(Response::new(DeleteVolumeResponse {}))
     }
 
@@ -782,22 +1087,41 @@ impl Controller for ArcioControllerSvc {
             ));
         }
 
-        let vlock = self.state.vol_lock(&req.volume_id);
-        let _vguard = vlock.lock().await;
+        let (_vcleanup, _vguard) = self.state.lock_vol(&req.volume_id).await;
 
         let st = self.state.clone();
         let vid = req.volume_id.clone();
-        let exists = tokio::task::spawn_blocking(move || st.volume_exists(&vid))
-            .await
-            .map_err(|e| Status::internal(format!("join error: {}", e)))?;
-        if !exists {
-            return Err(Status::not_found(format!(
-                "volume '{}' not found",
-                req.volume_id
-            )));
-        }
+        let req_bytes = cr.required_bytes;
+        let persisted_cap = tokio::task::spawn_blocking(move || -> Result<i64, Status> {
+            if !st.volume_exists(&vid) {
+                return Err(Status::not_found(format!("volume '{}' not found", vid)));
+            }
+            let mut cap = req_bytes;
+            if let Ok(meta_path) = st.paths.volume_meta_path(&vid) {
+                if meta_path.exists() {
+                    let mut meta = VolumeMeta::load(&meta_path).map_err(|e| {
+                        Status::internal(format!("load .meta.json failed: {}", e))
+                    })?;
+                    match meta.capacity_bytes.cmp(&cap) {
+                        std::cmp::Ordering::Greater => {
+                            cap = meta.capacity_bytes;
+                        }
+                        std::cmp::Ordering::Less => {
+                            meta.capacity_bytes = cap;
+                            meta.save_atomic(&meta_path).map_err(|e| {
+                                Status::internal(format!("save .meta.json failed: {}", e))
+                            })?;
+                        }
+                        std::cmp::Ordering::Equal => {}
+                    }
+                }
+            }
+            Ok(cap)
+        })
+        .await
+        .map_err(|e| Status::internal(format!("join error: {}", e)))??;
 
-        let mut cap = cr.required_bytes;
+        let mut cap = persisted_cap;
         {
             let mut lims = self.state.volume_limits.write();
             if let Some(entry) = lims.get_mut(&req.volume_id) {
@@ -816,7 +1140,8 @@ impl Controller for ArcioControllerSvc {
         );
         Ok(Response::new(ControllerExpandVolumeResponse {
             capacity_bytes: cap,
-            node_expansion_required: false,
+            // Trigger immediate CSI NodeExpandVolume so mounted pods see updated df/quota immediately
+            node_expansion_required: true,
         }))
     }
 }
@@ -838,7 +1163,7 @@ impl ArcioInternal for ArcioInternalSvc {
         request: Request<AllocateQuotaSliceRequest>,
     ) -> Result<Response<AllocateQuotaSliceResponse>, Status> {
         self.state.verify_internal_auth(&request)?;
-        if !self.state.is_leader.load(Ordering::Acquire) {
+        if !self.state.is_valid_leader() {
             return Err(self.state.not_leader_status());
         }
         let req = request.into_inner();
@@ -882,12 +1207,8 @@ impl ArcioInternal for ArcioInternalSvc {
             for entry in self.state.leased_slices.iter() {
                 if entry.key().0 == req.volume_id {
                     let g = entry.value();
-                    if g.bytes > 0 && now.saturating_sub(g.bytes_granted_at_ms) < LEASE_TTL_MS {
-                        leased_b = leased_b.saturating_add(g.bytes);
-                    }
-                    if g.inodes > 0 && now.saturating_sub(g.inodes_granted_at_ms) < LEASE_TTL_MS {
-                        leased_i = leased_i.saturating_add(g.inodes);
-                    }
+                    leased_b = leased_b.saturating_add(g.live_bytes(now));
+                    leased_i = leased_i.saturating_add(g.live_inodes(now));
                 }
             }
 
@@ -901,27 +1222,17 @@ impl ArcioInternal for ArcioInternalSvc {
             let granted_bytes = capped_req_b.min(avail_bytes);
             let granted_inodes = capped_req_i.min(avail_inodes);
 
-            // Only update lease timestamps when positive quota was actually granted (prevents 0-grant livelock!)
+            // Push each positive grant individually (prevents TTL refresh of older grants & 0-grant livelock!)
             if granted_bytes > 0 || granted_inodes > 0 {
                 let key = (req.volume_id, req.node_id);
-                let mut slot = self.state.leased_slices.entry(key).or_insert(LeaseGrant {
-                    bytes: 0,
-                    inodes: 0,
-                    bytes_granted_at_ms: 0,
-                    inodes_granted_at_ms: 0,
-                });
-                if now.saturating_sub(slot.bytes_granted_at_ms) >= LEASE_TTL_MS {
-                    slot.bytes = 0;
-                }
-                if now.saturating_sub(slot.inodes_granted_at_ms) >= LEASE_TTL_MS {
-                    slot.inodes = 0;
-                }
+                let mut slot = self.state.leased_slices.entry(key).or_default();
+                slot.prune_expired(now);
                 if granted_bytes > 0 {
-                    slot.bytes = slot.bytes.saturating_add(granted_bytes);
+                    slot.byte_grants.push_back((granted_bytes, now));
                     slot.bytes_granted_at_ms = now;
                 }
                 if granted_inodes > 0 {
-                    slot.inodes = slot.inodes.saturating_add(granted_inodes);
+                    slot.inode_grants.push_back((granted_inodes, now));
                     slot.inodes_granted_at_ms = now;
                 }
             }
@@ -944,7 +1255,7 @@ impl ArcioInternal for ArcioInternalSvc {
         request: Request<ClaimTieringOwnershipRequest>,
     ) -> Result<Response<ClaimTieringOwnershipResponse>, Status> {
         self.state.verify_internal_auth(&request)?;
-        if !self.state.is_leader.load(Ordering::Acquire) {
+        if !self.state.is_valid_leader() {
             return Err(self.state.not_leader_status());
         }
         let req = request.into_inner();
@@ -1032,6 +1343,48 @@ impl ArcioInternal for ArcioInternalSvc {
             "TriggerWarmup is handled directly on node loopback debug endpoint or via user.arc.warmup xattr",
         ))
     }
+
+    async fn check_volume_in_use(
+        &self,
+        request: Request<CheckVolumeInUseRequest>,
+    ) -> Result<Response<CheckVolumeInUseResponse>, Status> {
+        self.state.verify_internal_auth(&request)?;
+        if !self.state.is_valid_leader() {
+            return Err(self.state.not_leader_status());
+        }
+        let req = request.into_inner();
+        validate_vol_id(&req.volume_id)
+            .map_err(|e| Status::invalid_argument(format!("invalid volume_id: {}", e)))?;
+        let leader_ready = self.state.is_leader_delete_ready();
+        if let Some(node_id) = self.state.check_local_volume_in_use(&req.volume_id) {
+            Ok(Response::new(CheckVolumeInUseResponse {
+                in_use: true,
+                mounted_node_id: node_id,
+                leader_ready,
+            }))
+        } else {
+            Ok(Response::new(CheckVolumeInUseResponse {
+                in_use: false,
+                mounted_node_id: String::new(),
+                leader_ready,
+            }))
+        }
+    }
+}
+
+async fn http_limit_middleware(
+    sem: Arc<tokio::sync::Semaphore>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let Ok(_permit) = sem.try_acquire_owned() else {
+        return (StatusCode::TOO_MANY_REQUESTS, "too many requests\n").into_response();
+    };
+    match tokio::time::timeout(Duration::from_secs(15), next.run(req)).await {
+        Ok(resp) => resp,
+        Err(_) => (StatusCode::REQUEST_TIMEOUT, "request timeout\n").into_response(),
+    }
 }
 
 /// Monotonic tracker for K8s Lease expiry so clock skew across controller Pods cannot cause flapping.
@@ -1053,7 +1406,10 @@ pub async fn run_controller(cfg: ControllerConfig) -> Result<()> {
     let state = ControllerState::new(paths.clone(), cfg.s3.clone(), cfg.internal_token.clone());
 
     let k8s_client = match kube::Client::try_default().await {
-        Ok(c) => Some(c),
+        Ok(c) => {
+            state.has_k8s_ha.store(true, Ordering::Release);
+            Some(c)
+        }
         Err(e) => {
             tracing::warn!(
                 error = %e,
@@ -1064,7 +1420,7 @@ pub async fn run_controller(cfg: ControllerConfig) -> Result<()> {
         }
     };
 
-    // 1a. K8s Lease leader election (dedicated task so slow PV/PVC lists never stall Lease renewal)
+    // 1a. K8s Lease leader election (dedicated task with 4s RPC timeout & 12s local validity deadline)
     let st_k8s = state.clone();
     let ns = cfg.namespace.clone();
     let pod = cfg.pod_name.clone();
@@ -1073,36 +1429,80 @@ pub async fn run_controller(cfg: ControllerConfig) -> Result<()> {
     tokio::spawn(async move {
         let observer = Mutex::new(LeaseObserver::default());
         loop {
-            let mut is_leader = st_k8s.is_leader.load(Ordering::Acquire);
+            if st_k8s.shutting_down.load(Ordering::Acquire) {
+                break;
+            }
+            let was_leader = st_k8s.is_leader.load(Ordering::Acquire);
+            let mut is_leader = was_leader;
             if let Some(ref c) = k8s_lease {
-                let (leader, observed_leader_addr) = try_acquire_k8s_lease(
-                    c,
-                    &ns,
-                    "arcio-controller-leader",
-                    &pod,
-                    adv_addr.as_deref(),
-                    &observer,
+                let attempt_start = Instant::now();
+                let res = tokio::time::timeout(
+                    Duration::from_secs(4),
+                    try_acquire_k8s_lease(
+                        c,
+                        &ns,
+                        "arcio-controller-leader",
+                        &pod,
+                        adv_addr.as_deref(),
+                        &observer,
+                    ),
                 )
                 .await;
-                is_leader = leader;
-                st_k8s.is_leader.store(leader, Ordering::Release);
-                *st_k8s.leader_addr.write() = observed_leader_addr;
+                if st_k8s.shutting_down.load(Ordering::Acquire) {
+                    st_k8s.is_leader.store(false, Ordering::Release);
+                    *st_k8s.lease_valid_until.lock() = None;
+                    break;
+                }
+                match res {
+                    Ok((leader, observed_leader_addr)) => {
+                        is_leader = leader;
+                        if leader {
+                            *st_k8s.lease_valid_until.lock() =
+                                Some(attempt_start + Duration::from_secs(LEASE_LOCAL_VALIDITY_SECS));
+                            if !was_leader {
+                                *st_k8s.leader_elected_at.lock() = Some(Instant::now());
+                            }
+                        } else {
+                            *st_k8s.lease_valid_until.lock() = None;
+                            *st_k8s.leader_elected_at.lock() = None;
+                        }
+                        st_k8s.is_leader.store(leader, Ordering::Release);
+                        *st_k8s.leader_addr.write() = observed_leader_addr;
+                    }
+                    Err(_) => {
+                        tracing::warn!("K8s Lease acquire/renew timed out after 4s; stepping down");
+                        is_leader = false;
+                        *st_k8s.lease_valid_until.lock() = None;
+                        *st_k8s.leader_elected_at.lock() = None;
+                        st_k8s.is_leader.store(false, Ordering::Release);
+                    }
+                }
             }
             let sleep_secs = if is_leader { 3 } else { 2 };
             tokio::time::sleep(Duration::from_secs(sleep_secs)).await;
         }
     });
 
-    // 1b. Independent PVC/PV quota limit sync loop (leader only)
+    // 1b. Independent PVC/PV quota limit sync loop (5s on leader, 15s on standby for consistent /metrics)
     let st_lim = state.clone();
     let k8s_lim = k8s_client.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(5));
+        let mut standby_ticks = 0u32;
         loop {
             tick.tick().await;
-            if st_lim.is_leader.load(Ordering::Acquire) {
-                if let Some(ref c) = k8s_lim {
+            if st_lim.shutting_down.load(Ordering::Acquire) {
+                break;
+            }
+            if let Some(ref c) = k8s_lim {
+                if st_lim.is_valid_leader() {
+                    standby_ticks = 0;
                     sync_pvc_limits_from_k8s(c, &st_lim).await;
+                } else {
+                    if standby_ticks % 3 == 0 {
+                        sync_pvc_limits_from_k8s(c, &st_lim).await;
+                    }
+                    standby_ticks = standby_ticks.wrapping_add(1);
                 }
             }
         }
@@ -1114,7 +1514,10 @@ pub async fn run_controller(cfg: ControllerConfig) -> Result<()> {
         let mut tick = tokio::time::interval(Duration::from_secs(2));
         loop {
             tick.tick().await;
-            if st_agg.is_leader.load(Ordering::Acquire) {
+            if st_agg.shutting_down.load(Ordering::Acquire) {
+                break;
+            }
+            if st_agg.is_valid_leader() {
                 let st_run = st_agg.clone();
                 match tokio::task::spawn_blocking(move || st_run.aggregate_slots()).await {
                     Ok(Err(e)) => tracing::debug!(error = %e, "slot aggregation warning"),
@@ -1131,7 +1534,10 @@ pub async fn run_controller(cfg: ControllerConfig) -> Result<()> {
         let mut tick = tokio::time::interval(Duration::from_secs(60));
         loop {
             tick.tick().await;
-            if !st_gc.is_leader.load(Ordering::Acquire) {
+            if st_gc.shutting_down.load(Ordering::Acquire) {
+                break;
+            }
+            if !st_gc.is_valid_leader() {
                 continue;
             }
             if let Some(ref s3) = st_gc.s3 {
@@ -1147,6 +1553,7 @@ pub async fn run_controller(cfg: ControllerConfig) -> Result<()> {
     let metrics_listener = tokio::net::TcpListener::bind(&cfg.metrics_addr).await?;
     tracing::info!(addr = %cfg.metrics_addr, "controller metrics server listening");
     tokio::spawn(async move {
+        let http_sem = Arc::new(tokio::sync::Semaphore::new(64));
         let app = Router::new()
             .route("/healthz", get(|| async { "ok\n" }))
             .route(
@@ -1154,7 +1561,7 @@ pub async fn run_controller(cfg: ControllerConfig) -> Result<()> {
                 get(move || {
                     let s = st_ready.clone();
                     async move {
-                        if s.is_leader.load(Ordering::Acquire) {
+                        if s.is_valid_leader() {
                             (StatusCode::OK, "ready\n")
                         } else {
                             (StatusCode::SERVICE_UNAVAILABLE, "standby\n")
@@ -1167,26 +1574,36 @@ pub async fn run_controller(cfg: ControllerConfig) -> Result<()> {
                 get(move || {
                     let s = st_http.clone();
                     async move {
-                        if !s.is_leader.load(Ordering::Acquire) {
-                            return "# TYPE arcio_controller_is_leader gauge\narcio_controller_is_leader 0\n"
-                                .to_string();
-                        }
-                        let sum = s.summary.read().clone();
+                        let is_leader = s.is_valid_leader();
+                        let sum = if is_leader {
+                            s.summary.read().clone()
+                        } else {
+                            let path = s.paths.cluster_summary_path();
+                            tokio::task::spawn_blocking(move || {
+                                ClusterSummary::read(&path).unwrap_or_default()
+                            })
+                            .await
+                            .unwrap_or_default()
+                        };
                         let lim = s.volume_limits.read().clone();
-                        let mut out = String::from(
-                            "# TYPE arcio_controller_is_leader gauge\narcio_controller_is_leader 1\n",
+                        let mut out = format!(
+                            "# TYPE arcio_controller_is_leader gauge\narcio_controller_is_leader {}\n",
+                            if is_leader { 1 } else { 0 }
                         );
                         out.push_str(&render_controller_metrics(&sum, &lim));
                         out
                     }
                 }),
-            );
+            )
+            .layer(axum::middleware::from_fn(move |req, next| {
+                http_limit_middleware(http_sem.clone(), req, next)
+            }));
         if let Err(e) = axum::serve(metrics_listener, app).await {
             tracing::error!(error = %e, "controller metrics server exited");
         }
     });
 
-    // 5. Internal gRPC server (bind synchronously so address conflicts fail fast)
+    // 5. Internal gRPC server (bind synchronously with concurrency & timeout limits)
     let st_int = state.clone();
     let internal_addr: std::net::SocketAddr = cfg.internal_addr.parse()?;
     let int_listener = tokio::net::TcpListener::bind(internal_addr).await?;
@@ -1194,6 +1611,8 @@ pub async fn run_controller(cfg: ControllerConfig) -> Result<()> {
     tracing::info!(addr = %internal_addr, "controller internal gRPC listening");
     tokio::spawn(async move {
         if let Err(e) = tonic::transport::Server::builder()
+            .concurrency_limit_per_connection(64)
+            .timeout(Duration::from_secs(30))
             .add_service(ArcioInternalServer::new(ArcioInternalSvc { state: st_int }))
             .serve_with_incoming(int_stream)
             .await
@@ -1218,14 +1637,22 @@ pub async fn run_controller(cfg: ControllerConfig) -> Result<()> {
     let ns_sd = cfg.namespace.clone();
     let pod_sd = cfg.pod_name.clone();
     tonic::transport::Server::builder()
+        .concurrency_limit_per_connection(64)
+        .timeout(Duration::from_secs(60))
         .add_service(IdentityServer::new(ArcioIdentity))
         .add_service(ControllerServer::new(ArcioControllerSvc { state }))
         .serve_with_incoming_shutdown(uds_stream, async move {
             wait_for_shutdown_signal().await;
             tracing::info!("controller received shutdown signal; releasing leader Lease");
+            st_sd.shutting_down.store(true, Ordering::Release);
             st_sd.is_leader.store(false, Ordering::Release);
+            *st_sd.lease_valid_until.lock() = None;
             if let Some(ref c) = k8s_sd {
-                release_k8s_lease(c, &ns_sd, "arcio-controller-leader", &pod_sd).await;
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(4),
+                    release_k8s_lease(c, &ns_sd, "arcio-controller-leader", &pod_sd),
+                )
+                .await;
             }
         })
         .await?;
@@ -1403,6 +1830,8 @@ async fn try_acquire_k8s_lease(
                     .annotations
                     .get_or_insert_with(Default::default)
                     .insert(LEADER_ADDR_ANNOTATION.to_string(), addr.to_string());
+            } else if let Some(ann) = lease.metadata.annotations.as_mut() {
+                ann.remove(LEADER_ADDR_ANNOTATION);
             }
 
             // Optimistic concurrency CAS via resourceVersion preserved on `lease.metadata`
@@ -2068,6 +2497,133 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("10.244.1.25:9107")
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_quota_slice_absorbed_delta_deduction_expand_persistence_and_check_in_use() {
+        use arcio_common::{NodeSlotWriter, PvcStatDelta};
+        let dir = std::env::temp_dir().join(format!("arcio_ctrl_audit_{}", Uuid::new_v4()));
+        let paths = PoolPaths::new(&dir);
+        paths.ensure_base_dirs().unwrap();
+        let state = ControllerState::new(paths.clone(), None, Some("tok".into()));
+        state.is_leader.store(true, Ordering::Release);
+
+        let ctrl_svc = ArcioControllerSvc {
+            state: state.clone(),
+        };
+        let int_svc = ArcioInternalSvc {
+            state: state.clone(),
+        };
+
+        // 1. CreateVolume persists capacity_bytes & ControllerExpandVolume updates .meta.json + requires node expansion
+        let mount_cap = VolumeCapability {
+            access_type: Some(volume_capability::AccessType::Mount(
+                volume_capability::MountVolume::default(),
+            )),
+            access_mode: None,
+        };
+        let mut params = HashMap::new();
+        params.insert("csi.storage.k8s.io/pvc/namespace".into(), "ns1".into());
+        params.insert("csi.storage.k8s.io/pvc/name".into(), "pvc1".into());
+        params.insert("csi.storage.k8s.io/pv/name".into(), "pv1".into());
+        let cv = ctrl_svc
+            .create_volume(Request::new(CreateVolumeRequest {
+                name: "pv1".into(),
+                capacity_range: Some(CapacityRange {
+                    required_bytes: 1000,
+                    limit_bytes: 0,
+                }),
+                volume_capabilities: vec![mount_cap],
+                parameters: params,
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .volume
+            .unwrap();
+        let vol_id = cv.volume_id;
+        let meta = VolumeMeta::load(&paths.volume_meta_path(&vol_id).unwrap()).unwrap();
+        assert_eq!(meta.capacity_bytes, 1000);
+
+        let exp = ctrl_svc
+            .controller_expand_volume(Request::new(ControllerExpandVolumeRequest {
+                volume_id: vol_id.clone(),
+                capacity_range: Some(CapacityRange {
+                    required_bytes: 2000,
+                    limit_bytes: 0,
+                }),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(exp.capacity_bytes, 2000);
+        assert!(exp.node_expansion_required);
+        let meta2 = VolumeMeta::load(&paths.volume_meta_path(&vol_id).unwrap()).unwrap();
+        assert_eq!(meta2.capacity_bytes, 2000);
+
+        // 2. AllocateQuotaSlice + aggregate_slots deducts absorbed node delta (zero double-count!)
+        state.volume_limits.write().insert(
+            vol_id.clone(),
+            ("ns1".into(), "pvc1".into(), 2000, 1000, 100),
+        );
+        let mut req1 = Request::new(AllocateQuotaSliceRequest {
+            volume_id: vol_id.clone(),
+            node_id: "node-1".into(),
+            requested_bytes: 1000,
+            requested_inodes: 0,
+        });
+        req1.metadata_mut()
+            .insert(INTERNAL_TOKEN_HEADER, "tok".parse().unwrap());
+        let r1 = int_svc.allocate_quota_slice(req1).await.unwrap().into_inner();
+        assert_eq!(r1.granted_bytes, 1000);
+
+        // Node writes the 1000 bytes and flushes slot -> aggregate_slots folds +1000 AND deducts 1000 from lease!
+        let mut writer = NodeSlotWriter::new(paths.node_slot_path("node-1"));
+        writer
+            .write_frame(&[PvcStatDelta {
+                vol_uuid: meta.vol_uuid,
+                logical_delta: 1000,
+                flash_delta: 1000,
+                ..Default::default()
+            }])
+            .unwrap();
+        state.aggregate_slots().unwrap();
+
+        // Remaining 1000 bytes must be immediately grantable (NOT blocked by 10s double-count!)
+        let mut req2 = Request::new(AllocateQuotaSliceRequest {
+            volume_id: vol_id.clone(),
+            node_id: "node-1".into(),
+            requested_bytes: 1000,
+            requested_inodes: 0,
+        });
+        req2.metadata_mut()
+            .insert(INTERNAL_TOKEN_HEADER, "tok".parse().unwrap());
+        let r2 = int_svc.allocate_quota_slice(req2).await.unwrap().into_inner();
+        assert_eq!(r2.granted_bytes, 1000);
+
+        // 3. CheckVolumeInUse RPC reflects active mount heartbeat cleanly
+        let mut claim = Request::new(ClaimTieringOwnershipRequest {
+            node_id: "node-1".into(),
+            mounted_volume_ids: vec![vol_id.clone()],
+        });
+        claim
+            .metadata_mut()
+            .insert(INTERNAL_TOKEN_HEADER, "tok".parse().unwrap());
+        int_svc.claim_tiering_ownership(claim).await.unwrap();
+
+        let mut chk = Request::new(CheckVolumeInUseRequest {
+            volume_id: vol_id.clone(),
+        });
+        chk.metadata_mut()
+            .insert(INTERNAL_TOKEN_HEADER, "tok".parse().unwrap());
+        let chk_resp = int_svc.check_volume_in_use(chk).await.unwrap().into_inner();
+        assert!(chk_resp.in_use);
+        assert_eq!(chk_resp.mounted_node_id, "node-1");
+        assert!(chk_resp.leader_ready);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

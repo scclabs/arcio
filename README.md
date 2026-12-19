@@ -11,7 +11,7 @@
 | 维度 | JuiceFS 开源版 (K8s CSI) | ArcIO (`csi.arcio.io`) |
 | :--- | :--- | :--- |
 | **元数据架构** | **必须额外部署高可用 Redis / TiKV / PostgreSQL**<br/>（DB 抖动或 OOM 导致全集群挂载断流；亿级小文件下 DB 内存与运维负担极重） | **0 外部数据库（Zero-DB）**<br/>直接将现有全闪 CSI 创建的共享 RWX PVC 作为元数据底座与热数据层 |
-| **热数据读写性能** | 所有数据（不论冷热）均需在客户端切分为 `4MiB` 块上传 S3；高频随机改写产生大量碎片，强依赖后台 Compaction | **100% 活跃热文件原样落在全闪盘**；未限速且配额余量充足时**读写双开 Linux `FUSE Passthrough` 内核直通**（叠加 Linux 6.12+ `fuse-over-io-uring` 无锁元数据队列），逼近 98%+ 裸盘极限，热写入在 S3 侧 **0 请求、0 碎片** |
+| **热数据读写性能** | 所有数据（不论冷热）均需在客户端切分为 `4MiB` 块上传 S3；高频随机改写产生大量碎片，强依赖后台 Compaction | **100% 活跃热文件原样落在全闪盘**；未限速且配额余量充足时**读写双开 Linux `FUSE Passthrough` 内核直通**（并结合数据面 `io_uring` 批量刷盘 / USRBIO 高速通道），逼近 98%+ 裸盘极限，热写入在 S3 侧 **0 请求、0 碎片** |
 | **冷数据格式与逃生** | S3 桶内为私有切片格式；一旦外部元数据 DB 损坏丢失，S3 数据完全无法拼回 | 按 PVC 隔离存放**标准未压缩 `64MiB .tar` 包（或大文件本体）**；极端灾难下直接用标准 `ls` 与 `tar -xf` 即可 100% 无损恢复 |
 | **节点资源开销** | Mount Pod 模式下**每节点每 PVC 独立进程**，单节点挂载数十个 PVC 动辄消耗十余 GB 内存 | **每节点唯一 1 个 `arcio-node` 进程**多路复用本机全部 PVC 会话，基线常驻内存 **`< 32 MiB`**，配合 `maxSurge: 1` 实现零断流热升级 |
 | **PVC 配额与 QoS** | 开源版缺少全闪/对象双层水位配额与细粒度多维 QoS 限流 | **原生 PVC 粒度**：三元 Quota（总逻辑容量 + 全闪热水位 + Inode 数，容器内 `df -h / df -i` 原生可见）+ 在线秒级热更 Meta/Data QoS |
@@ -31,7 +31,7 @@ flowchart TB
 
     subgraph ArcNS["arcio-system Namespace (单一轻量二进制 arcd)"]
         CTRL["arcio-controller (Deployment, K8s Lease 选主)<br/>CSI 置备/扩容 · 满额内存 gRPC 预支 · 指派单卷冷化责任节点<br/>每 2s 汇总全局 PVC 用量 · 调度回收站清理与 S3 GC"]
-        NODE["arcio-node (DaemonSet, 单节点单进程内存小于 32 MiB)<br/>按需 Watch 本机 PVC 配置 · 热/冷舱壁隔离 · fuse-over-io-uring<br/>读写双直通三态 I/O 引擎 · L1/L2 冷包预取 · FD 移交热升级"]
+        NODE["arcio-node (DaemonSet, 单节点单进程内存小于 32 MiB)<br/>定期同步本机 PVC 配置 · 热/冷舱壁隔离 · 数据面 io_uring / USRBIO<br/>读写双直通三态 I/O 引擎 · L1/L2 冷包预取 · FD 移交热升级"]
     end
 
     subgraph Infra["K8s 集群现有基础设施 (零新增数据库 / 零新增硬件)"]
@@ -57,7 +57,7 @@ flowchart TB
 * **逼近裸盘极限的三态 I/O 与 `io_uring` 加速**：
   * **热读写双直通**：未设对应方向限速且剩余逻辑配额充足（如 `> 4GiB` 安全窗口）的热文件，**读写均自动激活 Linux `FUSE Passthrough` 内核直通**（可写直通句柄通过后台 `200ms` 轻量 `fstat()` 采样与 `close` 结算同步配额），大块读写、4KB 随机写与 `mmap` 均达 **98%+ 原生全闪性能**；
   * **临近满额与限流精准代理**：当 PVC 配置了带宽/IOPS QoS 或剩余配额进入 `< 4GiB`（或 `>= 95%`）收紧窗口时，自动切换至 FUSE 页缓存 + `splice()` 管道转发（完整兼容 PyTorch `safetensors` 等 `mmap` 场景），实现字节级精确配额拦截与令牌桶整形；
-  * **`fuse-over-io-uring` 与零冗余元数据快路径**：Linux 6.12+ 自动启用 Per-CPU `io_uring` 无锁共享内存队列；利用底层 `st_size > 0` 短路跳过 99% 的 `getxattr` RPC，底层底座强制 `noatime` 配合内存时间轮布隆过滤器消除读触发的全闪元数据写风暴，并启用 `FOPEN_NOFLUSH`（零阻塞 `close`）、`FUSE_COPY_FILE_RANGE` 服务端零网卡拷贝及 RWO/Pin 目录自适应长效 Dcache TTL；
+  * **数据面 `io_uring` 与零冗余元数据快路径**：写缓冲 `PageArena`、USRBIO 通道与 NVMe L2 环形缓存均支持 `io_uring` 批提交（`FUSE_INIT` 同时探测内核 `FUSE_OVER_IO_URING` 能力位）；利用底层 `st_size > 0` 短路跳过 99% 的 `getxattr` RPC，建议底层底座挂载 `noatime` 并配合内存时间轮布隆过滤器消除读触发的元数据写风暴，支持 `FUSE_COPY_FILE_RANGE` 服务端零网卡拷贝及 RWO/Pin 目录自适应长效 Dcache TTL；
   * **冷读零刷盘 + L1 内存预取 / 可选 L2 本地 NVMe 不可变缓存**：读取 S3 冷大文件采用多 IP 条带化并发 `Range GET` 直返（不回写污染共享全闪）；同一目录连续读取 `>= 2` 个冷小文件自动整包拉取 `64MiB .tar` 至本机 L1 弹性内存池（空闲通过 `MADV_DONTNEED` 归还内存），并支持利用 GPU 节点本地闲置 NVMe 作为零一致性开销的 **L2 不可变冷包环形缓存**，多 Epoch 冷数据训练直享本机 PCIe 极速。
 * **双层零闪存负担回收站（防垃圾撑爆配额）**：
   * **文件级 `/.trash`**：容器内 `rm / rmdir` 自动 `O(1)` 原子重命名至挂载点 `/.trash/YYYY-MM-DD-HH/`（自动过滤 `< 5m` 短命文件与 `*.tmp / *.lock` 临时垃圾；当正常写入逼近配额满额时**自动按 FIFO 淘汰旧垃圾腾出空间**，绝不卡死在线训练），用户可在容器内直接 `mv` 秒级自助恢复；
@@ -66,7 +66,7 @@ flowchart TB
   * **秒级零拷贝克隆（`cp -r --reflink=auto`）**：热文件下推底层 Reflink/服务端拷贝，冷存根仅复制空壳 Inode 并累加 S3 包引用计数，百 TB 数据集秒级拉出独立可写实验分支；
   * **阻塞式预热与热钉住（`warmup` & `pin`）**：支持在无 GPU `initContainer` 中触发并发预热并轮询就绪后再启动 GPU 主容器，支持核心权重/索引目录永驻全闪；
   * **免工具 `cat /.arc_stats` 与慢请求抓包 `arcctl trace`**：精简容器内无需安装 `getfattr`，直接 `cat /.arc_stats` 即可查看配额、各层缓存命中率及**累计被 QoS 限流时长**；运维可按需开启 `arcctl trace` 实时抓取慢请求明细。
-* **单进程热/冷舱壁隔离、零断流热升级与崩溃自愈**：本地全闪热路径与远端 S3 冷路径严格隔离（S3 抖动对热读写 0 影响）；正常升级走 K8s DaemonSet `maxSurge: 1` + `SCM_RIGHTS` 句柄移交（**0 断流**），极端 OOM `SIGKILL` 崩溃重启后自动重挂修复死挂载点。
+* **单进程热/冷舱壁隔离、零断流热升级与崩溃清理**：本地全闪热路径与远端 S3 冷路径严格隔离（S3 抖动对热读写 0 影响）；正常升级走 K8s DaemonSet `maxSurge: 1` + 两阶段提交 `SCM_RIGHTS` 句柄移交（**0 断流**），极端 OOM `SIGKILL` 崩溃重启后自动 `umount -l` 清理陈旧 `ENOTCONN` staging 挂载点，便于 Kubelet 快速重新挂载恢复。
 
 ---
 
@@ -210,7 +210,7 @@ arcctl quota-reconcile --vol-id team-ai-llm-corpus-pvc-pvc-8f91a2c0
 
 | 文档 | 内容摘要 |
 | :--- | :--- |
-| [docs/architecture.md](docs/architecture.md) | **核心混闪引擎设计**：全闪 Backing PVC 布局、`st_size > 0` 零 `getxattr` 短路、三态 FUSE I/O 通路（读写双开 `Passthrough` / `splice` 代理 / L1 内存 + 可选 L2 本地 NVMe + 条带化 S3 冷读）、`fuse-over-io-uring`、`noatime` 时间轮布隆冷化、引用日志折叠 GC 与星型 `O_DIRECT` 槽位协议 |
+| [docs/architecture.md](docs/architecture.md) | **核心混闪引擎设计**：全闪 Backing PVC 布局、`st_size > 0` 零 `getxattr` 短路、三态 FUSE I/O 通路（读写双开 `Passthrough` / `splice` 代理 / L1 内存 + 可选 L2 本地 NVMe + 条带化 S3 冷读）、数据面 `io_uring` 与 USRBIO、`noatime` 建议与时间轮布隆冷化、引用日志折叠 GC 与星型 `O_DIRECT` 槽位协议 |
 | [docs/csi-governance-and-operations.md](docs/csi-governance-and-operations.md) | **CSI 治理、迁移与运维设计**：CSI 生命周期与 `pathPattern`、JuiceFS 冷热分流迁移 `migrate` 与 `import-s3`、PVC 三元 Quota & 动态 QoS、双层回收站（自动 FIFO 腾退）、零拷贝克隆 `clone`、`/.arc_stats` 自查与 `trace` 慢请求诊断、热升级与崩溃重挂自愈、Prometheus 指标与 3 阶段路线图 |
 | [docs/benchmarks.md](docs/benchmarks.md) | **性能基准与兼容验证报告**：`0.1.0-3fs-opt2` 跨节点 7 大公平基准（`[F1]`–`[F6]` 数据 I/O 含 `O_WRONLY` / `stream-direct` / `USRBIO` 阶梯对比 + `[F7]` 并发写/冷暖 `stat`/目录遍历/冷存根/负查找元数据全维度对比，纯 GPFS / ArcIO 热层与 S3 冷层 / JuiceFS）、P99 尾延迟、60s 长稳抗碎片衰减、跨节点 RWX 可见性、内存占用与 POSIX（`pjdfstest` 5,404 ok、13 项边界用例、96 项单测）验证报告 |
 

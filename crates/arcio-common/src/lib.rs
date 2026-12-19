@@ -22,4 +22,4 @@ pub use uring::{uring_or_pread_exact, uring_or_pwrite_all, UringRing, UringRwOp}
 pub use volume::{
     parse_duration_secs, parse_k8s_quantity, render_path_pattern, VolumeMeta, VolumePolicy,
 };
-pub use xattr::{TierSpec, XATTR_PIN, XATTR_STAT, XATTR_TIER, XATTR_WARMUP};
+pub use xattr::{TierSpec, MAX_TIER_FILE_SIZE, XATTR_PIN, XATTR_STAT, XATTR_TIER, XATTR_WARMUP};

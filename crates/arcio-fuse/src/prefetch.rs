@@ -124,8 +124,22 @@ impl GlobalPrefetchPool {
             return;
         }
         let sz = payload.len();
-        if self.hot_cache_bytes.load(Ordering::Relaxed) + sz > MAX_HOT_CACHE_BYTES {
-            return;
+        // Atomically reserve budget BEFORE inserting into DashMap so concurrent removals never
+        // clamp `sub_cache_bytes` at 0 and drift `hot_cache_bytes` upward forever!
+        let mut cur = self.hot_cache_bytes.load(Ordering::Acquire);
+        loop {
+            if cur.saturating_add(sz) > MAX_HOT_CACHE_BYTES {
+                return;
+            }
+            match self.hot_cache_bytes.compare_exchange_weak(
+                cur,
+                cur + sz,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(v) => cur = v,
+            }
         }
         let now_ms = self.now_ms();
         let arc_data: Arc<[u8]> = Arc::from(payload);
@@ -141,7 +155,6 @@ impl GlobalPrefetchPool {
         if let Some(old) = prev {
             self.sub_cache_bytes(old.data.len());
         }
-        self.hot_cache_bytes.fetch_add(sz, Ordering::AcqRel);
     }
 
     fn try_copy_hot_cached(
@@ -338,16 +351,27 @@ impl GlobalPrefetchPool {
                             off as libc::off_t,
                         )
                     };
-                    if n <= 0 {
+                    if n < 0 {
+                        if sys::last_errno() == libc::EINTR {
+                            continue;
+                        }
+                        break;
+                    }
+                    if n == 0 {
                         break;
                     }
                     off += n as usize;
                 }
                 if off == want {
-                    let dev = sys::stat_dev(&st);
-                    let ino = sys::stat_ino(&st);
-                    let ctime = stat_ctime_key(&st);
-                    self.insert_hot_cached(dev, ino, ctime, &scratch[..want]);
+                    // Re-stat after pread to verify the file did NOT change mid-read (eliminates TOCTOU torn cache!)
+                    if let Ok(st2) = sys::fstat_empty_path(raw_fd) {
+                        let ctime = stat_ctime_key(&st);
+                        if stat_ctime_key(&st2) == ctime && sys::stat_size(&st2) == sz {
+                            let dev = sys::stat_dev(&st);
+                            let ino = sys::stat_ino(&st);
+                            self.insert_hot_cached(dev, ino, ctime, &scratch[..want]);
+                        }
+                    }
                 }
             }
         }

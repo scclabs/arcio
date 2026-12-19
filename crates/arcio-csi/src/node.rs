@@ -5,7 +5,10 @@ use crate::csi_proto::identity_server::IdentityServer;
 use crate::csi_proto::node_server::{Node, NodeServer};
 use crate::csi_proto::*;
 use crate::metrics::render_node_metrics;
-use crate::tiering::{run_volume_tiering_pass, run_volume_warmup};
+use crate::tiering::{
+    run_volume_tiering_pass_cancellable, run_volume_trash_ttl_reaper,
+    run_volume_warmup_cancellable,
+};
 use anyhow::Result;
 use arcio_common::{
     parse_k8s_quantity, read_node_slot_frame, sanitize_name, set_path_mode,
@@ -71,6 +74,8 @@ pub struct MountedVolume {
     fs: Arc<ArcFs>,
     staging_path: PathBuf,
     sc_params: HashMap<String, String>,
+    /// Set to `true` on `NodeUnstageVolume` or SCM_RIGHTS handoff to cancel background tiering/warmup
+    cancel: Arc<AtomicBool>,
 }
 
 pub struct NodeState {
@@ -90,8 +95,8 @@ pub struct NodeState {
     pub handed_off: AtomicBool,
     /// Coordinates CSI mount/unmount against SCM_RIGHTS handoff draining
     handoff_lock: tokio::sync::RwLock<()>,
-    /// Single-flight deduplication for concurrent warmup triggers per volume
-    active_warmups: DashSet<String>,
+    /// Single-flight deduplication for concurrent warmup triggers per (vol_id, subpath)
+    active_warmups: DashSet<(String, String)>,
     /// Single-flight deduplication for background tiering passes per volume
     active_tiering: DashSet<String>,
     /// Reused HTTP/2 gRPC channel to controller internal endpoint
@@ -294,7 +299,9 @@ impl NodeState {
             anyhow::bail!("k8s client unavailable");
         };
         let api: Api<PersistentVolumeClaim> = Api::namespaced(client.clone(), ns);
-        let pvc = api.get(pvc_name).await?;
+        let pvc = tokio::time::timeout(Duration::from_secs(3), api.get(pvc_name))
+            .await
+            .map_err(|_| anyhow::anyhow!("K8s PVC get timed out after 3s"))??;
         let cap = pvc
             .status
             .as_ref()
@@ -317,7 +324,8 @@ impl NodeState {
         Ok((cap, ann))
     }
 
-    /// Returns `Ok(true)` if warmup was started, `Ok(false)` if one is already running for `vol_id`.
+    /// Returns `Ok(true)` if warmup was started, `Ok(false)` if one is already running for `(vol_id, subpath)`
+    /// or the per-volume concurrency cap (8) is reached.
     /// Returns `Err` on invalid `vol_id` / `subpath` or if the volume is not mounted on this node.
     fn spawn_warmup_trigger(
         self: &Arc<Self>,
@@ -336,14 +344,27 @@ impl NodeState {
             return Err(StatusCode::NOT_FOUND);
         };
         let fs = mv.fs.clone();
+        let cancel = mv.cancel.clone();
         drop(mv);
-        if !self.active_warmups.insert(vol_id.clone()) {
+        let key = (vol_id.clone(), clean_str.clone());
+        if self.active_warmups.contains(&key) {
+            return Ok(false);
+        }
+        let active_for_vol = self
+            .active_warmups
+            .iter()
+            .filter(|e| e.key().0 == vol_id)
+            .count();
+        if active_for_vol >= 8 {
+            return Ok(false);
+        }
+        if !self.active_warmups.insert(key.clone()) {
             return Ok(false);
         }
         let st = self.clone();
         self.rt.spawn(async move {
-            let res = run_volume_warmup(fs, &clean_str, to_flash).await;
-            st.active_warmups.remove(&vol_id);
+            let res = run_volume_warmup_cancellable(fs, &clean_str, to_flash, &cancel).await;
+            st.active_warmups.remove(&key);
             match res {
                 Ok((files, bytes)) => {
                     tracing::info!(
@@ -374,13 +395,21 @@ impl NodeState {
         restored_pd: Option<(PvcStatDelta, u64)>,
     ) {
         let sum_opt = ClusterSummary::read(&self.paths.cluster_summary_path()).ok();
+        self.seed_summary_on_mount_with(fs, restored_pd, sum_opt.as_ref());
+    }
+
+    fn seed_summary_on_mount_with(
+        &self,
+        fs: &Arc<ArcFs>,
+        restored_pd: Option<(PvcStatDelta, u64)>,
+        sum_opt: Option<&ClusterSummary>,
+    ) {
         let key = hex::encode(fs.vol_meta.vol_uuid);
-        let Some(ent) = sum_opt.as_ref().and_then(|s| s.volumes.get(&key)) else {
+        let Some(ent) = sum_opt.and_then(|s| s.volumes.get(&key)) else {
             return;
         };
         let sanitized_node = sanitize_name(&self.cfg.node_name);
         let sum_node_seq = sum_opt
-            .as_ref()
             .and_then(|s| s.node_seqs.get(&sanitized_node).copied())
             .unwrap_or(0);
         let (al, af, as3, at, ai) = match restored_pd {
@@ -419,8 +448,8 @@ impl NodeState {
         let Ok(mut stream) = std::os::unix::net::UnixStream::connect(sock_path) else {
             return false;
         };
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
 
         // Verify peer runs as root (UID 0) before accepting handoff descriptors
         if sys::peer_cred_uid(stream.as_raw_fd()).ok() != Some(0) {
@@ -445,7 +474,7 @@ impl NodeState {
             .map(|fd| unsafe { OwnedFd::from_raw_fd(fd) })
             .collect();
 
-        // Support BOTH V2 multi-batch framed SCM_RIGHTS ("MEMFD_V2") and legacy V1 ("MEMFD" / inline JSON)
+        // Support BOTH V2/V3 multi-batch framed SCM_RIGHTS ("MEMFD_V2") and legacy V1 ("MEMFD" / inline JSON)
         let (payload, mut all_fds): (HandoffPayload, Vec<Option<OwnedFd>>) = if raw == b"MEMFD_V2" {
             if owned_fds.is_empty() {
                 return false;
@@ -497,6 +526,10 @@ impl NodeState {
             (p, owned_fds.into_iter().map(Some).collect())
         };
 
+        let use_two_phase_commit = payload.protocol_version >= 3;
+        // Read ClusterSummary ONCE before rebuilding all mounts (eliminates O(N) GPFS reads during handoff!)
+        let initial_sum = ClusterSummary::read(&self.paths.cluster_summary_path()).ok();
+
         // Phase 1: rebuild all ArcFs instances & restore open FDs/dirs/locks BEFORE touching any
         // /dev/fuse fd so a partial failure leaves the predecessor able to resume without split-brain.
         let mut prepared = Vec::with_capacity(payload.mounts.len());
@@ -541,7 +574,7 @@ impl NodeState {
                         m.local_deltas[4],
                     );
                     let pd_entry = self.persisted_deltas.lock().get(&fs.vol_meta.vol_uuid).copied();
-                    self.seed_summary_on_mount(&fs, pd_entry);
+                    self.seed_summary_on_mount_with(&fs, pd_entry, initial_sum.as_ref());
                     prepared.push((
                         m.vol_id,
                         m.mountpoint,
@@ -561,6 +594,34 @@ impl NodeState {
                         "aborting SCM_RIGHTS handoff because ArcFs rebuild failed"
                     );
                     return false;
+                }
+            }
+        }
+
+        // 2-Phase Commit barrier (protocol_version >= 3):
+        // Signal HANDOFF_READY and wait for predecessor's HANDOFF_COMMIT BEFORE spawning FUSE workers,
+        // guaranteeing zero split-brain readers on `/dev/fuse` and reloading the predecessor's final slot!
+        if use_two_phase_commit {
+            if stream.write_all(b"HANDOFF_READY").is_err() {
+                tracing::error!("failed to send HANDOFF_READY; aborting handoff");
+                return false;
+            }
+            let mut commit_buf = [0u8; 32];
+            let Ok(cn) = stream.read(&mut commit_buf) else {
+                tracing::error!("did not receive HANDOFF_COMMIT from predecessor; aborting handoff");
+                return false;
+            };
+            if &commit_buf[..cn] != b"HANDOFF_COMMIT" {
+                tracing::error!("unexpected 2PC handoff response; aborting handoff");
+                return false;
+            }
+            // Reload persisted_deltas from the slot file flushed by predecessor right before HANDOFF_COMMIT
+            let slot_path = self.paths.node_slot_path(&self.cfg.node_name);
+            if let Ok((hdr, entries)) = read_node_slot_frame(&slot_path) {
+                self.current_slot_seq.store(hdr.seq_no, Ordering::Release);
+                let mut pd = self.persisted_deltas.lock();
+                for e in entries {
+                    pd.insert(e.vol_uuid, (e, hdr.seq_no));
                 }
             }
         }
@@ -595,6 +656,7 @@ impl NodeState {
                             fs,
                             staging_path: mountpoint,
                             sc_params,
+                            cancel: Arc::new(AtomicBool::new(false)),
                         }),
                         pub_targets,
                     ));
@@ -612,9 +674,7 @@ impl NodeState {
                         error = %e,
                         "aborting SCM_RIGHTS handoff because worker resume failed"
                     );
-                    // Close our dup'd /dev/fuse FD (does NOT unmount; predecessor still holds its FD)
                     unsafe { libc::close(raw_fd) };
-                    // Drain any already-started sessions without unmounting and close our dup'd FDs
                     for (_, mv, _) in resumed {
                         let (drained_fd, _) =
                             mv.session.lock().drain_for_handoff(mv.sc_params.clone());
@@ -634,7 +694,9 @@ impl NodeState {
             }
             self.mounts.insert(vid, mv);
         }
-        let _ = stream.write_all(b"HANDOFF_OK");
+        if !use_two_phase_commit {
+            let _ = stream.write_all(b"HANDOFF_OK");
+        }
         true
     }
 
@@ -759,19 +821,30 @@ impl Node for ArcioNodeSvc {
             let meta_path = paths
                 .volume_meta_path(&vid_c)
                 .map_err(|e| Status::invalid_argument(e.to_string()))?;
-            let m = match VolumeMeta::load(&meta_path) {
-                Ok(m) => m,
-                Err(_) => {
-                    let m = VolumeMeta::new(
-                        vid_c.clone(),
-                        ctx_ns,
-                        ctx_pvc,
-                        vid_c,
-                        7,
-                        s3_prefix,
-                    );
-                    let _ = m.save_atomic(&meta_path);
-                    m
+            let m = if meta_path.exists() {
+                VolumeMeta::load(&meta_path).map_err(|e| {
+                    Status::internal(format!(
+                        "existing .meta.json for '{}' is unreadable: {}",
+                        vid_c, e
+                    ))
+                })?
+            } else {
+                let candidate =
+                    VolumeMeta::new(vid_c.clone(), ctx_ns, ctx_pvc, vid_c.clone(), 7, s3_prefix);
+                match candidate.save_if_absent_atomic(&meta_path) {
+                    Ok(true) => candidate,
+                    Ok(false) => VolumeMeta::load(&meta_path).map_err(|e| {
+                        Status::internal(format!(
+                            "peer-created .meta.json for '{}' is unreadable: {}",
+                            vid_c, e
+                        ))
+                    })?,
+                    Err(e) => {
+                        return Err(Status::internal(format!(
+                            "save .meta.json for '{}' failed: {}",
+                            vid_c, e
+                        )));
+                    }
                 }
             };
             Ok(m)
@@ -898,6 +971,7 @@ impl Node for ArcioNodeSvc {
                 fs,
                 staging_path: staging.clone(),
                 sc_params: req.volume_context,
+                cancel: Arc::new(AtomicBool::new(false)),
             }),
         );
 
@@ -927,10 +1001,16 @@ impl Node for ArcioNodeSvc {
         let staging = PathBuf::from(&req.staging_target_path);
 
         let _ho_rd = self.state.handoff_lock.read().await;
+        if self.state.handed_off.load(Ordering::Acquire) {
+            return Err(Status::unavailable(
+                "node daemon has handed off FUSE sessions to successor Pod",
+            ));
+        }
         let lock = self.state.volume_stage_lock(&vol_id);
         let guard = lock.lock().await;
 
         if let Some((_, mv)) = self.state.mounts.remove(&vol_id) {
+            mv.cancel.store(true, Ordering::Release);
             // Flush dirty writebufs & persist final deltas before unmounting so controller totals stay accurate
             let fs_flush = mv.fs.clone();
             let _ = tokio::task::spawn_blocking(move || fs_flush.flush_all_writebufs()).await;
@@ -1019,28 +1099,29 @@ impl Node for ArcioNodeSvc {
         if req.target_path.is_empty() {
             return Err(Status::invalid_argument("target_path is required"));
         }
+        let Some(ref vcap) = req.volume_capability else {
+            return Err(Status::invalid_argument("volume_capability is required"));
+        };
         let mut readonly = req.readonly;
-        if let Some(ref vcap) = req.volume_capability {
-            match &vcap.access_type {
-                Some(volume_capability::AccessType::Mount(m)) => {
-                    if m.mount_flags.iter().any(|f| f == "ro") {
-                        readonly = true;
-                    }
-                }
-                Some(volume_capability::AccessType::Block(_)) => {
-                    return Err(Status::invalid_argument(
-                        "ArcIO CSI supports MountVolume only (BlockVolume unsupported)",
-                    ));
-                }
-                None => {}
-            }
-            if let Some(ref am) = vcap.access_mode {
-                use volume_capability::access_mode::Mode;
-                if am.mode == Mode::SingleNodeReaderOnly as i32
-                    || am.mode == Mode::MultiNodeReaderOnly as i32
-                {
+        match &vcap.access_type {
+            Some(volume_capability::AccessType::Mount(m)) => {
+                if m.mount_flags.iter().any(|f| f == "ro") {
                     readonly = true;
                 }
+            }
+            Some(volume_capability::AccessType::Block(_)) => {
+                return Err(Status::invalid_argument(
+                    "ArcIO CSI supports MountVolume only (BlockVolume unsupported)",
+                ));
+            }
+            None => {}
+        }
+        if let Some(ref am) = vcap.access_mode {
+            use volume_capability::access_mode::Mode;
+            if am.mode == Mode::SingleNodeReaderOnly as i32
+                || am.mode == Mode::MultiNodeReaderOnly as i32
+            {
+                readonly = true;
             }
         }
 
@@ -1049,6 +1130,11 @@ impl Node for ArcioNodeSvc {
         let sub_opt = req.volume_context.get("subPath").cloned();
 
         let _ho_rd = self.state.handoff_lock.read().await;
+        if self.state.handed_off.load(Ordering::Acquire) {
+            return Err(Status::unavailable(
+                "node daemon has handed off FUSE sessions to successor Pod",
+            ));
+        }
         let lock = self.state.volume_stage_lock(&req.volume_id);
         let _guard = lock.lock().await;
 
@@ -1072,6 +1158,8 @@ impl Node for ArcioNodeSvc {
 
         let target_c = target.clone();
         // Idempotent, symlink-safe subPath bind mount (blocks PRIV-04 / stacked duplicate mounts on retry)
+        // Note: per-mount readOnly enforcement for USRBIO is kernel-verified per-connection via `fstatvfs(ST_RDONLY)`
+        // on the client's mountpoint FD, protecting BOTH `volumeMounts[].readOnly` and `pvc.readOnly` mounts!
         tokio::task::spawn_blocking(move || -> Result<(), Status> {
             if is_path_mountpoint(&target_c) {
                 return Ok(());
@@ -1127,6 +1215,15 @@ impl Node for ArcioNodeSvc {
         if req.target_path.is_empty() {
             return Err(Status::invalid_argument("target_path is required"));
         }
+        let _ho_rd = self.state.handoff_lock.read().await;
+        if self.state.handed_off.load(Ordering::Acquire) {
+            return Err(Status::unavailable(
+                "node daemon has handed off FUSE sessions to successor Pod",
+            ));
+        }
+        let lock = self.state.volume_stage_lock(&req.volume_id);
+        let _guard = lock.lock().await;
+
         let target = PathBuf::from(&req.target_path);
         let target_c = target.clone();
         let res = tokio::task::spawn_blocking(move || -> Result<(), std::io::Error> {
@@ -1160,6 +1257,16 @@ impl Node for ArcioNodeSvc {
             .map_err(|e| Status::invalid_argument(format!("invalid volume_id: {}", e)))?;
         if req.volume_path.is_empty() {
             return Err(Status::invalid_argument("volume_path is required"));
+        }
+        let vpath = PathBuf::from(&req.volume_path);
+        let path_exists = tokio::task::spawn_blocking(move || vpath.exists())
+            .await
+            .map_err(|e| Status::internal(format!("join error: {}", e)))?;
+        if !path_exists {
+            return Err(Status::not_found(format!(
+                "volume_path '{}' does not exist",
+                req.volume_path
+            )));
         }
         if let Some(mv) = self.state.mounts.get(&req.volume_id) {
             let p = mv.fs.policy.read().clone();
@@ -1198,6 +1305,12 @@ impl Node for ArcioNodeSvc {
         let new_cap = req.capacity_range.map(|c| c.required_bytes).unwrap_or(0);
         if new_cap <= 0 {
             return Err(Status::invalid_argument("required_bytes must be positive"));
+        }
+        let _ho_rd = self.state.handoff_lock.read().await;
+        if self.state.handed_off.load(Ordering::Acquire) {
+            return Err(Status::unavailable(
+                "node daemon has handed off FUSE sessions to successor Pod",
+            ));
         }
         let (fs, sc_params, ns, pvc_name, is_rwo) = {
             let Some(mv) = self.state.mounts.get(&req.volume_id) else {
@@ -1355,6 +1468,21 @@ struct WarmupQuery {
     to_flash: Option<bool>,
 }
 
+async fn node_http_limit_middleware(
+    sem: Arc<tokio::sync::Semaphore>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let Ok(_permit) = sem.try_acquire_owned() else {
+        return (StatusCode::TOO_MANY_REQUESTS, "too many requests\n").into_response();
+    };
+    match tokio::time::timeout(Duration::from_secs(15), next.run(req)).await {
+        Ok(resp) => resp,
+        Err(_) => (StatusCode::REQUEST_TIMEOUT, "request timeout\n").into_response(),
+    }
+}
+
 pub async fn run_node(cfg: NodeConfig) -> Result<()> {
     // Enforce loopback binding for unauthenticated /debug endpoints unless explicitly overridden
     let debug_sock_addr: std::net::SocketAddr = cfg
@@ -1372,14 +1500,18 @@ pub async fn run_node(cfg: NodeConfig) -> Result<()> {
     }
 
     let state = NodeState::new(cfg.clone()).await?;
+    let slot_writer = Arc::new(Mutex::new(NodeSlotWriter::new(
+        state.paths.node_slot_path(&state.cfg.node_name),
+    )));
 
     // 1. Try seamless authenticated SCM_RIGHTS handoff from old DaemonSet Pod, else recover stale mounts
     if !state.try_receive_handoff().await {
         state.recover_stale_mounts();
     }
 
-    // 2. Listen on `/run/arcio/handoff.sock` (0700 dir / 0600 sock + SO_PEERCRED uid==0 + token auth)
+    // 2. Listen on `/run/arcio/handoff.sock` (0700 dir / 0600 sock + SO_PEERCRED uid==0 + token auth + 2PC commit)
     let st_ho = state.clone();
+    let sw_ho = slot_writer.clone();
     let ho_sock = cfg.handoff_sock.clone();
     let expected_ho_token = cfg.handoff_token.clone();
     std::thread::spawn(move || {
@@ -1391,8 +1523,8 @@ pub async fn run_node(cfg: NodeConfig) -> Result<()> {
         if let Ok(listener) = std::os::unix::net::UnixListener::bind(&ho_sock) {
             let _ = set_path_mode(&ho_sock, 0o600);
             for mut stream in listener.incoming().flatten() {
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
 
                 // Peer credential verification (must be root UID 0)
                 if sys::peer_cred_uid(stream.as_raw_fd()).ok() != Some(0) {
@@ -1416,6 +1548,9 @@ pub async fn run_node(cfg: NodeConfig) -> Result<()> {
                 let _ho_guard = st_ho.handoff_lock.blocking_write();
                 let mounted: Vec<Arc<MountedVolume>> =
                     st_ho.mounts.iter().map(|e| e.value().clone()).collect();
+                for mv in &mounted {
+                    mv.cancel.store(true, Ordering::Release);
+                }
                 let mut fds: Vec<RawFd> = Vec::with_capacity(mounted.len() * 4);
                 let mut pins = HandoffFdPins::default();
                 let mut states = Vec::with_capacity(mounted.len());
@@ -1436,40 +1571,57 @@ pub async fn run_node(cfg: NodeConfig) -> Result<()> {
                 }
                 let total_fds = fds.len();
                 let payload = HandoffPayload {
-                    protocol_version: 2,
+                    protocol_version: 3,
                     total_fds,
                     mounts: states,
                 };
-                let mut handoff_acked = false;
+                let mut handoff_ready_v3 = false;
+                let mut handoff_ok_legacy = false;
                 if let Ok(raw) = serde_json::to_vec(&payload) {
                     let send_ok = sys::send_handoff_v2(stream.as_raw_fd(), &raw, &fds).is_ok();
                     if send_ok {
-                        let mut ack = [0u8; 16];
+                        let mut ack = [0u8; 32];
                         if let Ok(ack_n) = stream.read(&mut ack) {
-                            if ack_n == 10 && &ack[..10] == b"HANDOFF_OK" {
-                                handoff_acked = true;
+                            if &ack[..ack_n] == b"HANDOFF_READY" {
+                                handoff_ready_v3 = true;
+                            } else if &ack[..ack_n] == b"HANDOFF_OK" {
+                                handoff_ok_legacy = true;
                             }
                         }
                     }
                 }
                 drop(pins);
 
-                if handoff_acked {
+                if handoff_ready_v3 || handoff_ok_legacy {
+                    // Flush final node deltas (including unmounted persisted_deltas!) BEFORE committing
+                    let (deltas, _) = collect_node_deltas(&st_ho);
+                    if let Ok(seq) = sw_ho.lock().write_frame(&deltas) {
+                        st_ho.current_slot_seq.store(seq, Ordering::Release);
+                    }
                     st_ho.handed_off.store(true, Ordering::Release);
                     st_ho.mounts.clear();
                     st_ho.published_targets.clear();
+                    for mv in &mounted {
+                        mv.session.lock().close_handed_off_master_fd();
+                    }
+                    if handoff_ready_v3 {
+                        // Commit barrier: successor only spawns FUSE workers after receiving this!
+                        let _ = stream.write_all(b"HANDOFF_COMMIT");
+                    }
                     tracing::info!(
                         mounts = mounted.len(),
                         transferred_fds = total_fds,
-                        "completed authenticated V2 SCM_RIGHTS handoff to successor arcio-node"
+                        two_phase_commit = handoff_ready_v3,
+                        "completed authenticated SCM_RIGHTS handoff to successor arcio-node"
                     );
                     break;
                 } else {
                     tracing::warn!(
                         mounts = mounted.len(),
-                        "SCM_RIGHTS handoff did not receive HANDOFF_OK; resuming local FUSE workers"
+                        "SCM_RIGHTS handoff did not receive READY/OK; resuming local FUSE workers"
                     );
                     for mv in &mounted {
+                        mv.cancel.store(false, Ordering::Release);
                         if let Err(e) = mv.session.lock().resume_workers_after_failed_handoff() {
                             tracing::error!(
                                 vol_id = %mv.fs.vol_id,
@@ -1507,9 +1659,6 @@ pub async fn run_node(cfg: NodeConfig) -> Result<()> {
 
     // 4a. 2-second Star O_DIRECT Slot Writer + Cluster Summary Reader (isolated from K8s API latency)
     let st_sync = state.clone();
-    let slot_writer = Arc::new(Mutex::new(NodeSlotWriter::new(
-        st_sync.paths.node_slot_path(&st_sync.cfg.node_name),
-    )));
     let slot_writer_loop = slot_writer.clone();
     tokio::spawn(async move {
         let sanitized_node_name = sanitize_name(&st_sync.cfg.node_name);
@@ -1667,11 +1816,12 @@ pub async fn run_node(cfg: NodeConfig) -> Result<()> {
         }
     });
 
-    // 5. 15-second Idle RAM Reclaimer + Decoupled Single Tiering Owner Heartbeat & Non-Blocking Tiering Dispatch
+    // 5. 15-second Idle RAM Reclaimer + Decoupled Single Tiering Owner Heartbeat & Non-Blocking Tiering/Trash Dispatch
     let st_tier = state.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(15));
         let mut had_mounts = false;
+        let mut trash_reap_ticks = 0u64;
         loop {
             tick.tick().await;
             if st_tier.handed_off.load(Ordering::Acquire) {
@@ -1690,7 +1840,6 @@ pub async fn run_node(cfg: NodeConfig) -> Result<()> {
             if mounted_info.is_empty() && !had_mounts {
                 continue;
             }
-            had_mounts = !mounted_info.is_empty();
             let mounted_vols: Vec<String> = mounted_info.iter().map(|(v, _)| v.clone()).collect();
             // Fail-safe local fallback strictly owns ONLY RWO volumes (NEVER RWX split-brain, fixes RACE-08)
             let rwo_only_fallback = || -> HashSet<String> {
@@ -1701,6 +1850,7 @@ pub async fn run_node(cfg: NodeConfig) -> Result<()> {
                     .collect()
             };
 
+            let mut rpc_succeeded = false;
             let owned: HashSet<String> = if !st_tier.cfg.controller_internal_addr.is_empty() {
                 let mut claimed_opt: Option<HashSet<String>> = None;
                 for &delay_ms in &[50u64, 150, 300, 0] {
@@ -1723,6 +1873,7 @@ pub async fn run_node(cfg: NodeConfig) -> Result<()> {
                     }
                     match cli.claim_tiering_ownership(req).await {
                         Ok(r) => {
+                            rpc_succeeded = true;
                             claimed_opt = Some(r.into_inner().owned_volume_ids.into_iter().collect());
                             break;
                         }
@@ -1747,15 +1898,28 @@ pub async fn run_node(cfg: NodeConfig) -> Result<()> {
                 }
                 claimed_opt.unwrap_or_else(rwo_only_fallback)
             } else {
+                rpc_succeeded = true;
                 rwo_only_fallback()
             };
+            // Only clear `had_mounts` once empty-list unmount notification actually reached Controller Leader!
+            if !mounted_info.is_empty() {
+                had_mounts = true;
+            } else if rpc_succeeded {
+                had_mounts = false;
+            }
             *st_tier.owned_tier_vols.lock() = owned.clone();
 
-            // Dispatch each owned volume's tiering pass asynchronously (single-flight per volume)
+            let do_trash_reap = trash_reap_ticks % 4 == 0;
+            trash_reap_ticks = trash_reap_ticks.wrapping_add(1);
+
+            // Dispatch each owned volume's tiering & trash TTL reaper asynchronously (single-flight per volume)
             // so slow S3 uploads NEVER stall the 15s ownership heartbeat or RAM cache reclaim!
             for vid in owned {
-                let fs_opt = st_tier.mounts.get(&vid).map(|mv| mv.fs.clone());
-                let Some(fs) = fs_opt else {
+                let Some((fs, cancel)) = st_tier
+                    .mounts
+                    .get(&vid)
+                    .map(|mv| (mv.fs.clone(), mv.cancel.clone()))
+                else {
                     continue;
                 };
                 if !st_tier.active_tiering.insert(vid.clone()) {
@@ -1763,7 +1927,13 @@ pub async fn run_node(cfg: NodeConfig) -> Result<()> {
                 }
                 let st_done = st_tier.clone();
                 tokio::spawn(async move {
-                    let res = run_volume_tiering_pass(&fs).await;
+                    if do_trash_reap && !cancel.load(Ordering::Acquire) {
+                        let fs_tr = fs.clone();
+                        let _ =
+                            tokio::task::spawn_blocking(move || run_volume_trash_ttl_reaper(&fs_tr))
+                                .await;
+                    }
+                    let res = run_volume_tiering_pass_cancellable(&fs, &cancel).await;
                     st_done.active_tiering.remove(&vid);
                     if let Err(e) = res {
                         tracing::warn!(vol_id = %vid, error = %e, "tiering pass error");
@@ -1778,6 +1948,7 @@ pub async fn run_node(cfg: NodeConfig) -> Result<()> {
     let metrics_listener = tokio::net::TcpListener::bind(&cfg.metrics_addr).await?;
     tracing::info!(addr = %cfg.metrics_addr, "node metrics server listening");
     tokio::spawn(async move {
+        let http_sem = Arc::new(tokio::sync::Semaphore::new(64));
         let app = Router::new()
             .route("/healthz", get(|| async { "ok\n" }))
             .route(
@@ -1788,7 +1959,10 @@ pub async fn run_node(cfg: NodeConfig) -> Result<()> {
                     render_node_metrics(&s.cfg.node_name, &s.cache, &mounts)
                 }),
             )
-            .with_state(st_http);
+            .with_state(st_http)
+            .layer(axum::middleware::from_fn(move |req, next| {
+                node_http_limit_middleware(http_sem.clone(), req, next)
+            }));
 
         if let Err(e) = axum::serve(metrics_listener, app).await {
             tracing::error!(error = %e, "node metrics server exited");
@@ -1800,6 +1974,7 @@ pub async fn run_node(cfg: NodeConfig) -> Result<()> {
     let debug_listener = tokio::net::TcpListener::bind(debug_sock_addr).await?;
     tracing::info!(addr = %cfg.debug_addr, "node loopback debug server listening");
     tokio::spawn(async move {
+        let dbg_sem = Arc::new(tokio::sync::Semaphore::new(32));
         let app = Router::new()
             .route(
                 "/debug/trace/:vol_id",
@@ -1860,7 +2035,10 @@ pub async fn run_node(cfg: NodeConfig) -> Result<()> {
                     },
                 ),
             )
-            .with_state(st_dbg);
+            .with_state(st_dbg)
+            .layer(axum::middleware::from_fn(move |req, next| {
+                node_http_limit_middleware(dbg_sem.clone(), req, next)
+            }));
 
         if let Err(e) = axum::serve(debug_listener, app).await {
             tracing::error!(error = %e, "node debug server exited");
@@ -1885,6 +2063,8 @@ pub async fn run_node(cfg: NodeConfig) -> Result<()> {
     let st_sd = state.clone();
     let sw_sd = slot_writer.clone();
     tonic::transport::Server::builder()
+        .concurrency_limit_per_connection(64)
+        .timeout(Duration::from_secs(60))
         .add_service(IdentityServer::new(ArcioIdentity))
         .add_service(NodeServer::new(ArcioNodeSvc { state }))
         .serve_with_incoming_shutdown(uds_stream, async move {

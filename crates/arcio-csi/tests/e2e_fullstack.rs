@@ -424,7 +424,7 @@ async fn e2e_01_full_volume_lifecycle_csi_fuse_quota_trash_and_cleanup() {
         .unwrap()
         .into_inner();
     assert_eq!(exp.capacity_bytes, 4 * 1024 * 1024);
-    assert!(!exp.node_expansion_required);
+    assert!(exp.node_expansion_required);
 
     // 3. Mount ArcFs with strict 512 KiB logical quota & trash enabled (trash_min_age=0)
     let meta = VolumeMeta::load(&paths.volume_meta_path(&vol_id).unwrap()).unwrap();

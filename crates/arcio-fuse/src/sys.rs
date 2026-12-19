@@ -1071,15 +1071,25 @@ pub fn statvfs_available_bytes(path: &Path) -> io::Result<i64> {
 #[cfg(target_os = "linux")]
 pub fn tune_bdi_params(mountpoint: &Path, readahead_kb: u64, max_ratio: u32) {
     use std::os::unix::ffi::OsStrExt;
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    const FUSE_SUPER_MAGIC: i64 = 0x6573_5546;
     let Ok(p) = CString::new(mountpoint.as_os_str().as_bytes()) else {
         return;
     };
+    let mut sfs: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statfs(p.as_ptr(), &mut sfs) } != 0
+        || (sfs.f_type as i64) != FUSE_SUPER_MAGIC
+    {
+        return;
+    }
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::stat(p.as_ptr(), &mut st) } != 0 {
         return;
     }
     let major = libc::major(st.st_dev);
     let minor = libc::minor(st.st_dev);
+    if major != 0 {
+        return;
+    }
     let bdi_dir = format!("/sys/class/bdi/{}:{}", major, minor);
     let _ = std::fs::write(
         format!("{}/read_ahead_kb", bdi_dir),
@@ -1610,6 +1620,7 @@ pub struct SplicePipes {
     out_rd: OwnedFd,
     out_wr: OwnedFd,
     max_payload: usize,
+    broken: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -1644,12 +1655,17 @@ impl SplicePipes {
             out_rd,
             out_wr,
             max_payload,
+            broken: false,
         })
     }
 
     fn reset(&mut self) {
         if let Some(fresh) = Self::new() {
             *self = fresh;
+        } else {
+            // Never reuse pipes that may hold unread bytes from an aborted splice!
+            self.broken = true;
+            self.max_payload = 0;
         }
     }
 
@@ -1662,11 +1678,11 @@ impl SplicePipes {
         unique: u64,
     ) -> SpliceReadOutcome {
         use std::os::unix::io::AsRawFd;
-        if want_len == 0 || want_len > self.max_payload {
+        if self.broken || want_len == 0 || want_len > self.max_payload {
             return SpliceReadOutcome::Unsupported;
         }
 
-        // Step 1: splice backing_fd -> data_pipe (determines exact byte count before writing FuseOutHeader)
+        // Step 1: non-blocking splice backing_fd -> data_pipe (SPLICE_F_NONBLOCK prevents single-thread pipe self-deadlock)
         let mut file_off = offset as libc::loff_t;
         let mut total = 0usize;
         while total < want_len {
@@ -1677,13 +1693,19 @@ impl SplicePipes {
                     self.data_wr.as_raw_fd(),
                     std::ptr::null_mut(),
                     want_len - total,
-                    libc::SPLICE_F_MOVE,
+                    libc::SPLICE_F_MOVE | libc::SPLICE_F_NONBLOCK,
                 )
             };
             if n < 0 {
                 let err = last_errno();
                 if err == libc::EINTR {
                     continue;
+                }
+                if err == libc::EAGAIN || err == libc::EWOULDBLOCK {
+                    if total > 0 {
+                        self.reset();
+                    }
+                    return SpliceReadOutcome::Unsupported;
                 }
                 if total == 0 {
                     if err == libc::EINVAL || err == libc::ENOSYS || err == libc::EOPNOTSUPP {
@@ -1704,7 +1726,7 @@ impl SplicePipes {
             return SpliceReadOutcome::Eof;
         }
 
-        // Step 2: write 16-byte FuseOutHeader into out_pipe, then zero-copy move data_pipe -> out_pipe
+        // Step 2: write 16-byte FuseOutHeader into out_pipe, then zero-copy non-blocking move data_pipe -> out_pipe
         let hdr = crate::abi::FuseOutHeader {
             len: (std::mem::size_of::<crate::abi::FuseOutHeader>() + total) as u32,
             error: 0,
@@ -1739,7 +1761,7 @@ impl SplicePipes {
                     self.out_wr.as_raw_fd(),
                     std::ptr::null_mut(),
                     total - moved,
-                    libc::SPLICE_F_MOVE,
+                    libc::SPLICE_F_MOVE | libc::SPLICE_F_NONBLOCK,
                 )
             };
             if m < 0 {
@@ -1821,12 +1843,26 @@ pub fn eventfd_create() -> io::Result<OwnedFd> {
     }
 }
 
-/// Create a sized anonymous `memfd` (`MFD_CLOEXEC`) truncated to `size` bytes, used by USRBIO.
+/// Create a sized, shrink-sealed anonymous `memfd` (`MFD_CLOEXEC | MFD_ALLOW_SEALING`) truncated
+/// to `size` bytes and sealed with `F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL` so the server can
+/// `mmap` it safely without any possibility of client-triggered `SIGBUS`.
 #[cfg(target_os = "linux")]
 pub fn memfd_create_sized(name: &str, size: usize) -> io::Result<OwnedFd> {
     const MFD_CLOEXEC: u32 = 0x0001;
+    const MFD_ALLOW_SEALING: u32 = 0x0002;
+    const F_ADD_SEALS: libc::c_int = 1033;
+    const F_SEAL_SEAL: libc::c_int = 0x0001;
+    const F_SEAL_SHRINK: libc::c_int = 0x0002;
+    const F_SEAL_GROW: libc::c_int = 0x0004;
+
     let cname = CString::new(name)?;
-    let fd = unsafe { libc::syscall(libc::SYS_memfd_create, cname.as_ptr(), MFD_CLOEXEC) } as RawFd;
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_memfd_create,
+            cname.as_ptr(),
+            MFD_CLOEXEC | MFD_ALLOW_SEALING,
+        )
+    } as RawFd;
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -1834,5 +1870,23 @@ pub fn memfd_create_sized(name: &str, size: usize) -> io::Result<OwnedFd> {
     if unsafe { libc::ftruncate(fd, size as libc::off_t) } != 0 {
         return Err(io::Error::last_os_error());
     }
+    if unsafe { libc::fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
     Ok(owned)
+}
+
+/// Verify on Linux that a client-supplied shared-memory fd is a `memfd` sealed against shrinking
+/// (`F_SEAL_SHRINK`), preventing unprivileged clients from crashing `arcio-node` with `SIGBUS`.
+#[cfg(target_os = "linux")]
+pub fn verify_memfd_sealed_no_shrink(fd: RawFd) -> bool {
+    const F_GET_SEALS: libc::c_int = 1034;
+    const F_SEAL_SHRINK: libc::c_int = 0x0002;
+    let seals = unsafe { libc::fcntl(fd, F_GET_SEALS) };
+    seals >= 0 && (seals & F_SEAL_SHRINK) != 0
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn verify_memfd_sealed_no_shrink(_fd: RawFd) -> bool {
+    true
 }

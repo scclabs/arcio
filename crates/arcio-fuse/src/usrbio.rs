@@ -50,12 +50,14 @@ const CMD_OPEN: u32 = 1;
 const CMD_CLOSE: u32 = 2;
 
 const MAX_USRBIO_CONNS: usize = 64;
+const MAX_HANDLES_PER_CONN: usize = 1024;
 const MAX_RING_ENTRIES: u32 = 4096;
 const MIN_RING_ENTRIES: u32 = 16;
 const MAX_DATA_MEMFD_BYTES: usize = 256 * 1024 * 1024; // 256 MiB per connection hard cap
 const MAX_PATH_BYTES: usize = 4096;
 const USRBIO_WORKER_STACK_BYTES: usize = 2 * 1024 * 1024;
 const ADAPTIVE_SPIN_ITERS: u32 = 1200;
+const MAX_DRAIN_WAKE_ITERS: usize = 64;
 
 #[inline]
 fn align_up(v: usize, align: usize) -> usize {
@@ -310,12 +312,24 @@ fn signal_wake(fd: RawFd) {
 #[inline]
 fn drain_wake(fd: RawFd) {
     let mut buf = [0u8; 64];
-    loop {
+    for _ in 0..MAX_DRAIN_WAKE_ITERS {
         let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
         if n <= 0 {
             break;
         }
     }
+}
+
+fn is_valid_wake_fd(fd: RawFd) -> bool {
+    let Ok(st) = sys::fstat_empty_path(fd) else {
+        return false;
+    };
+    let ftype = st.st_mode & libc::S_IFMT;
+    // Reject regular files, character/block devices (e.g. /dev/zero), and directories
+    !matches!(
+        ftype,
+        libc::S_IFREG | libc::S_IFCHR | libc::S_IFBLK | libc::S_IFDIR
+    )
 }
 
 fn send_with_fds(sock: RawFd, payload: &[u8], fds: &[RawFd]) -> io::Result<()> {
@@ -373,12 +387,17 @@ fn send_with_fds(sock: RawFd, payload: &[u8], fds: &[RawFd]) -> io::Result<()> {
     }
 }
 
-fn recv_with_fds(sock: RawFd, payload: &mut [u8], expected_fds: usize) -> io::Result<Vec<OwnedFd>> {
+fn recv_with_fds(
+    sock: RawFd,
+    payload: &mut [u8],
+    min_fds: usize,
+    max_fds: usize,
+) -> io::Result<Vec<OwnedFd>> {
     let mut iov = libc::iovec {
         iov_base: payload.as_mut_ptr() as *mut libc::c_void,
         iov_len: payload.len(),
     };
-    let fds_bytes = expected_fds * std::mem::size_of::<RawFd>();
+    let fds_bytes = max_fds * std::mem::size_of::<RawFd>();
     let cmsg_space = unsafe { libc::CMSG_SPACE(fds_bytes as u32) as usize };
     let mut cmsg_buf = vec![0usize; cmsg_space.div_ceil(std::mem::size_of::<usize>())];
 
@@ -407,14 +426,10 @@ fn recv_with_fds(sock: RawFd, payload: &mut [u8], expected_fds: usize) -> io::Re
         }
         break r as usize;
     };
-    if n != payload.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "truncated USRBIO handshake",
-        ));
-    }
 
-    let mut received = Vec::with_capacity(expected_fds);
+    // ALWAYS extract and wrap received SCM_RIGHTS FDs BEFORE checking payload length / truncation flags,
+    // so Rust's Drop closes every kernel-installed FD on any error path (prevents FD-exhaustion DoS)!
+    let mut received = Vec::with_capacity(max_fds);
     unsafe {
         let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
         while !cmsg.is_null() {
@@ -440,10 +455,27 @@ fn recv_with_fds(sock: RawFd, payload: &mut [u8], expected_fds: usize) -> io::Re
         }
     }
 
-    if received.len() != expected_fds {
+    if (msg.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC)) != 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("expected {} SCM_RIGHTS fds, got {}", expected_fds, received.len()),
+            "USRBIO handshake recvmsg truncated",
+        ));
+    }
+    if n != payload.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "truncated USRBIO handshake",
+        ));
+    }
+    if received.len() < min_fds || received.len() > max_fds {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "expected {}..={} SCM_RIGHTS fds, got {}",
+                min_fds,
+                max_fds,
+                received.len()
+            ),
         ));
     }
     Ok(received)
@@ -480,57 +512,98 @@ fn peer_uid_gid(sock: RawFd) -> (u32, u32) {
     }
 }
 
+fn dir_dev_ino(fd: RawFd) -> Option<(u64, u64)> {
+    let st = sys::fstat_empty_path(fd).ok()?;
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return None;
+    }
+    #[allow(clippy::unnecessary_cast)]
+    Some((st.st_dev as u64, st.st_ino as u64))
+}
+
+/// Kernel-verified per-connection read-only enforcement for USRBIO:
+/// A client is granted write capability ONLY if it passes a 5th `SCM_RIGHTS` FD pointing to the
+/// exact same mounted volume root `(st_dev, st_ino)` AND the kernel reports `ST_RDONLY == 0`
+/// on that `struct file`'s `vfsmount` (blocking writes for both CSI `readOnly: true` AND
+/// container `volumeMounts[].readOnly: true` bind mounts while still allowing fast USRBIO reads).
+fn verify_mount_fd_writable(fd: RawFd, expected_dev_ino: Option<(u64, u64)>) -> bool {
+    let Some(expected) = expected_dev_ino else {
+        return false;
+    };
+    let Some(actual) = dir_dev_ino(fd) else {
+        return false;
+    };
+    if actual != expected {
+        return false;
+    }
+    let mut stvfs: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatvfs(fd, &mut stvfs) } != 0 {
+        return false;
+    }
+    #[allow(clippy::unnecessary_cast)]
+    let readonly = ((stvfs.f_flag as u64) & (libc::ST_RDONLY as u64)) != 0;
+    !readonly
+}
+
 /// Bind `<mount_dir>/.arc_usrbio` cleanly even when `mount_dir` exceeds Linux's 108-byte `sun_path` limit
 /// (e.g. Kubernetes CSI `/var/lib/kubelet/plugins/kubernetes.io/csi/arcio.csi.io/<sha256>/globalmount`).
-fn bind_usrbio_socket(mount_dir: &Path) -> io::Result<UnixListener> {
+/// Also returns the volume root `(st_dev, st_ino)` used to verify client write capability proofs.
+fn bind_usrbio_socket(mount_dir: &Path) -> io::Result<(UnixListener, Option<(u64, u64)>)> {
+    let cdir = CString::new(mount_dir.as_os_str().as_bytes())
+        .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+    let dir_fd = unsafe {
+        libc::open(
+            cdir.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if dir_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let dir_guard = unsafe { OwnedFd::from_raw_fd(dir_fd) };
+    let dev_ino = dir_dev_ino(dir_guard.as_raw_fd());
     #[cfg(target_os = "linux")]
     {
-        let cdir = CString::new(mount_dir.as_os_str().as_bytes())
-            .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
-        let dir_fd = unsafe {
-            libc::open(
-                cdir.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-            )
-        };
-        if dir_fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let _dir_guard = unsafe { OwnedFd::from_raw_fd(dir_fd) };
         let cname = CString::new(USRBIO_SOCKET_NAME).unwrap();
-        let _ = unsafe { libc::unlinkat(dir_fd, cname.as_ptr(), 0) };
-        let short_path = format!("/proc/self/fd/{}/{}", dir_fd, USRBIO_SOCKET_NAME);
-        UnixListener::bind(&short_path)
+        let _ = unsafe { libc::unlinkat(dir_guard.as_raw_fd(), cname.as_ptr(), 0) };
+        let short_path = format!("/proc/self/fd/{}/{}", dir_guard.as_raw_fd(), USRBIO_SOCKET_NAME);
+        let listener = UnixListener::bind(&short_path)?;
+        Ok((listener, dev_ino))
     }
     #[cfg(not(target_os = "linux"))]
     {
         let sock_path = mount_dir.join(USRBIO_SOCKET_NAME);
         let _ = std::fs::remove_file(&sock_path);
-        UnixListener::bind(&sock_path)
+        let listener = UnixListener::bind(&sock_path)?;
+        Ok((listener, dev_ino))
     }
 }
 
-fn connect_usrbio_socket(mount_dir: &Path) -> io::Result<UnixStream> {
+/// Connect to `<mount_dir>/.arc_usrbio` and return `(stream, mount_dir_fd)` so the client can
+/// pass `mount_dir_fd` over `SCM_RIGHTS` as kernel-verifiable proof of mount writability.
+fn connect_usrbio_socket(mount_dir: &Path) -> io::Result<(UnixStream, OwnedFd)> {
+    let cdir = CString::new(mount_dir.as_os_str().as_bytes())
+        .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+    let dir_fd = unsafe {
+        libc::open(
+            cdir.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if dir_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let dir_guard = unsafe { OwnedFd::from_raw_fd(dir_fd) };
     #[cfg(target_os = "linux")]
     {
-        let cdir = CString::new(mount_dir.as_os_str().as_bytes())
-            .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
-        let dir_fd = unsafe {
-            libc::open(
-                cdir.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-            )
-        };
-        if dir_fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let _dir_guard = unsafe { OwnedFd::from_raw_fd(dir_fd) };
-        let short_path = format!("/proc/self/fd/{}/{}", dir_fd, USRBIO_SOCKET_NAME);
-        UnixStream::connect(&short_path)
+        let short_path = format!("/proc/self/fd/{}/{}", dir_guard.as_raw_fd(), USRBIO_SOCKET_NAME);
+        let stream = UnixStream::connect(&short_path)?;
+        Ok((stream, dir_guard))
     }
     #[cfg(not(target_os = "linux"))]
     {
-        UnixStream::connect(mount_dir.join(USRBIO_SOCKET_NAME))
+        let stream = UnixStream::connect(mount_dir.join(USRBIO_SOCKET_NAME))?;
+        Ok((stream, dir_guard))
     }
 }
 
@@ -552,7 +625,14 @@ fn unlink_usrbio_socket(mount_dir: &Path) {
     let _ = unsafe { libc::unlinkat(dir_fd, cname.as_ptr(), 0) };
 }
 
-fn check_posix_perm(st: &libc::stat, uid: u32, gid: u32, want_read: bool, want_write: bool) -> bool {
+fn check_posix_perm_bits(
+    st: &libc::stat,
+    uid: u32,
+    gid: u32,
+    want_read: bool,
+    want_write: bool,
+    want_exec: bool,
+) -> bool {
     if uid == 0 {
         return true;
     }
@@ -571,7 +651,62 @@ fn check_posix_perm(st: &libc::stat, uid: u32, gid: u32, want_read: bool, want_w
     if want_write && (perms & 0o2) == 0 {
         return false;
     }
+    if want_exec && (perms & 0o1) == 0 {
+        return false;
+    }
     true
+}
+
+fn check_posix_perm(st: &libc::stat, uid: u32, gid: u32, want_read: bool, want_write: bool) -> bool {
+    check_posix_perm_bits(st, uid, gid, want_read, want_write, false)
+}
+
+/// Walk intermediate directory components inside `root_dir` enforcing `RESOLVE_NO_SYMLINKS`
+/// AND POSIX directory traverse (`+x`) permissions for `(peer_uid, peer_gid)` at every step!
+fn open_parent_dir_confined_checked(
+    root_dir: &Path,
+    parent_rel: &Path,
+    peer_uid: u32,
+    peer_gid: u32,
+) -> std::result::Result<OwnedFd, i32> {
+    let croot = CString::new(root_dir.as_os_str().as_bytes()).map_err(|_| libc::EINVAL)?;
+    let root_raw = unsafe {
+        libc::open(
+            croot.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if root_raw < 0 {
+        return Err(sys::last_errno());
+    }
+    let mut cur = unsafe { OwnedFd::from_raw_fd(root_raw) };
+    for comp in parent_rel.components() {
+        let seg = match comp {
+            std::path::Component::Normal(s) => s,
+            std::path::Component::CurDir => continue,
+            _ => return Err(libc::EINVAL),
+        };
+        if peer_uid != 0 {
+            let st = sys::fstat_empty_path(cur.as_raw_fd())?;
+            if !check_posix_perm_bits(&st, peer_uid, peer_gid, false, false, true) {
+                return Err(libc::EACCES);
+            }
+        }
+        let cname = CString::new(seg.as_bytes()).map_err(|_| libc::EINVAL)?;
+        cur = sys::openat2_no_symlinks_owned(
+            cur.as_raw_fd(),
+            &cname,
+            (libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) as u64,
+            0,
+        )?;
+    }
+    if peer_uid != 0 {
+        let st = sys::fstat_empty_path(cur.as_raw_fd())?;
+        if !check_posix_perm_bits(&st, peer_uid, peer_gid, false, false, true) {
+            return Err(libc::EACCES);
+        }
+    }
+    Ok(cur)
 }
 
 // ================================ SERVER SIDE ================================
@@ -587,6 +722,7 @@ enum UsrbioHandleKind {
     },
     Cold {
         spec: TierSpec,
+        readable: bool,
     },
 }
 
@@ -666,11 +802,12 @@ fn usrbio_accept_loop(mountpoint: PathBuf, fs: Arc<ArcFs>, stop: Arc<AtomicBool>
             }
         }
     }
-    let Some(listener) = listener_opt else {
+    let Some((listener, mount_dev_ino)) = listener_opt else {
         return;
     };
     let _ = listener.set_nonblocking(true);
     let active_conns = Arc::new(AtomicUsize::new(0));
+    let mut conn_threads: Vec<JoinHandle<()>> = Vec::new();
     tracing::info!(
         vol_id = %fs.vol_id,
         mountpoint = %mountpoint.display(),
@@ -679,6 +816,18 @@ fn usrbio_accept_loop(mountpoint: PathBuf, fs: Arc<ArcFs>, stop: Arc<AtomicBool>
 
     let lfd = listener.as_raw_fd();
     while !stop.load(Ordering::Acquire) {
+        // Reap finished connection thread handles so the vec stays strictly bounded
+        if !conn_threads.is_empty() {
+            let mut still_running = Vec::with_capacity(conn_threads.len());
+            for h in conn_threads.drain(..) {
+                if h.is_finished() {
+                    let _ = h.join();
+                } else {
+                    still_running.push(h);
+                }
+            }
+            conn_threads = still_running;
+        }
         let mut pfd = libc::pollfd {
             fd: lfd,
             events: libc::POLLIN,
@@ -700,13 +849,21 @@ fn usrbio_accept_loop(mountpoint: PathBuf, fs: Arc<ArcFs>, stop: Arc<AtomicBool>
                     let fs_c = fs.clone();
                     let stop_c = stop.clone();
                     let conns_c = active_conns.clone();
-                    let _ = std::thread::Builder::new()
-                        .name(format!("usrbio-conn-{}", fs.vol_id.chars().take(6).collect::<String>()))
+                    match std::thread::Builder::new()
+                        .name(format!(
+                            "usrbio-conn-{}",
+                            fs.vol_id.chars().take(6).collect::<String>()
+                        ))
                         .stack_size(USRBIO_WORKER_STACK_BYTES)
                         .spawn(move || {
-                            let _ = serve_usrbio_connection(stream, fs_c, stop_c);
+                            let _ = serve_usrbio_connection(stream, fs_c, stop_c, mount_dev_ino);
                             conns_c.fetch_sub(1, Ordering::AcqRel);
-                        });
+                        }) {
+                        Ok(h) => conn_threads.push(h),
+                        Err(_) => {
+                            active_conns.fetch_sub(1, Ordering::AcqRel);
+                        }
+                    }
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -716,6 +873,11 @@ fn usrbio_accept_loop(mountpoint: PathBuf, fs: Arc<ArcFs>, stop: Arc<AtomicBool>
     }
 
     drop(listener);
+    // Join all active USRBIO connection threads BEFORE unlinking socket and returning from `stop()`
+    // so no detached thread mutates `ArcFs`/quota after `drain_for_handoff_v2` or `unmount_in_place`!
+    for h in conn_threads {
+        let _ = h.join();
+    }
     fs.usrbio_binding.store(true, Ordering::Release);
     unlink_usrbio_socket(&mountpoint);
     fs.usrbio_binding.store(false, Ordering::Release);
@@ -726,6 +888,7 @@ fn serve_usrbio_connection(
     mut ctrl: UnixStream,
     fs: Arc<ArcFs>,
     stop: Arc<AtomicBool>,
+    mount_dev_ino: Option<(u64, u64)>,
 ) -> Result<()> {
     let _ = ctrl.set_nonblocking(false);
     let _ = ctrl.set_read_timeout(Some(Duration::from_secs(5)));
@@ -738,11 +901,25 @@ fn serve_usrbio_connection(
         _pad: 0,
         data_size: 0,
     };
-    let fds = recv_with_fds(ctrl.as_raw_fd(), struct_as_bytes_mut(&mut init_req), 4)?;
-    let ring_fd = &fds[0];
-    let data_fd = &fds[1];
-    let sq_wake_fd = &fds[2];
-    let cq_wake_fd = &fds[3];
+    let mut fd_iter =
+        recv_with_fds(ctrl.as_raw_fd(), struct_as_bytes_mut(&mut init_req), 4, 5)?.into_iter();
+    let ring_fd = fd_iter.next().unwrap();
+    let data_fd = fd_iter.next().unwrap();
+    let sq_wake_fd = fd_iter.next().unwrap();
+    let cq_wake_fd = fd_iter.next().unwrap();
+    // Immediately verify and drop the optional 5th mount_dir_fd so we never pin the client's mountpoint!
+    let conn_writable = fd_iter
+        .next()
+        .map(|mfd| verify_mount_fd_writable(mfd.as_raw_fd(), mount_dev_ino))
+        .unwrap_or(false);
+    if !is_valid_wake_fd(sq_wake_fd.as_raw_fd()) || !is_valid_wake_fd(cq_wake_fd.as_raw_fd()) {
+        let resp = UsrbioInitResp {
+            status: -libc::EINVAL,
+            max_inflight: 0,
+        };
+        let _ = ctrl.write_all(struct_as_bytes(&resp));
+        bail!("invalid USRBIO wake fd type");
+    }
     set_nonblocking(sq_wake_fd.as_raw_fd());
     set_nonblocking(cq_wake_fd.as_raw_fd());
 
@@ -759,6 +936,19 @@ fn serve_usrbio_connection(
         };
         let _ = ctrl.write_all(struct_as_bytes(&resp));
         bail!("invalid USRBIO init params");
+    }
+
+    // CRITICAL SECURITY CHECK: require Linux `F_SEAL_SHRINK` on both client-supplied memfds BEFORE
+    // `fstat` and `mmap`, preventing any unprivileged Pod from calling `ftruncate(0)` to crash `arcio-node` with SIGBUS!
+    if !sys::verify_memfd_sealed_no_shrink(ring_fd.as_raw_fd())
+        || !sys::verify_memfd_sealed_no_shrink(data_fd.as_raw_fd())
+    {
+        let resp = UsrbioInitResp {
+            status: -libc::EPERM,
+            max_inflight: 0,
+        };
+        let _ = ctrl.write_all(struct_as_bytes(&resp));
+        bail!("USRBIO shm fd missing F_SEAL_SHRINK seal");
     }
 
     let (sq_off, cq_off, expected_ring_len) = ring_layout(init_req.ring_entries);
@@ -779,20 +969,25 @@ fn serve_usrbio_connection(
 
     let ring_map = MmapRegion::map_shared(ring_fd.as_raw_fd(), expected_ring_len)?;
     let data_map = MmapRegion::map_shared(data_fd.as_raw_fd(), init_req.data_size as usize)?;
-    let ring_mask = init_req.ring_entries - 1;
+    let ring_entries = init_req.ring_entries;
+    let ring_mask = ring_entries - 1;
     let data_size = init_req.data_size as usize;
 
     let resp = UsrbioInitResp {
         status: 0,
-        max_inflight: init_req.ring_entries,
+        max_inflight: ring_entries,
     };
     ctrl.write_all(struct_as_bytes(&resp))?;
-    let _ = ctrl.set_read_timeout(None);
+    // Keep a bounded socket read timeout so a stalled/malicious client can NEVER hang `UsrbioServer::stop()`!
+    let _ = ctrl.set_read_timeout(Some(Duration::from_millis(500)));
 
     let mut handles: HashMap<u32, UsrbioHandleKind> = HashMap::new();
     let mut next_hid: u32 = 1;
     let mut uring = UringRing::new(64).ok();
     let mut batch: Vec<UsrbioSqe> = Vec::with_capacity(64);
+    // Keep server-authoritative cursors locally (client can only corrupt its own SHM view, not our ring state!)
+    let mut local_sq_head: u32 = 0;
+    let mut local_cq_tail: u32 = 0;
 
     let hdr = ring_map.header();
     let ctrl_fd = ctrl.as_raw_fd();
@@ -803,18 +998,31 @@ fn serve_usrbio_connection(
         // 1. Drain any ready SQEs in batches (adaptive spin keeps QD=1 latency minimal with 0 wake syscalls)
         let mut did_work = false;
         for _ in 0..ADAPTIVE_SPIN_ITERS {
-            let sq_head = hdr.sq_head.load(Ordering::Relaxed);
             let sq_tail = hdr.sq_tail.load(Ordering::Acquire);
-            if sq_head != sq_tail {
+            if local_sq_head != sq_tail {
+                let cq_head = hdr.cq_head.load(Ordering::Acquire);
+                let cq_in_use = local_cq_tail.wrapping_sub(cq_head);
+                let cq_free = ring_entries.saturating_sub(cq_in_use);
+                if cq_free == 0 {
+                    // CQ is full: do NOT overwrite unconsumed CQEs; wake client and wait for it to drain CQ
+                    if hdr.client_sleeping.load(Ordering::SeqCst) != 0 {
+                        signal_wake(cq_wfd);
+                    }
+                    break;
+                }
                 did_work = true;
-                let avail = sq_tail.wrapping_sub(sq_head).min(64) as usize;
+                let avail = sq_tail
+                    .wrapping_sub(local_sq_head)
+                    .min(ring_entries)
+                    .min(cq_free)
+                    .min(64) as usize;
                 batch.clear();
                 for i in 0..avail {
-                    let slot = (sq_head.wrapping_add(i as u32) & ring_mask) as usize;
-                    batch.push(unsafe { std::ptr::read(ring_map.sqe_at(sq_off, slot)) });
+                    let slot = (local_sq_head.wrapping_add(i as u32) & ring_mask) as usize;
+                    batch.push(unsafe { std::ptr::read_volatile(ring_map.sqe_at(sq_off, slot)) });
                 }
-                hdr.sq_head
-                    .store(sq_head.wrapping_add(avail as u32), Ordering::Release);
+                local_sq_head = local_sq_head.wrapping_add(avail as u32);
+                hdr.sq_head.store(local_sq_head, Ordering::Release);
 
                 execute_sqe_batch(
                     &fs,
@@ -826,6 +1034,7 @@ fn serve_usrbio_connection(
                     &ring_map,
                     cq_off,
                     ring_mask,
+                    &mut local_cq_tail,
                     cq_wfd,
                 );
                 // Keep looping immediately if more SQEs arrived
@@ -839,8 +1048,11 @@ fn serve_usrbio_connection(
 
         // 2. Check control socket non-blocking or sleep in poll([ctrl_fd, sq_wfd])
         hdr.server_sleeping.store(1, Ordering::SeqCst);
-        // Re-check SQ after setting server_sleeping to avoid lost wakeup (Dekker barrier)
-        if hdr.sq_head.load(Ordering::Relaxed) != hdr.sq_tail.load(Ordering::SeqCst) {
+        // Re-check SQ after setting server_sleeping to avoid lost wakeup (Dekker barrier),
+        // only skipping poll when CQ also has space so we never busy-spin on a full CQ!
+        let cq_free = ring_entries
+            .saturating_sub(local_cq_tail.wrapping_sub(hdr.cq_head.load(Ordering::Acquire)));
+        if cq_free > 0 && local_sq_head != hdr.sq_tail.load(Ordering::SeqCst) {
             hdr.server_sleeping.store(0, Ordering::Release);
             continue;
         }
@@ -874,7 +1086,16 @@ fn serve_usrbio_connection(
             drain_wake(sq_wfd);
         }
         if (pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0
-            && !handle_ctrl_rpc(&mut ctrl, &fs, peer_uid, peer_gid, &mut handles, &mut next_hid)
+            && !handle_ctrl_rpc(
+                &mut ctrl,
+                &fs,
+                peer_uid,
+                peer_gid,
+                conn_writable,
+                &mut handles,
+                &mut next_hid,
+                &stop,
+            )
         {
             break;
         }
@@ -882,13 +1103,43 @@ fn serve_usrbio_connection(
     Ok(())
 }
 
+fn read_exact_stoppable(
+    ctrl: &mut UnixStream,
+    buf: &mut [u8],
+    stop: &AtomicBool,
+) -> bool {
+    let mut off = 0usize;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while off < buf.len() {
+        if stop.load(Ordering::Acquire) || Instant::now() >= deadline {
+            return false;
+        }
+        match ctrl.read(&mut buf[off..]) {
+            Ok(0) => return false,
+            Ok(n) => off += n,
+            Err(e)
+                if e.kind() == io::ErrorKind::Interrupted
+                    || e.kind() == io::ErrorKind::WouldBlock
+                    || e.kind() == io::ErrorKind::TimedOut =>
+            {
+                continue;
+            }
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_ctrl_rpc(
     ctrl: &mut UnixStream,
     fs: &Arc<ArcFs>,
     peer_uid: u32,
     peer_gid: u32,
+    conn_writable: bool,
     handles: &mut HashMap<u32, UsrbioHandleKind>,
     next_hid: &mut u32,
+    stop: &AtomicBool,
 ) -> bool {
     let mut req = UsrbioCtrlReq {
         cmd: 0,
@@ -896,7 +1147,7 @@ fn handle_ctrl_rpc(
         mode: 0,
         path_len: 0,
     };
-    if ctrl.read_exact(struct_as_bytes_mut(&mut req)).is_err() {
+    if !read_exact_stoppable(ctrl, struct_as_bytes_mut(&mut req), stop) {
         return false;
     }
 
@@ -911,12 +1162,20 @@ fn handle_ctrl_rpc(
                 return ctrl.write_all(struct_as_bytes(&resp)).is_ok();
             }
             let mut path_buf = vec![0u8; req.path_len as usize];
-            if ctrl.read_exact(&mut path_buf).is_err() {
+            if !read_exact_stoppable(ctrl, &mut path_buf, stop) {
                 return false;
             }
             let resp = match std::str::from_utf8(&path_buf) {
                 Ok(rel_str) => usrbio_open_file(
-                    fs, peer_uid, peer_gid, rel_str, req.flags, req.mode, handles, next_hid,
+                    fs,
+                    peer_uid,
+                    peer_gid,
+                    conn_writable,
+                    rel_str,
+                    req.flags,
+                    req.mode,
+                    handles,
+                    next_hid,
                 ),
                 Err(_) => UsrbioCtrlResp {
                     status: -libc::EINVAL,
@@ -952,6 +1211,7 @@ fn usrbio_open_file(
     fs: &Arc<ArcFs>,
     peer_uid: u32,
     peer_gid: u32,
+    conn_writable: bool,
     rel_str: &str,
     flags: u32,
     mode: u32,
@@ -964,14 +1224,41 @@ fn usrbio_open_file(
         file_size: 0,
     };
 
+    if handles.len() >= MAX_HANDLES_PER_CONN {
+        return err_resp(libc::EMFILE);
+    }
     let Ok(clean) = validate_relative_subpath(rel_str) else {
         return err_resp(libc::EINVAL);
     };
+    let Some(fname_os) = clean.file_name() else {
+        return err_resp(libc::EINVAL);
+    };
+    let Ok(cname) = CString::new(fname_os.as_bytes()) else {
+        return err_resp(libc::EINVAL);
+    };
+    // Reject reserved internal temp/virtual filenames
+    if cname.as_bytes().starts_with(b".arc_tmp.")
+        || (clean.parent().map(|p| p.as_os_str().is_empty()).unwrap_or(true)
+            && matches!(
+                cname.as_bytes(),
+                b".arc_stats" | b".arc_usrbio" | b".trash"
+            ))
+    {
+        return err_resp(libc::EPERM);
+    }
+
     let acc = flags & 3;
+    if acc > USRBIO_O_RDWR {
+        return err_resp(libc::EINVAL);
+    }
     let want_read = acc == USRBIO_O_RDONLY || acc == USRBIO_O_RDWR;
     let want_write = acc == USRBIO_O_WRONLY || acc == USRBIO_O_RDWR;
     let want_creat = (flags & USRBIO_O_CREAT) != 0;
     let want_trunc = (flags & USRBIO_O_TRUNC) != 0;
+
+    if (want_write || want_creat || want_trunc) && !conn_writable {
+        return err_resp(libc::EROFS);
+    }
 
     let open_acc = match acc {
         USRBIO_O_WRONLY => libc::O_WRONLY,
@@ -979,56 +1266,72 @@ fn usrbio_open_file(
         _ => libc::O_RDONLY,
     };
 
+    // Walk every ancestor directory enforcing RESOLVE_NO_SYMLINKS + POSIX `+x` traverse permission
+    let parent_rel = clean.parent().unwrap_or_else(|| Path::new(""));
+    let pfd = match open_parent_dir_confined_checked(&fs.data_root, parent_rel, peer_uid, peer_gid) {
+        Ok(f) => f,
+        Err(e) => return err_resp(e),
+    };
+
     let mut newly_created = false;
     let fd = if want_creat {
-        let Some(fname_os) = clean.file_name() else {
-            return err_resp(libc::EINVAL);
-        };
-        let Ok(cname) = CString::new(fname_os.as_bytes()) else {
-            return err_resp(libc::EINVAL);
-        };
-        let parent_rel = clean.parent().unwrap_or_else(|| Path::new(""));
-        let pfd = match sys::open_subpath_confined(
-            &fs.data_root,
-            parent_rel,
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-        ) {
-            Ok(f) => f,
+        // Atomic O_CREAT | O_EXCL first eliminates TOCTOU fchown hijacking & double inode accounting!
+        let pst = match sys::fstat_empty_path(pfd.as_raw_fd()) {
+            Ok(s) => s,
             Err(e) => return err_resp(e),
         };
-        // Check if file already exists
-        let existed = sys::fstatat_nofollow(pfd.as_raw_fd(), &cname).is_ok();
-        if !existed {
-            if let Ok(pst) = sys::fstat_empty_path(pfd.as_raw_fd()) {
-                if !check_posix_perm(&pst, peer_uid, peer_gid, false, true) {
-                    return err_resp(libc::EACCES);
-                }
-            }
-            if let Err(e) = fs.usrbio_ensure_quota(0, 1) {
-                return err_resp(e);
-            }
-        }
+        let can_create = check_posix_perm_bits(&pst, peer_uid, peer_gid, false, true, true);
         let safe_mode = if mode == 0 { 0o644 } else { mode & 0o777 };
-        match sys::openat2_no_symlinks_owned(
-            pfd.as_raw_fd(),
-            &cname,
-            (open_acc | libc::O_CREAT | libc::O_CLOEXEC) as u64,
-            safe_mode as u64,
-        ) {
+
+        let try_create = if can_create {
+            if let Err(e) = fs.usrbio_ensure_quota(0, 1) {
+                Err(e)
+            } else {
+                sys::openat2_no_symlinks_owned(
+                    pfd.as_raw_fd(),
+                    &cname,
+                    (open_acc | libc::O_CREAT | libc::O_EXCL | libc::O_NONBLOCK | libc::O_CLOEXEC)
+                        as u64,
+                    safe_mode as u64,
+                )
+            }
+        } else {
+            Err(libc::EACCES)
+        };
+
+        match try_create {
             Ok(f) => {
-                if !existed {
-                    newly_created = true;
-                    if peer_uid != 0 || peer_gid != 0 {
-                        let _ = unsafe { libc::fchown(f.as_raw_fd(), peer_uid, peer_gid) };
-                    }
-                    fs.quota.add_inodes(1);
+                newly_created = true;
+                if peer_uid != 0 || peer_gid != 0 {
+                    let _ = unsafe { libc::fchown(f.as_raw_fd(), peer_uid, peer_gid) };
                 }
+                fs.quota.add_inodes(1);
                 f
+            }
+            Err(libc::EEXIST) | Err(libc::EACCES) | Err(libc::EDQUOT) => {
+                // If file already exists, open it without O_CREAT (valid even without dir +w or free inodes!)
+                match sys::openat2_no_symlinks_owned(
+                    pfd.as_raw_fd(),
+                    &cname,
+                    (open_acc | libc::O_NONBLOCK | libc::O_CLOEXEC) as u64,
+                    0,
+                ) {
+                    Ok(f) => f,
+                    Err(libc::ENOENT) => {
+                        return err_resp(try_create.unwrap_err());
+                    }
+                    Err(e) => return err_resp(e),
+                }
             }
             Err(e) => return err_resp(e),
         }
     } else {
-        match sys::open_subpath_confined(&fs.data_root, &clean, open_acc | libc::O_CLOEXEC) {
+        match sys::openat2_no_symlinks_owned(
+            pfd.as_raw_fd(),
+            &cname,
+            (open_acc | libc::O_NONBLOCK | libc::O_CLOEXEC) as u64,
+            0,
+        ) {
             Ok(f) => f,
             Err(e) => return err_resp(e),
         }
@@ -1039,8 +1342,13 @@ fn usrbio_open_file(
         Err(e) => return err_resp(e),
     };
     if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
-        return err_resp(libc::EISDIR);
+        return err_resp(if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
+            libc::EISDIR
+        } else {
+            libc::EOPNOTSUPP
+        });
     }
+    sys::set_fd_nonblock(fd.as_raw_fd(), false);
     if !newly_created && !check_posix_perm(&st, peer_uid, peer_gid, want_read, want_write) {
         return err_resp(libc::EACCES);
     }
@@ -1056,7 +1364,13 @@ fn usrbio_open_file(
                 let sz = spec.logical_size();
                 let hid = *next_hid;
                 *next_hid = next_hid.wrapping_add(1).max(1);
-                handles.insert(hid, UsrbioHandleKind::Cold { spec });
+                handles.insert(
+                    hid,
+                    UsrbioHandleKind::Cold {
+                        spec,
+                        readable: want_read,
+                    },
+                );
                 return UsrbioCtrlResp {
                     status: 0,
                     handle_id: hid,
@@ -1068,10 +1382,11 @@ fn usrbio_open_file(
             if fs.hydrate_confined_file(&clean).is_err() {
                 return err_resp(libc::EIO);
             }
-            let reopened = match sys::open_subpath_confined(
-                &fs.data_root,
-                &clean,
-                open_acc | libc::O_CLOEXEC,
+            let reopened = match sys::openat2_no_symlinks_owned(
+                pfd.as_raw_fd(),
+                &cname,
+                (open_acc | libc::O_NONBLOCK | libc::O_CLOEXEC) as u64,
+                0,
             ) {
                 Ok(f) => f,
                 Err(e) => return err_resp(e),
@@ -1080,22 +1395,31 @@ fn usrbio_open_file(
                 Ok(s) => s,
                 Err(e) => return err_resp(e),
             };
+            if (st2.st_mode & libc::S_IFMT) != libc::S_IFREG {
+                return err_resp(libc::EOPNOTSUPP);
+            }
+            sys::set_fd_nonblock(reopened.as_raw_fd(), false);
+            #[allow(clippy::unnecessary_cast)]
+            let (dev2, ino2) = (st2.st_dev as u64, st2.st_ino as u64);
             #[allow(clippy::unnecessary_cast)]
             let mut sz = st2.st_size.max(0) as u64;
-            if want_trunc && sz > 0 && unsafe { libc::ftruncate(reopened.as_raw_fd(), 0) } == 0 {
+            if want_trunc && sz > 0 {
+                if unsafe { libc::ftruncate(reopened.as_raw_fd(), 0) } != 0 {
+                    return err_resp(sys::last_errno());
+                }
                 fs.quota.add_logical(-(sz as i64));
                 fs.quota.add_flash(-(sz as i64));
+                fs.usrbio_on_truncate(dev2, ino2, 0);
                 sz = 0;
             }
             let hid = *next_hid;
             *next_hid = next_hid.wrapping_add(1).max(1);
-            #[allow(clippy::unnecessary_cast)]
             handles.insert(
                 hid,
                 UsrbioHandleKind::Hot {
                     fd: reopened,
-                    dev: st2.st_dev as u64,
-                    ino: st2.st_ino as u64,
+                    dev: dev2,
+                    ino: ino2,
                     known_size: sz,
                     readable: want_read,
                     writable: want_write,
@@ -1117,7 +1441,7 @@ fn usrbio_open_file(
         }
         fs.quota.add_logical(-(file_size as i64));
         fs.quota.add_flash(-(file_size as i64));
-        fs.usrbio_on_write_complete(dev, ino, 0);
+        fs.usrbio_on_truncate(dev, ino, 0);
         file_size = 0;
     }
 
@@ -1152,6 +1476,7 @@ fn execute_sqe_batch(
     ring_map: &MmapRegion,
     cq_off: usize,
     ring_mask: u32,
+    local_cq_tail: &mut u32,
     cq_wfd: RawFd,
 ) {
     if batch.is_empty() {
@@ -1160,18 +1485,25 @@ fn execute_sqe_batch(
 
     let mut cqes = Vec::with_capacity(batch.len());
 
-    // Fast path: when >= 2 pure hot READ/WRITE ops arrive together AND io_uring is available,
+    // Fast path: when >= 2 pure HOT READ/WRITE ops arrive together AND io_uring is available,
     // submit ALL of them in a single `io_uring_enter` syscall!
     let all_hot_rw = batch.len() >= 2
         && uring.is_some()
-        && batch
-            .iter()
-            .all(|s| s.opcode == USRBIO_OP_READ || s.opcode == USRBIO_OP_WRITE);
+        && batch.iter().all(|s| {
+            (s.opcode == USRBIO_OP_READ || s.opcode == USRBIO_OP_WRITE)
+                && matches!(
+                    handles.get(&s.handle_id),
+                    Some(UsrbioHandleKind::Hot { .. })
+                )
+        });
 
     if all_hot_rw {
         let mut ops: Vec<UringRwOp> = Vec::with_capacity(batch.len());
         let mut op_meta: Vec<(usize, u32, u64, u32, bool)> = Vec::with_capacity(batch.len());
         let mut pre_results: Vec<Option<i64>> = vec![None; batch.len()];
+        // Track cumulative projected growth across the entire batch so 64 concurrent writes can NEVER bypass quota!
+        let mut projected_sizes: HashMap<u32, u64> = HashMap::new();
+        let mut cumulative_growth: i64 = 0;
 
         for (i, sqe) in batch.iter().enumerate() {
             let Some(buf_off) = usize::try_from(sqe.buf_offset).ok() else {
@@ -1183,76 +1515,76 @@ fn execute_sqe_batch(
                 pre_results[i] = Some(-(libc::EINVAL as i64));
                 continue;
             }
+            let Some(end_off) = sqe.file_offset.checked_add(len as u64) else {
+                pre_results[i] = Some(-(libc::EFBIG as i64));
+                continue;
+            };
+            if sqe.file_offset > i64::MAX as u64 || end_off > arcio_common::MAX_TIER_FILE_SIZE {
+                pre_results[i] = Some(-(libc::EFBIG as i64));
+                continue;
+            }
             if len == 0 {
                 pre_results[i] = Some(0);
                 continue;
             }
-            let Some(h) = handles.get(&sqe.handle_id) else {
+            let Some(UsrbioHandleKind::Hot {
+                fd,
+                dev,
+                ino,
+                known_size,
+                readable,
+                writable,
+            }) = handles.get(&sqe.handle_id)
+            else {
                 pre_results[i] = Some(-(libc::EBADF as i64));
                 continue;
             };
-            match h {
-                UsrbioHandleKind::Hot {
-                    fd,
-                    known_size,
-                    readable,
-                    writable,
-                    ..
-                } => {
-                    let is_write = sqe.opcode == USRBIO_OP_WRITE;
-                    if is_write && !*writable {
-                        pre_results[i] = Some(-(libc::EBADF as i64));
-                        continue;
-                    }
-                    if !is_write && !*readable {
-                        pre_results[i] = Some(-(libc::EBADF as i64));
-                        continue;
-                    }
-                    if is_write {
-                        let end = sqe.file_offset.saturating_add(len as u64);
-                        let delta = end.saturating_sub(*known_size) as i64;
-                        if delta > 0 {
-                            if let Err(e) = fs.usrbio_ensure_quota(delta, 0) {
-                                pre_results[i] = Some(-(e as i64));
-                                continue;
-                            }
-                        }
-                        fs.usrbio_throttle_write(len as u64);
-                    } else {
-                        fs.usrbio_throttle_read(len as u64);
-                    }
-                    ops.push(UringRwOp {
-                        fd: fd.as_raw_fd(),
-                        offset: sqe.file_offset,
-                        ptr: unsafe { data_map.ptr.add(buf_off) },
-                        len: sqe.len,
-                        is_write,
-                    });
-                    op_meta.push((i, sqe.handle_id, sqe.file_offset, sqe.len, is_write));
-                }
-                UsrbioHandleKind::Cold { spec } => {
-                    if sqe.opcode == USRBIO_OP_READ {
-                        fs.usrbio_throttle_read(len as u64);
-                        let dst = unsafe { data_map.data_slice_mut(buf_off, len) };
-                        let r = match fs.usrbio_read_cold_into(spec, sqe.file_offset, dst) {
-                            Ok(n) => n as i64,
-                            Err(e) => -(e as i64),
-                        };
-                        pre_results[i] = Some(r);
-                    } else {
-                        pre_results[i] = Some(-(libc::EBADF as i64));
-                    }
-                }
+            let is_write = sqe.opcode == USRBIO_OP_WRITE;
+            if is_write && !*writable {
+                pre_results[i] = Some(-(libc::EBADF as i64));
+                continue;
             }
+            if !is_write && !*readable {
+                pre_results[i] = Some(-(libc::EBADF as i64));
+                continue;
+            }
+            // Ensure FUSE writebuf coherence before USRBIO accesses a FUSE-tracked inode
+            fs.usrbio_flush_tracked_inode(*dev, *ino);
+            if is_write {
+                let cur_proj = *projected_sizes.entry(sqe.handle_id).or_insert(*known_size);
+                let delta = end_off.saturating_sub(cur_proj) as i64;
+                if delta > 0 {
+                    let next_total = cumulative_growth.saturating_add(delta);
+                    if let Err(e) = fs.usrbio_ensure_quota(next_total, 0) {
+                        pre_results[i] = Some(-(e as i64));
+                        continue;
+                    }
+                    cumulative_growth = next_total;
+                    projected_sizes.insert(sqe.handle_id, end_off);
+                }
+                fs.usrbio_throttle_write(len as u64);
+            } else {
+                fs.usrbio_throttle_read(len as u64);
+            }
+            ops.push(UringRwOp {
+                fd: fd.as_raw_fd(),
+                offset: sqe.file_offset,
+                ptr: unsafe { data_map.ptr.add(buf_off) },
+                len: sqe.len,
+                is_write,
+            });
+            op_meta.push((i, sqe.handle_id, sqe.file_offset, sqe.len, is_write));
         }
 
         let mut uring_failed = false;
         if !ops.is_empty() {
             let mut res = vec![0i32; ops.len()];
-            let submit_res = uring
-                .as_mut()
-                .unwrap()
-                .submit_rw_batch(&ops, &mut res);
+            let submit_res = unsafe {
+                uring
+                    .as_mut()
+                    .unwrap()
+                    .submit_rw_batch(&ops, &mut res)
+            };
             match submit_res {
                 Ok(()) => {
                     for (k, &r) in res.iter().enumerate() {
@@ -1311,11 +1643,14 @@ fn execute_sqe_batch(
                         pre_results[orig_i] = Some(final_r);
                     }
                 }
-                Err(libc::ENOSYS | libc::EPERM) => {
+                Err(libc::ENOSYS | libc::EPERM | libc::EOPNOTSUPP) => {
                     *uring = None;
                     uring_failed = true;
                 }
                 Err(_) => {
+                    if uring.as_ref().is_some_and(|r| r.is_poisoned()) {
+                        *uring = None;
+                    }
                     uring_failed = true;
                 }
             }
@@ -1330,12 +1665,27 @@ fn execute_sqe_batch(
                     pad: 0,
                 });
             }
-            publish_cqes(ring_map, cq_off, ring_mask, cq_wfd, &cqes);
+            publish_cqes(ring_map, cq_off, ring_mask, local_cq_tail, cq_wfd, &cqes);
             return;
         }
+        // Fallback ONLY for entries that were not already finalized in pre_results
+        for (i, sqe) in batch.iter().enumerate() {
+            let res = match pre_results[i] {
+                Some(r) => r,
+                None => execute_single_sqe(fs, handles, uring, data_map, data_size, sqe),
+            };
+            cqes.push(UsrbioCqe {
+                user_data: sqe.user_data,
+                res,
+                flags: 0,
+                pad: 0,
+            });
+        }
+        publish_cqes(ring_map, cq_off, ring_mask, local_cq_tail, cq_wfd, &cqes);
+        return;
     }
 
-    // Sequential / single-op / FSYNC / fallback path
+    // Sequential / single-op / FSYNC / Cold / fallback path
     for sqe in batch {
         let res = execute_single_sqe(fs, handles, uring, data_map, data_size, sqe);
         cqes.push(UsrbioCqe {
@@ -1345,7 +1695,7 @@ fn execute_sqe_batch(
             pad: 0,
         });
     }
-    publish_cqes(ring_map, cq_off, ring_mask, cq_wfd, &cqes);
+    publish_cqes(ring_map, cq_off, ring_mask, local_cq_tail, cq_wfd, &cqes);
 }
 
 fn execute_single_sqe(
@@ -1380,6 +1730,12 @@ fn execute_single_sqe(
             if buf_off.checked_add(len).map(|e| e > data_size).unwrap_or(true) {
                 return -(libc::EINVAL as i64);
             }
+            let Some(end) = sqe.file_offset.checked_add(len as u64) else {
+                return -(libc::EFBIG as i64);
+            };
+            if sqe.file_offset > i64::MAX as u64 || end > arcio_common::MAX_TIER_FILE_SIZE {
+                return -(libc::EFBIG as i64);
+            }
             let UsrbioHandleKind::Hot {
                 fd,
                 dev,
@@ -1397,7 +1753,7 @@ fn execute_single_sqe(
             if len == 0 {
                 return 0;
             }
-            let end = sqe.file_offset.saturating_add(len as u64);
+            fs.usrbio_flush_tracked_inode(*dev, *ino);
             let delta = end.saturating_sub(*known_size) as i64;
             if delta > 0 {
                 if let Err(e) = fs.usrbio_ensure_quota(delta, 0) {
@@ -1430,16 +1786,26 @@ fn execute_single_sqe(
             if buf_off.checked_add(len).map(|e| e > data_size).unwrap_or(true) {
                 return -(libc::EINVAL as i64);
             }
+            if sqe.file_offset > i64::MAX as u64 {
+                return -(libc::EINVAL as i64);
+            }
             if len == 0 {
                 return 0;
             }
             fs.usrbio_throttle_read(len as u64);
             let dst = unsafe { data_map.data_slice_mut(buf_off, len) };
             match h {
-                UsrbioHandleKind::Hot { fd, readable, .. } => {
+                UsrbioHandleKind::Hot {
+                    fd,
+                    dev,
+                    ino,
+                    readable,
+                    ..
+                } => {
                     if !*readable {
                         return -(libc::EBADF as i64);
                     }
+                    fs.usrbio_flush_tracked_inode(*dev, *ino);
                     match uring_or_pread_exact(uring, fd.as_raw_fd(), dst, sqe.file_offset) {
                         Ok(got) => {
                             fs.metrics
@@ -1450,7 +1816,10 @@ fn execute_single_sqe(
                         Err(e) => -(e as i64),
                     }
                 }
-                UsrbioHandleKind::Cold { spec } => {
+                UsrbioHandleKind::Cold { spec, readable } => {
+                    if !*readable {
+                        return -(libc::EBADF as i64);
+                    }
                     match fs.usrbio_read_cold_into(spec, sqe.file_offset, dst) {
                         Ok(got) => got as i64,
                         Err(e) => -(e as i64),
@@ -1466,6 +1835,7 @@ fn publish_cqes(
     ring_map: &MmapRegion,
     cq_off: usize,
     ring_mask: u32,
+    local_cq_tail: &mut u32,
     cq_wfd: RawFd,
     cqes: &[UsrbioCqe],
 ) {
@@ -1473,14 +1843,15 @@ fn publish_cqes(
         return;
     }
     let hdr = ring_map.header();
-    let mut cq_tail = hdr.cq_tail.load(Ordering::Relaxed);
+    let mut cq_tail = *local_cq_tail;
     for cqe in cqes {
         let slot = (cq_tail & ring_mask) as usize;
         unsafe {
-            std::ptr::write(ring_map.cqe_at(cq_off, slot), *cqe);
+            std::ptr::write_volatile(ring_map.cqe_at(cq_off, slot), *cqe);
         }
         cq_tail = cq_tail.wrapping_add(1);
     }
+    *local_cq_tail = cq_tail;
     hdr.cq_tail.store(cq_tail, Ordering::SeqCst);
     if hdr.client_sleeping.load(Ordering::SeqCst) != 0 {
         signal_wake(cq_wfd);
@@ -1522,8 +1893,7 @@ impl UsrbioClient {
         let ring_map = MmapRegion::map_shared(ring_fd.as_raw_fd(), ring_bytes)?;
         let data_map = MmapRegion::map_shared(data_fd.as_raw_fd(), data_size)?;
 
-        // Initialize shared header before handshake
-        let hdr = ring_map.header();
+        // Initialize non-atomic header fields BEFORE creating `&UsrbioRingHeader` (avoids aliasing UB!)
         unsafe {
             let raw = ring_map.ptr as *mut UsrbioRingHeader;
             (*raw).magic = USRBIO_MAGIC;
@@ -1534,6 +1904,7 @@ impl UsrbioClient {
             (*raw).cq_offset = cq_off as u32;
             (*raw).data_size = data_size as u64;
         }
+        let hdr = ring_map.header();
         hdr.sq_head.store(0, Ordering::Relaxed);
         hdr.sq_tail.store(0, Ordering::Relaxed);
         hdr.cq_head.store(0, Ordering::Relaxed);
@@ -1541,7 +1912,7 @@ impl UsrbioClient {
         hdr.server_sleeping.store(0, Ordering::Relaxed);
         hdr.client_sleeping.store(0, Ordering::Relaxed);
 
-        let mut ctrl = connect_usrbio_socket(mount_dir).map_err(|e| {
+        let (mut ctrl, mount_dir_fd) = connect_usrbio_socket(mount_dir).map_err(|e| {
             anyhow!(
                 "failed to connect to {}/{}: {}",
                 mount_dir.display(),
@@ -1564,10 +1935,12 @@ impl UsrbioClient {
                 data_fd.as_raw_fd(),
                 sq_server_fd.as_raw_fd(),
                 cq_server_fd.as_raw_fd(),
+                mount_dir_fd.as_raw_fd(),
             ],
         )?;
         drop(sq_server_fd);
         drop(cq_server_fd);
+        drop(mount_dir_fd);
 
         let mut resp = UsrbioInitResp {
             status: -libc::EIO,
@@ -1672,7 +2045,7 @@ impl UsrbioClient {
         for sqe in sqes {
             let slot = (sq_tail & self.ring_mask) as usize;
             unsafe {
-                std::ptr::write(self.ring_map.sqe_at(self.sq_off, slot), *sqe);
+                std::ptr::write_volatile(self.ring_map.sqe_at(self.sq_off, slot), *sqe);
             }
             sq_tail = sq_tail.wrapping_add(1);
         }
@@ -1700,7 +2073,7 @@ impl UsrbioClient {
             if cq_head != cq_tail {
                 while cq_head != cq_tail {
                     let slot = (cq_head & self.ring_mask) as usize;
-                    out.push(unsafe { std::ptr::read(self.ring_map.cqe_at(self.cq_off, slot)) });
+                    out.push(unsafe { std::ptr::read_volatile(self.ring_map.cqe_at(self.cq_off, slot)) });
                     cq_head = cq_head.wrapping_add(1);
                     total += 1;
                 }
@@ -1937,6 +2310,104 @@ mod tests {
 
         // 5. Verify quota accounting updated properly
         assert_eq!(fs.quota.logical_used(), 2 * 1024 * 1024);
+
+        // 6. Invalid access mode (> USRBIO_O_RDWR) rejected
+        assert!(client.open("bad_mode.bin", 3, 0o644).is_err());
+
+        // 7. Kernel-verified per-connection write proof enforcement:
+        //    (a) a client omitting the 5th mount_dir_fd gets read-only access (-EROFS on write/create)
+        //    (b) a client passing a DIFFERENT writable directory FD also gets -EROFS on write/create
+        //    while USRBIO_O_RDONLY reads still succeed in both cases!
+        for spoof_dir in [None, Some(base.as_path())] {
+            let (sq_off, _cq_off, ring_bytes) = ring_layout(64);
+            let _ = sq_off;
+            let rfd = create_shm_fd("ring-ro", ring_bytes).unwrap();
+            let dfd = create_shm_fd("data-ro", 4096).unwrap();
+            let (_sqc, sqs) = create_wake_pair().unwrap();
+            let (_cqc, cqs) = create_wake_pair().unwrap();
+            let (mut raw_ctrl, _real_mfd) = connect_usrbio_socket(&mount).unwrap();
+            let req = UsrbioInitReq {
+                magic: USRBIO_MAGIC,
+                version: USRBIO_VERSION,
+                ring_entries: 64,
+                _pad: 0,
+                data_size: 4096,
+            };
+            let spoof_fd_guard = spoof_dir.map(|d| {
+                let cd = CString::new(d.as_os_str().as_bytes()).unwrap();
+                let raw = unsafe {
+                    libc::open(
+                        cd.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                    )
+                };
+                assert!(raw >= 0);
+                unsafe { OwnedFd::from_raw_fd(raw) }
+            });
+            let mut fds = vec![
+                rfd.as_raw_fd(),
+                dfd.as_raw_fd(),
+                sqs.as_raw_fd(),
+                cqs.as_raw_fd(),
+            ];
+            if let Some(ref sfd) = spoof_fd_guard {
+                fds.push(sfd.as_raw_fd());
+            }
+            send_with_fds(raw_ctrl.as_raw_fd(), struct_as_bytes(&req), &fds).unwrap();
+            let mut init_resp = UsrbioInitResp {
+                status: -libc::EIO,
+                max_inflight: 0,
+            };
+            raw_ctrl
+                .read_exact(struct_as_bytes_mut(&mut init_resp))
+                .unwrap();
+            assert_eq!(init_resp.status, 0);
+
+            // Attempt write open -> MUST fail with -EROFS
+            let wpath = b"ro_blocked.bin";
+            let wreq = UsrbioCtrlReq {
+                cmd: CMD_OPEN,
+                flags: USRBIO_O_RDWR | USRBIO_O_CREAT,
+                mode: 0o644,
+                path_len: wpath.len() as u32,
+            };
+            raw_ctrl.write_all(struct_as_bytes(&wreq)).unwrap();
+            raw_ctrl.write_all(wpath).unwrap();
+            let mut wresp = UsrbioCtrlResp {
+                status: 0,
+                handle_id: 0,
+                file_size: 0,
+            };
+            raw_ctrl
+                .read_exact(struct_as_bytes_mut(&mut wresp))
+                .unwrap();
+            assert_eq!(
+                wresp.status, -libc::EROFS,
+                "expected -EROFS for spoof_dir={:?}",
+                spoof_dir
+            );
+
+            // Read-only open -> MUST still succeed!
+            let rpath = b"ckpt.bin";
+            let rreq = UsrbioCtrlReq {
+                cmd: CMD_OPEN,
+                flags: USRBIO_O_RDONLY,
+                mode: 0o644,
+                path_len: rpath.len() as u32,
+            };
+            raw_ctrl.write_all(struct_as_bytes(&rreq)).unwrap();
+            raw_ctrl.write_all(rpath).unwrap();
+            let mut rresp = UsrbioCtrlResp {
+                status: -libc::EIO,
+                handle_id: 0,
+                file_size: 0,
+            };
+            raw_ctrl
+                .read_exact(struct_as_bytes_mut(&mut rresp))
+                .unwrap();
+            assert_eq!(rresp.status, 0);
+            assert_eq!(rresp.file_size, 2 * 1024 * 1024);
+        }
 
         client.close(hid).unwrap();
         drop(client);

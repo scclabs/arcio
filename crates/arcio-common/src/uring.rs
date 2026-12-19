@@ -116,6 +116,7 @@ mod linux_impl {
         single_mmap: bool,
         sqes_ptr: *mut IoUringSqe,
         sqes_map_len: usize,
+        sq_head_off: usize,
         sq_tail_off: usize,
         sq_mask: u32,
         sq_entries: u32,
@@ -124,6 +125,7 @@ mod linux_impl {
         cq_tail_off: usize,
         cq_mask: u32,
         cqes_off: usize,
+        poisoned: bool,
     }
 
     unsafe impl Send for UringRing {}
@@ -229,6 +231,7 @@ mod linux_impl {
                 single_mmap,
                 sqes_ptr: sqes_ptr.cast::<IoUringSqe>(),
                 sqes_map_len,
+                sq_head_off: params.sq_off.head as usize,
                 sq_tail_off: params.sq_off.tail as usize,
                 sq_mask,
                 sq_entries: params.sq_entries,
@@ -237,12 +240,18 @@ mod linux_impl {
                 cq_tail_off: params.cq_off.tail as usize,
                 cq_mask,
                 cqes_off: params.cq_off.cqes as usize,
+                poisoned: false,
             })
         }
 
         #[inline]
         pub fn capacity(&self) -> usize {
             self.sq_entries as usize
+        }
+
+        #[inline]
+        unsafe fn sq_head(&self) -> &AtomicU32 {
+            &*(self.sq_ptr.add(self.sq_head_off) as *const AtomicU32)
         }
 
         #[inline]
@@ -260,30 +269,67 @@ mod linux_impl {
             &*(self.cq_ptr.add(self.cq_tail_off) as *const AtomicU32)
         }
 
+        #[inline]
+        pub fn is_poisoned(&self) -> bool {
+            self.poisoned
+        }
+
+        fn drain_ready_cqes(&self, results_out: &mut [i32], reaped: &mut u32) {
+            unsafe {
+                let head_atom = self.cq_head();
+                let tail_atom = self.cq_tail();
+                let mut head = head_atom.load(Ordering::Relaxed);
+                let cq_tail = tail_atom.load(Ordering::Acquire);
+                let cqes_base = self.cq_ptr.add(self.cqes_off) as *const IoUringCqe;
+                while head != cq_tail {
+                    let cqe = std::ptr::read(cqes_base.add((head & self.cq_mask) as usize));
+                    let idx = cqe.user_data as usize;
+                    if idx < results_out.len() {
+                        results_out[idx] = cqe.res;
+                    }
+                    head = head.wrapping_add(1);
+                    *reaped = reaped.saturating_add(1);
+                }
+                head_atom.store(head, Ordering::Release);
+            }
+        }
+
         fn submit_and_wait_all(
             &mut self,
             sqes: &[IoUringSqe],
             results_out: &mut [i32],
         ) -> Result<(), i32> {
-            debug_assert!(sqes.len() <= self.sq_entries as usize);
-            debug_assert_eq!(sqes.len(), results_out.len());
+            if self.poisoned {
+                return Err(libc::EIO);
+            }
+            if sqes.len() > self.sq_entries as usize || sqes.len() != results_out.len() {
+                return Err(libc::EINVAL);
+            }
             if sqes.is_empty() {
                 return Ok(());
             }
             let count = sqes.len() as u32;
-            unsafe {
+            let final_tail = unsafe {
                 let tail_atom = self.sq_tail();
-                let mut tail = tail_atom.load(Ordering::Relaxed);
+                let head_atom = self.sq_head();
+                let cur_tail = tail_atom.load(Ordering::Relaxed);
+                let cur_head = head_atom.load(Ordering::Acquire);
+                let free_sq = self.sq_entries.saturating_sub(cur_tail.wrapping_sub(cur_head));
+                if free_sq < count {
+                    self.poisoned = true;
+                    return Err(libc::EBUSY);
+                }
+                let mut tail = cur_tail;
                 let arr_base = self.sq_ptr.add(self.sq_array_off) as *mut u32;
-                for (idx, sqe) in sqes.iter().enumerate() {
+                for sqe in sqes {
                     let slot = (tail & self.sq_mask) as usize;
                     std::ptr::write(self.sqes_ptr.add(slot), *sqe);
                     std::ptr::write(arr_base.add(slot), slot as u32);
                     tail = tail.wrapping_add(1);
-                    let _ = idx;
                 }
                 tail_atom.store(tail, Ordering::Release);
-            }
+                tail
+            };
 
             let mut to_submit = count;
             let mut reaped = 0u32;
@@ -303,53 +349,87 @@ mod linux_impl {
                 if ret < 0 {
                     let e = last_errno();
                     if e == libc::EINTR {
-                        to_submit = 0;
+                        // Recompute exact unconsumed SQEs from kernel `sq_head` (never blindly set to 0!)
+                        let cur_sq_head = unsafe { self.sq_head().load(Ordering::Acquire) };
+                        to_submit = final_tail.wrapping_sub(cur_sq_head).min(count);
+                        self.drain_ready_cqes(results_out, &mut reaped);
                         continue;
+                    }
+                    // Fatal io_uring_enter error: MUST reap all SQEs already consumed by the kernel
+                    // before returning so kernel async I/O never writes into freed caller buffers (UAF)!
+                    let cur_sq_head = unsafe { self.sq_head().load(Ordering::Acquire) };
+                    let unsubmitted = final_tail.wrapping_sub(cur_sq_head).min(count);
+                    let submitted = count.saturating_sub(unsubmitted);
+                    self.drain_ready_cqes(results_out, &mut reaped);
+                    while reaped < submitted {
+                        let wait_rem = submitted - reaped;
+                        let r2 = unsafe {
+                            libc::syscall(
+                                libc::SYS_io_uring_enter,
+                                self.ring_fd,
+                                0u32,
+                                wait_rem,
+                                IORING_ENTER_GETEVENTS,
+                                std::ptr::null::<libc::sigset_t>(),
+                                0usize,
+                            )
+                        };
+                        self.drain_ready_cqes(results_out, &mut reaped);
+                        if r2 < 0 {
+                            let e2 = last_errno();
+                            if e2 == libc::EINTR {
+                                continue;
+                            }
+                            break;
+                        }
+                    }
+                    // Mark ring poisoned if any SQEs remain unsubmitted or unreaped so callers drop it
+                    if unsubmitted > 0 || reaped < submitted {
+                        self.poisoned = true;
                     }
                     return Err(e);
                 }
-                to_submit = to_submit.saturating_sub(ret as u32);
-
-                unsafe {
-                    let head_atom = self.cq_head();
-                    let tail_atom = self.cq_tail();
-                    let mut head = head_atom.load(Ordering::Relaxed);
-                    let cq_tail = tail_atom.load(Ordering::Acquire);
-                    let cqes_base = self.cq_ptr.add(self.cqes_off) as *const IoUringCqe;
-                    while head != cq_tail {
-                        let cqe = std::ptr::read(cqes_base.add((head & self.cq_mask) as usize));
-                        let idx = cqe.user_data as usize;
-                        if idx < results_out.len() {
-                            results_out[idx] = cqe.res;
-                        }
-                        head = head.wrapping_add(1);
-                        reaped += 1;
-                    }
-                    head_atom.store(head, Ordering::Release);
-                }
+                let cur_sq_head = unsafe { self.sq_head().load(Ordering::Acquire) };
+                to_submit = final_tail.wrapping_sub(cur_sq_head).min(count);
+                self.drain_ready_cqes(results_out, &mut reaped);
             }
             Ok(())
         }
 
         /// Submit a batch of `IORING_OP_WRITEV` operations on `fd` in a single `io_uring_enter` syscall.
         /// Populates `results_out` with each CQE's `res` (`>= 0` bytes written, `< 0` negated errno).
-        pub fn submit_writev_batch(
+        ///
+        /// # Safety
+        /// Every `iovec` in `iovs` referenced by `spans` must point to valid readable memory for the
+        /// entire duration of this call.
+        pub unsafe fn submit_writev_batch(
             &mut self,
             fd: RawFd,
             spans: &[(usize, usize, i64)],
             iovs: &[libc::iovec],
             results_out: &mut [i32],
         ) -> Result<(), i32> {
+            if spans.len() != results_out.len() || spans.len() > self.sq_entries as usize {
+                return Err(libc::EINVAL);
+            }
             let mut sqes = Vec::with_capacity(spans.len());
             for (idx, &(iov_start, iov_cnt, file_off)) in spans.iter().enumerate() {
+                if file_off < 0 {
+                    return Err(libc::EINVAL);
+                }
+                let end = iov_start.checked_add(iov_cnt).ok_or(libc::EINVAL)?;
+                if end > iovs.len() {
+                    return Err(libc::EINVAL);
+                }
+                let len_u32 = u32::try_from(iov_cnt).map_err(|_| libc::EINVAL)?;
                 sqes.push(IoUringSqe {
                     opcode: IORING_OP_WRITEV,
                     flags: 0,
                     ioprio: 0,
                     fd,
                     off: file_off as u64,
-                    addr: unsafe { iovs.as_ptr().add(iov_start) } as u64,
-                    len: iov_cnt as u32,
+                    addr: iovs.as_ptr().add(iov_start) as u64,
+                    len: len_u32,
                     op_flags: 0,
                     user_data: idx as u64,
                     buf_index: 0,
@@ -363,12 +443,16 @@ mod linux_impl {
 
         /// Execute a single synchronous `IORING_OP_READ` (e.g. for O_DIRECT NVMe L2 cache reads).
         pub fn read_at(&mut self, fd: RawFd, buf: &mut [u8], offset: u64) -> Result<usize, i32> {
+            if offset > i64::MAX as u64 {
+                return Err(libc::EINVAL);
+            }
+            let len_u32 = u32::try_from(buf.len()).map_err(|_| libc::EINVAL)?;
             let sqe = [IoUringSqe {
                 opcode: IORING_OP_READ,
                 fd,
                 off: offset,
                 addr: buf.as_mut_ptr() as u64,
-                len: buf.len() as u32,
+                len: len_u32,
                 user_data: 0,
                 ..Default::default()
             }];
@@ -383,12 +467,16 @@ mod linux_impl {
 
         /// Execute a single synchronous `IORING_OP_WRITE` (e.g. for O_DIRECT NVMe L2 cache writes).
         pub fn write_at(&mut self, fd: RawFd, buf: &[u8], offset: u64) -> Result<usize, i32> {
+            if offset > i64::MAX as u64 {
+                return Err(libc::EINVAL);
+            }
+            let len_u32 = u32::try_from(buf.len()).map_err(|_| libc::EINVAL)?;
             let sqe = [IoUringSqe {
                 opcode: IORING_OP_WRITE,
                 fd,
                 off: offset,
                 addr: buf.as_ptr() as u64,
-                len: buf.len() as u32,
+                len: len_u32,
                 user_data: 0,
                 ..Default::default()
             }];
@@ -402,13 +490,23 @@ mod linux_impl {
         }
 
         /// Submit a mixed batch of `IORING_OP_READ` / `IORING_OP_WRITE` ops in ONE `io_uring_enter` syscall.
-        pub fn submit_rw_batch(
+        ///
+        /// # Safety
+        /// Every `op.ptr` must point to valid memory of at least `op.len` bytes (readable for writes,
+        /// writable for reads) for the entire duration of this call.
+        pub unsafe fn submit_rw_batch(
             &mut self,
             ops: &[super::UringRwOp],
             results_out: &mut [i32],
         ) -> Result<(), i32> {
+            if ops.len() != results_out.len() || ops.len() > self.sq_entries as usize {
+                return Err(libc::EINVAL);
+            }
             let mut sqes = Vec::with_capacity(ops.len());
             for (idx, op) in ops.iter().enumerate() {
+                if op.offset > i64::MAX as u64 {
+                    return Err(libc::EINVAL);
+                }
                 sqes.push(IoUringSqe {
                     opcode: if op.is_write {
                         IORING_OP_WRITE
@@ -456,7 +554,12 @@ mod fallback_impl {
             0
         }
 
-        pub fn submit_writev_batch(
+        pub fn is_poisoned(&self) -> bool {
+            false
+        }
+
+        #[allow(clippy::missing_safety_doc)]
+        pub unsafe fn submit_writev_batch(
             &mut self,
             _fd: RawFd,
             _spans: &[(usize, usize, i64)],
@@ -474,7 +577,8 @@ mod fallback_impl {
             Err(libc::ENOSYS)
         }
 
-        pub fn submit_rw_batch(
+        #[allow(clippy::missing_safety_doc)]
+        pub unsafe fn submit_rw_batch(
             &mut self,
             _ops: &[super::UringRwOp],
             _results_out: &mut [i32],
@@ -496,17 +600,25 @@ pub fn uring_or_pwrite_all(
     mut data: &[u8],
     mut offset: u64,
 ) -> Result<(), i32> {
+    if offset > i64::MAX as u64 {
+        return Err(libc::EINVAL);
+    }
     while !data.is_empty() {
         let chunk = data.len().min(i32::MAX as usize);
         let n = if let Some(r) = ring.as_mut() {
             match r.write_at(fd, &data[..chunk], offset) {
                 Ok(n) => n,
-                Err(libc::ENOSYS | libc::EPERM) => {
+                Err(libc::ENOSYS | libc::EPERM | libc::EOPNOTSUPP) => {
                     *ring = None;
                     continue;
                 }
                 Err(libc::EINTR) => continue,
-                Err(e) => return Err(e),
+                Err(e) => {
+                    if r.is_poisoned() {
+                        *ring = None;
+                    }
+                    return Err(e);
+                }
             }
         } else {
             let ret = unsafe {
@@ -532,7 +644,10 @@ pub fn uring_or_pwrite_all(
             return Err(libc::EIO);
         }
         data = &data[n..];
-        offset = offset.saturating_add(n as u64);
+        offset = offset.checked_add(n as u64).ok_or(libc::EFBIG)?;
+        if offset > i64::MAX as u64 && !data.is_empty() {
+            return Err(libc::EFBIG);
+        }
     }
     Ok(())
 }
@@ -544,18 +659,26 @@ pub fn uring_or_pread_exact(
     mut dst: &mut [u8],
     mut offset: u64,
 ) -> Result<usize, i32> {
+    if offset > i64::MAX as u64 {
+        return Err(libc::EINVAL);
+    }
     let mut total = 0usize;
     while !dst.is_empty() {
         let chunk = dst.len().min(i32::MAX as usize);
         let n = if let Some(r) = ring.as_mut() {
             match r.read_at(fd, &mut dst[..chunk], offset) {
                 Ok(n) => n,
-                Err(libc::ENOSYS | libc::EPERM) => {
+                Err(libc::ENOSYS | libc::EPERM | libc::EOPNOTSUPP) => {
                     *ring = None;
                     continue;
                 }
                 Err(libc::EINTR) => continue,
-                Err(e) => return Err(e),
+                Err(e) => {
+                    if r.is_poisoned() {
+                        *ring = None;
+                    }
+                    return Err(e);
+                }
             }
         } else {
             let ret = unsafe {
@@ -581,8 +704,11 @@ pub fn uring_or_pread_exact(
             break;
         }
         total += n;
-        offset = offset.saturating_add(n as u64);
+        offset = offset.checked_add(n as u64).ok_or(libc::EFBIG)?;
         dst = &mut dst[n..];
+        if offset > i64::MAX as u64 && !dst.is_empty() {
+            return Err(libc::EFBIG);
+        }
     }
     Ok(total)
 }

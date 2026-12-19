@@ -259,15 +259,26 @@ impl S3Client {
         if cfg.prefix.is_empty() {
             bail!("S3 prefix must be non-empty to isolate ArcIO-managed objects");
         }
-        if cfg.prefix.contains("..") {
-            bail!("S3 prefix must not contain '..'");
+        if cfg.prefix.contains("..") || cfg.prefix.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            bail!("S3 prefix must not contain '..' or control characters");
         }
         if !cfg.prefix.ends_with('/') {
             cfg.prefix.push('/');
         }
+        if cfg.region.trim().is_empty()
+            || cfg.region.bytes().any(|b| b < 0x20 || b == 0x7f || b == b'/')
+        {
+            bail!("invalid S3 region");
+        }
+        if cfg.access_key.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            bail!("invalid control characters in S3 access_key");
+        }
         let endpoint_url = Url::parse(&cfg.endpoint)?;
         if endpoint_url.scheme() != "http" && endpoint_url.scheme() != "https" {
             bail!("unsupported S3 endpoint scheme: {}", endpoint_url.scheme());
+        }
+        if !endpoint_url.username().is_empty() || endpoint_url.password().is_some() {
+            bail!("S3 endpoint URL must not embed credentials/userinfo");
         }
 
         let custom_certs: Vec<reqwest::Certificate> = if let Some(ref pem) = cfg.ca_cert_pem {
@@ -752,20 +763,30 @@ impl S3Client {
             match self.pick_client().post(&url).headers(headers).send().await {
                 Ok(resp) if resp.status().is_success() => match resp.text().await {
                     Ok(xml) => {
+                        self.record_transport_success();
                         init_xml = Some(xml);
                         break;
                     }
                     Err(_) if attempt + 1 < MAX_RETRY_ATTEMPTS => {
+                        self.record_transport_failure();
+                        if self.is_circuit_open() {
+                            bail!("S3 InitiateMultipartUpload {} aborted: circuit breaker open", full_key);
+                        }
                         retry_backoff(attempt).await;
                     }
-                    Err(e) => return Err(e.into()),
+                    Err(e) => {
+                        self.record_transport_failure();
+                        return Err(e.into());
+                    }
                 },
                 Ok(resp)
                     if is_retryable_status(resp.status()) && attempt + 1 < MAX_RETRY_ATTEMPTS =>
                 {
+                    self.record_transport_success();
                     retry_backoff(attempt).await;
                 }
                 Ok(resp) => {
+                    self.record_transport_success();
                     let st = resp.status();
                     let txt = resp.text().await.unwrap_or_default();
                     bail!(
@@ -776,9 +797,16 @@ impl S3Client {
                     );
                 }
                 Err(_) if attempt + 1 < MAX_RETRY_ATTEMPTS => {
+                    self.record_transport_failure();
+                    if self.is_circuit_open() {
+                        bail!("S3 InitiateMultipartUpload {} aborted: circuit breaker open", full_key);
+                    }
                     retry_backoff(attempt).await;
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    self.record_transport_failure();
+                    return Err(e.into());
+                }
             }
         }
         let xml = init_xml
@@ -878,6 +906,7 @@ impl S3Client {
                     .await
                 {
                     Ok(presp) if presp.status().is_success() => {
+                        self.record_transport_success();
                         let etag = presp
                             .headers()
                             .get("etag")
@@ -891,17 +920,26 @@ impl S3Client {
                         if is_retryable_status(presp.status())
                             && attempt + 1 < MAX_RETRY_ATTEMPTS =>
                     {
+                        self.record_transport_success();
                         retry_backoff(attempt).await;
                     }
                     Ok(presp) => {
+                        self.record_transport_success();
                         let st = presp.status();
                         let txt = presp.text().await.unwrap_or_default();
                         bail!("S3 UploadPart {} failed: {} {}", part_num, st, txt);
                     }
                     Err(_) if attempt + 1 < MAX_RETRY_ATTEMPTS => {
+                        self.record_transport_failure();
+                        if self.is_circuit_open() {
+                            bail!("S3 UploadPart {} aborted: circuit breaker open", part_num);
+                        }
                         retry_backoff(attempt).await;
                     }
-                    Err(e) => return Err(e.into()),
+                    Err(e) => {
+                        self.record_transport_failure();
+                        return Err(e.into());
+                    }
                 }
             }
             let etag =
@@ -947,12 +985,19 @@ impl S3Client {
             {
                 Ok(cresp) if cresp.status().is_success() => {
                     let cxml = match cresp.text().await {
-                        Ok(t) => t,
+                        Ok(t) => {
+                            self.record_transport_success();
+                            t
+                        }
                         Err(_) if attempt + 1 < MAX_RETRY_ATTEMPTS => {
+                            self.record_transport_failure();
                             retry_backoff(attempt).await;
                             continue;
                         }
-                        Err(e) => return Err(e.into()),
+                        Err(e) => {
+                            self.record_transport_failure();
+                            return Err(e.into());
+                        }
                     };
                     match verify_complete_multipart_xml(&cxml) {
                         Ok(()) => return Ok(hasher.digest()),
@@ -971,9 +1016,11 @@ impl S3Client {
                 Ok(cresp)
                     if is_retryable_status(cresp.status()) && attempt + 1 < MAX_RETRY_ATTEMPTS =>
                 {
+                    self.record_transport_success();
                     retry_backoff(attempt).await;
                 }
                 Ok(cresp) => {
+                    self.record_transport_success();
                     let st = cresp.status();
                     let txt = cresp.text().await.unwrap_or_default();
                     bail!(
@@ -984,9 +1031,16 @@ impl S3Client {
                     );
                 }
                 Err(_) if attempt + 1 < MAX_RETRY_ATTEMPTS => {
+                    self.record_transport_failure();
+                    if self.is_circuit_open() {
+                        bail!("S3 CompleteMultipartUpload {} aborted: circuit breaker open", full_key);
+                    }
                     retry_backoff(attempt).await;
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    self.record_transport_failure();
+                    return Err(e.into());
+                }
             }
         }
         bail!(
@@ -1119,6 +1173,7 @@ impl S3Client {
         start: u64,
         end: u64,
     ) -> Result<(Bytes, Option<u64>)> {
+        const MAX_INMEM_CAP: usize = 256 * 1024 * 1024;
         let _permits = self.acquire_permits(vol_id).await?;
         let (url, host, uri) = self.build_url_and_uri(bucket, full_key, "")?;
 
@@ -1138,13 +1193,34 @@ impl S3Client {
                         .and_then(|v| v.to_str().ok())
                         .and_then(|s| s.rsplit('/').next())
                         .and_then(|t| t.trim().parse::<u64>().ok());
-                    let bytes = match resp.bytes().await {
-                        Ok(b) => b,
+                    let max_bytes = if st == StatusCode::PARTIAL_CONTENT {
+                        usize::try_from(end.saturating_sub(start).saturating_add(1))
+                            .unwrap_or(MAX_INMEM_CAP)
+                            .min(MAX_INMEM_CAP)
+                    } else {
+                        MAX_INMEM_CAP
+                    };
+                    let bytes = match read_response_bytes_capped(resp, max_bytes).await {
+                        Ok(b) => {
+                            self.record_transport_success();
+                            b
+                        }
+                        Err(e) if e.is_size_limit => {
+                            self.record_transport_success();
+                            return Err(e.err);
+                        }
                         Err(_) if attempt + 1 < MAX_RETRY_ATTEMPTS => {
+                            self.record_transport_failure();
+                            if self.is_circuit_open() {
+                                bail!("S3 GET {}/{} aborted: circuit breaker open", bucket, full_key);
+                            }
                             retry_backoff(attempt).await;
                             continue;
                         }
-                        Err(e) => return Err(e.into()),
+                        Err(e) => {
+                            self.record_transport_failure();
+                            return Err(e.err);
+                        }
                     };
                     if st == StatusCode::OK {
                         let len = bytes.len() as u64;
@@ -1153,22 +1229,32 @@ impl S3Client {
                     return Ok((bytes, total_from_cr));
                 }
                 Ok(resp) if resp.status() == StatusCode::RANGE_NOT_SATISFIABLE => {
+                    self.record_transport_success();
                     return Ok((Bytes::new(), Some(0)));
                 }
                 Ok(resp)
                     if is_retryable_status(resp.status()) && attempt + 1 < MAX_RETRY_ATTEMPTS =>
                 {
+                    self.record_transport_success();
                     retry_backoff(attempt).await;
                 }
                 Ok(resp) => {
+                    self.record_transport_success();
                     let st = resp.status();
                     let txt = resp.text().await.unwrap_or_default();
                     bail!("S3 GET {}/{} failed: {} {}", bucket, full_key, st, txt);
                 }
                 Err(_) if attempt + 1 < MAX_RETRY_ATTEMPTS => {
+                    self.record_transport_failure();
+                    if self.is_circuit_open() {
+                        bail!("S3 GET {}/{} aborted: circuit breaker open", bucket, full_key);
+                    }
                     retry_backoff(attempt).await;
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    self.record_transport_failure();
+                    return Err(e.into());
+                }
             }
         }
         bail!("S3 GET {}/{} exhausted retries", bucket, full_key)
@@ -1200,6 +1286,7 @@ impl S3Client {
         len: u64,
     ) -> Result<Bytes> {
         validate_s3_bucket_name(bucket)?;
+        let clean_key = validate_external_key(key)?;
         if len == 0 {
             return Ok(Bytes::new());
         }
@@ -1208,10 +1295,10 @@ impl S3Client {
             .ok_or_else(|| anyhow!("external S3 range offset+len overflow"))?;
         if len > 8 * 1024 * 1024 {
             return self
-                .get_range_striped(vol_id, bucket, key, offset, len)
+                .get_range_striped(vol_id, bucket, clean_key, offset, len)
                 .await;
         }
-        self.get_range_raw(vol_id, bucket, key, Some((offset, end)))
+        self.get_range_raw(vol_id, bucket, clean_key, Some((offset, end)))
             .await
     }
 
@@ -1229,7 +1316,8 @@ impl S3Client {
         let (bucket, full_key) = match external_bucket {
             Some(b) => {
                 validate_s3_bucket_name(b)?;
-                (b.to_string(), key.to_string())
+                let clean = validate_external_key(key)?;
+                (b.to_string(), clean.to_string())
             }
             None => (self.cfg.bucket.clone(), self.scoped_key(key)?),
         };
@@ -1475,6 +1563,8 @@ impl S3Client {
         // Allow 1 immediate transparent retry if a pooled idle keep-alive socket was closed by server
         for stale_try in 0..2 {
             let force_fresh = stale_try > 0;
+            // Enforce total request deadline across write + headers + body (prevents slow-loris hangs)
+            let deadline = tokio::time::Instant::now() + pool.io_timeout;
             let (addr, mut stream, reused) = match pool.acquire_conn(force_fresh).await {
                 Ok(c) => c,
                 Err(e) => {
@@ -1483,7 +1573,7 @@ impl S3Client {
                 }
             };
 
-            match tokio::time::timeout(pool.io_timeout, stream.write_all(&req_bytes)).await {
+            match tokio::time::timeout_at(deadline, stream.write_all(&req_bytes)).await {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => {
                     if reused && stale_try == 0 {
@@ -1506,8 +1596,8 @@ impl S3Client {
             let mut hdr_len = 0usize;
             let mut hdr_end_opt = None;
             while hdr_len < hdr_buf.len() {
-                let n = match tokio::time::timeout(
-                    pool.io_timeout,
+                let n = match tokio::time::timeout_at(
+                    deadline,
                     stream.read(&mut hdr_buf[hdr_len..]),
                 )
                 .await
@@ -1519,6 +1609,7 @@ impl S3Client {
                             hdr_len = usize::MAX; // sentinel for stale-retry
                             break;
                         }
+                        self.record_transport_failure();
                         return Http1Outcome::Retryable(format!("header read error: {}", e));
                     }
                     Err(_) => {
@@ -1526,6 +1617,7 @@ impl S3Client {
                             hdr_len = usize::MAX;
                             break;
                         }
+                        self.record_transport_failure();
                         return Http1Outcome::Retryable("header read timeout".to_string());
                     }
                 };
@@ -1534,6 +1626,7 @@ impl S3Client {
                         hdr_len = usize::MAX;
                         break;
                     }
+                    self.record_transport_failure();
                     return Http1Outcome::Retryable("EOF before HTTP response headers".to_string());
                 }
                 let scan_from = hdr_len.saturating_sub(3);
@@ -1571,6 +1664,16 @@ impl S3Client {
                     "S3 Range GET {}/{} returned unexpected status {}",
                     bucket, full_key, status
                 ));
+            }
+            if status == 206 {
+                if let Some(cr_start) = parsed.content_range_start {
+                    if cr_start != cur_start {
+                        return Http1Outcome::Fatal(format!(
+                            "S3 Range GET {}/{} Content-Range start {} != requested {}",
+                            bucket, full_key, cr_start, cur_start
+                        ));
+                    }
+                }
             }
             if parsed.chunked {
                 return Http1Outcome::FallbackReqwest;
@@ -1618,13 +1721,13 @@ impl S3Client {
                 if to_read == 0 {
                     return Http1Outcome::Fatal("sink capacity exceeded mid-stream".to_string());
                 }
-                match tokio::time::timeout(pool.io_timeout, stream.read(&mut dst[..to_read])).await
-                {
+                match tokio::time::timeout_at(deadline, stream.read(&mut dst[..to_read])).await {
                     Ok(Ok(0)) => {
                         if *total_written > *last_published {
                             sink.publish(*total_written);
                             *last_published = *total_written;
                         }
+                        self.record_transport_failure();
                         return Http1Outcome::Retryable(format!(
                             "premature EOF after {}/{} bytes",
                             body_read, cl
@@ -1645,6 +1748,7 @@ impl S3Client {
                             sink.publish(*total_written);
                             *last_published = *total_written;
                         }
+                        self.record_transport_failure();
                         return Http1Outcome::Retryable(format!("body read error: {}", e));
                     }
                     Err(_) => {
@@ -1652,6 +1756,7 @@ impl S3Client {
                             sink.publish(*total_written);
                             *last_published = *total_written;
                         }
+                        self.record_transport_failure();
                         return Http1Outcome::Retryable("body read timeout".to_string());
                     }
                 }
@@ -1704,6 +1809,25 @@ impl S3Client {
                             full_key,
                             st
                         );
+                    }
+                    if st == StatusCode::PARTIAL_CONTENT {
+                        if let Some(cr_hdr) = resp
+                            .headers()
+                            .get(reqwest::header::CONTENT_RANGE)
+                            .and_then(|v| v.to_str().ok())
+                        {
+                            if let Some(cr_start) = parse_content_range_start(cr_hdr) {
+                                if cr_start != cur_start {
+                                    bail!(
+                                        "S3 Range GET {}/{} Content-Range start {} != requested {}",
+                                        bucket,
+                                        full_key,
+                                        cr_start,
+                                        cur_start
+                                    );
+                                }
+                            }
+                        }
                     }
                     let mut read_this_attempt = 0usize;
                     let mut stream_err = None;
@@ -1884,13 +2008,28 @@ impl S3Client {
                             }
                         }
                     }
-                    let bytes = match resp.bytes().await {
+                    let cap_limit = expected_len
+                        .and_then(|v| usize::try_from(v).ok())
+                        .unwrap_or(256 * 1024 * 1024)
+                        .min(256 * 1024 * 1024);
+                    let bytes = match read_response_bytes_capped(resp, cap_limit).await {
                         Ok(b) => b,
+                        Err(e) if e.is_size_limit => {
+                            self.record_transport_success();
+                            return Err(e.err);
+                        }
                         Err(_) if attempt + 1 < MAX_RETRY_ATTEMPTS => {
+                            self.record_transport_failure();
+                            if self.is_circuit_open() {
+                                bail!("S3 GET {}/{} aborted: circuit breaker open", bucket, full_key);
+                            }
                             retry_backoff(attempt).await;
                             continue;
                         }
-                        Err(e) => return Err(e.into()),
+                        Err(e) => {
+                            self.record_transport_failure();
+                            return Err(e.err);
+                        }
                     };
                     if let Some(exp) = expected_len {
                         if (bytes.len() as u64) > exp {
@@ -1985,6 +2124,7 @@ impl S3Client {
 
     /// List objects under a prefix (supports external buckets for `arcctl import-s3`)
     pub async fn list_objects(&self, bucket: &str, prefix: &str) -> Result<Vec<S3ObjectInfo>> {
+        self.check_circuit()?;
         validate_s3_bucket_name(bucket)?;
         let mut results = Vec::new();
         let mut token: Option<String> = None;
@@ -2021,21 +2161,31 @@ impl S3Client {
                 match self.pick_client().get(&url).headers(headers).send().await {
                     Ok(resp) if resp.status().is_success() => match resp.text().await {
                         Ok(txt) => {
+                            self.record_transport_success();
                             xml_opt = Some(txt);
                             break;
                         }
                         Err(_) if attempt + 1 < MAX_RETRY_ATTEMPTS => {
+                            self.record_transport_failure();
+                            if self.is_circuit_open() {
+                                bail!("S3 ListObjectsV2 {}/{} aborted: circuit breaker open", bucket, prefix);
+                            }
                             retry_backoff(attempt).await;
                         }
-                        Err(e) => return Err(e.into()),
+                        Err(e) => {
+                            self.record_transport_failure();
+                            return Err(e.into());
+                        }
                     },
                     Ok(resp)
                         if is_retryable_status(resp.status())
                             && attempt + 1 < MAX_RETRY_ATTEMPTS =>
                     {
+                        self.record_transport_success();
                         retry_backoff(attempt).await;
                     }
                     Ok(resp) => {
+                        self.record_transport_success();
                         let st = resp.status();
                         let txt = resp.text().await.unwrap_or_default();
                         bail!(
@@ -2047,9 +2197,16 @@ impl S3Client {
                         );
                     }
                     Err(_) if attempt + 1 < MAX_RETRY_ATTEMPTS => {
+                        self.record_transport_failure();
+                        if self.is_circuit_open() {
+                            bail!("S3 ListObjectsV2 {}/{} aborted: circuit breaker open", bucket, prefix);
+                        }
                         retry_backoff(attempt).await;
                     }
-                    Err(e) => return Err(e.into()),
+                    Err(e) => {
+                        self.record_transport_failure();
+                        return Err(e.into());
+                    }
                 }
             }
             let xml = xml_opt.ok_or_else(|| anyhow!("S3 ListObjectsV2 exhausted retries"))?;
@@ -2079,6 +2236,13 @@ impl S3Client {
         let objs = self.list_objects(&self.cfg.bucket, &prefix).await?;
         let mut count = 0;
         for o in objs {
+            if !o.key.starts_with(&prefix) {
+                bail!(
+                    "S3 ListObjectsV2 returned out-of-scope key '{}' for prefix '{}'",
+                    o.key,
+                    prefix
+                );
+            }
             self.delete_object(&o.key).await?;
             count += 1;
         }
@@ -2117,6 +2281,67 @@ fn hmac_sha256_arr(key: &[u8], data: &[u8]) -> [u8; 32] {
     out
 }
 
+struct CappedReadError {
+    err: anyhow::Error,
+    is_size_limit: bool,
+}
+
+async fn read_response_bytes_capped(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> std::result::Result<Bytes, CappedReadError> {
+    if let Some(cl) = resp.content_length() {
+        if cl > max_bytes as u64 {
+            return Err(CappedReadError {
+                err: anyhow!(
+                    "S3 response Content-Length {} exceeds {} byte cap",
+                    cl,
+                    max_bytes
+                ),
+                is_size_limit: true,
+            });
+        }
+    }
+    let init_cap = resp
+        .content_length()
+        .and_then(|cl| usize::try_from(cl).ok())
+        .unwrap_or(0)
+        .min(max_bytes)
+        .min(8 * 1024 * 1024);
+    let mut out = Vec::with_capacity(init_cap);
+    while let Some(chunk) = resp.chunk().await.map_err(|e| CappedReadError {
+        err: e.into(),
+        is_size_limit: false,
+    })? {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(CappedReadError {
+                err: anyhow!("S3 response body exceeded {} byte cap", max_bytes),
+                is_size_limit: true,
+            });
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(Bytes::from(out))
+}
+
+fn validate_external_key(key: &str) -> Result<&str> {
+    let trimmed = key.trim_start_matches('/');
+    if trimmed.is_empty()
+        || trimmed.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f)
+        || trimmed.split('/').any(|seg| seg == "." || seg == "..")
+    {
+        bail!("invalid external S3 object key: '{}'", key);
+    }
+    Ok(trimmed)
+}
+
+fn parse_content_range_start(val: &str) -> Option<u64> {
+    let rest = val.trim().strip_prefix("bytes ")?;
+    let range_part = rest.split('/').next()?.trim();
+    let start_str = range_part.split('-').next()?.trim();
+    start_str.parse::<u64>().ok()
+}
+
 fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
@@ -2124,6 +2349,7 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
 struct ParsedHttp1Headers {
     status: u16,
     content_length: Option<u64>,
+    content_range_start: Option<u64>,
     chunked: bool,
     conn_close: bool,
 }
@@ -2138,29 +2364,49 @@ fn parse_http1_headers(raw: &[u8]) -> Result<ParsedHttp1Headers> {
     let version = parts
         .next()
         .ok_or_else(|| anyhow!("missing HTTP version"))?;
+    let is_http10 = version.eq_ignore_ascii_case("HTTP/1.0");
+    let is_http11 = version.eq_ignore_ascii_case("HTTP/1.1");
+    if !is_http10 && !is_http11 {
+        bail!("unsupported HTTP version: {}", version);
+    }
     let status: u16 = parts
         .next()
         .ok_or_else(|| anyhow!("missing HTTP status code"))?
         .parse()?;
-    let mut conn_close = version.eq_ignore_ascii_case("HTTP/1.0");
-    let mut content_length = None;
+    let mut conn_close = is_http10;
+    let mut saw_close = false;
+    let mut content_length: Option<u64> = None;
+    let mut content_range_start: Option<u64> = None;
     let mut chunked = false;
 
     for line in lines {
         if let Some((name, val)) = line.split_once(':') {
             let v = val.trim();
             if name.eq_ignore_ascii_case("content-length") {
-                content_length = v.parse::<u64>().ok();
+                let parsed_cl = v
+                    .parse::<u64>()
+                    .map_err(|_| anyhow!("malformed Content-Length header"))?;
+                if let Some(prev) = content_length {
+                    if prev != parsed_cl {
+                        bail!("conflicting duplicate Content-Length headers");
+                    }
+                }
+                content_length = Some(parsed_cl);
+            } else if name.eq_ignore_ascii_case("content-range") {
+                content_range_start = parse_content_range_start(v);
             } else if name.eq_ignore_ascii_case("transfer-encoding") {
-                if v.to_ascii_lowercase().contains("chunked") {
+                if !v.is_empty() {
                     chunked = true;
                 }
             } else if name.eq_ignore_ascii_case("connection") {
-                let lower = v.to_ascii_lowercase();
-                if lower.contains("close") {
-                    conn_close = true;
-                } else if lower.contains("keep-alive") {
-                    conn_close = false;
+                for tok in v.split(',') {
+                    let t = tok.trim();
+                    if t.eq_ignore_ascii_case("close") {
+                        saw_close = true;
+                        conn_close = true;
+                    } else if t.eq_ignore_ascii_case("keep-alive") && !saw_close {
+                        conn_close = false;
+                    }
                 }
             }
         }
@@ -2168,6 +2414,7 @@ fn parse_http1_headers(raw: &[u8]) -> Result<ParsedHttp1Headers> {
     Ok(ParsedHttp1Headers {
         status,
         content_length,
+        content_range_start,
         chunked,
         conn_close,
     })
@@ -2184,13 +2431,11 @@ fn extract_xml_tag_strict(xml: &str, tag: &str) -> Result<Option<String>> {
     let mut reader = Reader::from_str(xml);
     let mut in_tag = false;
     let mut buf = String::new();
-    let mut found = false;
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
                 if e.local_name().as_ref() == tag.as_bytes() {
                     in_tag = true;
-                    found = true;
                     buf.clear();
                 }
             }
@@ -2211,11 +2456,10 @@ fn extract_xml_tag_strict(xml: &str, tag: &str) -> Result<Option<String>> {
             _ => {}
         }
     }
-    if found {
-        Ok(Some(buf))
-    } else {
-        Ok(None)
+    if in_tag {
+        bail!("truncated S3 XML: missing closing </{}> tag", tag);
     }
+    Ok(None)
 }
 
 /// Per S3 spec, `CompleteMultipartUpload` may return HTTP 200 OK with an XML `<Error>` payload.
@@ -2280,6 +2524,7 @@ fn verify_complete_multipart_xml(xml: &str) -> Result<()> {
 
 fn parse_list_v2_xml(xml: &str) -> Result<(Vec<S3ObjectInfo>, Option<String>)> {
     let mut reader = Reader::from_str(xml);
+    let mut saw_root = false;
     let mut objects = Vec::new();
     let mut next_token_buf = String::new();
     let mut has_next_token = false;
@@ -2295,7 +2540,9 @@ fn parse_list_v2_xml(xml: &str) -> Result<(Vec<S3ObjectInfo>, Option<String>)> {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
                 let name = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
-                if name == "Contents" {
+                if name == "ListBucketResult" {
+                    saw_root = true;
+                } else if name == "Contents" {
                     in_contents = true;
                     key.clear();
                     size_buf.clear();
@@ -2309,6 +2556,12 @@ fn parse_list_v2_xml(xml: &str) -> Result<(Vec<S3ObjectInfo>, Option<String>)> {
                         has_is_truncated = true;
                     }
                     cur_tag = name;
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                let name = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
+                if name == "ListBucketResult" {
+                    saw_root = true;
                 }
             }
             Ok(Event::Text(t)) => {
@@ -2365,9 +2618,15 @@ fn parse_list_v2_xml(xml: &str) -> Result<(Vec<S3ObjectInfo>, Option<String>)> {
             _ => {}
         }
     }
+    if !saw_root {
+        bail!("S3 ListObjectsV2 response missing <ListBucketResult>");
+    }
+    let truncated_true = has_is_truncated && is_truncated_buf.trim().eq_ignore_ascii_case("true");
     let truncated_false = has_is_truncated && is_truncated_buf.trim().eq_ignore_ascii_case("false");
     let next_token = if !truncated_false && has_next_token && !next_token_buf.is_empty() {
         Some(next_token_buf)
+    } else if truncated_true {
+        bail!("S3 ListObjectsV2 IsTruncated=true without NextContinuationToken");
     } else {
         None
     };
@@ -2672,5 +2931,44 @@ mod tests {
         // After open window elapses, circuit transitions to half-open (is_circuit_open == false)
         tokio::time::sleep(Duration::from_millis(1100)).await;
         assert!(!cli.is_circuit_open());
+    }
+
+    #[test]
+    fn test_s3_config_rejects_crlf_and_userinfo_and_hardened_http1_xml_parsers() {
+        assert!(S3Client::new(S3Config {
+            endpoint: "http://user:pass@127.0.0.1:9000".into(),
+            bucket: "b".into(),
+            ..Default::default()
+        })
+        .is_err());
+        assert!(S3Client::new(S3Config {
+            endpoint: "http://127.0.0.1:9000".into(),
+            bucket: "b".into(),
+            access_key: "ak\r\nX-Injected: 1".into(),
+            ..Default::default()
+        })
+        .is_err());
+        assert!(S3Client::new(S3Config {
+            endpoint: "http://127.0.0.1:9000".into(),
+            bucket: "b".into(),
+            region: "us-east-1\n".into(),
+            ..Default::default()
+        })
+        .is_err());
+
+        // Duplicate conflicting Content-Length must be rejected
+        assert!(parse_http1_headers(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nContent-Length: 20\r\n\r\n"
+        )
+        .is_err());
+        // HTTP/2 status line rejected by HTTP/1.x parser
+        assert!(parse_http1_headers(b"HTTP/2 200 OK\r\nContent-Length: 4\r\n\r\n").is_err());
+        // Unclosed XML tag rejected strictly
+        assert!(extract_xml_tag_strict("<UploadId>abc123", "UploadId").is_err());
+        // Truncated ListObjectsV2 without NextContinuationToken rejected
+        assert!(parse_list_v2_xml(
+            "<ListBucketResult><IsTruncated>true</IsTruncated></ListBucketResult>"
+        )
+        .is_err());
     }
 }

@@ -9,6 +9,18 @@ service ArcioInternal {
   rpc ClaimTieringOwnership(ClaimTieringOwnershipRequest) returns (ClaimTieringOwnershipResponse) {}
   // Reserved: warmup is handled via node loopback /debug/warmup or user.arc.warmup xattr
   rpc TriggerWarmup(TriggerWarmupRequest) returns (TriggerWarmupResponse) {}
+  // Leader mount-status query so Standby CSI controller replicas never delete actively mounted volumes
+  rpc CheckVolumeInUse(CheckVolumeInUseRequest) returns (CheckVolumeInUseResponse) {}
+}
+
+message CheckVolumeInUseRequest {
+  string volume_id = 1;
+}
+
+message CheckVolumeInUseResponse {
+  bool in_use = 1;
+  string mounted_node_id = 2;
+  bool leader_ready = 3;
 }
 
 message AllocateQuotaSliceRequest {

@@ -8,7 +8,7 @@ pub const XATTR_STAT: &str = "user.arc.stat";
 pub const XATTR_WARMUP: &str = "user.arc.warmup";
 
 /// Maximum supported logical file size (16 TiB, aligned with ext4/POSIX cap in FUSE setattr)
-const MAX_TIER_FILE_SIZE: u64 = 16u64 << 40;
+pub const MAX_TIER_FILE_SIZE: u64 = 16u64 << 40;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TierSpec {
