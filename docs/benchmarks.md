@@ -39,7 +39,7 @@ NODE_A=gn-10-243-145-105 NODE_B=gn-10-243-145-106 JUICEFS_SC=shared-juice BENCH_
 NODE_NAME=gn-10-243-145-105 JUICEFS_SC=shared-juice bash tests/run_perf_suite.sh
 
 # 3. 端到端 8 项功能测试 & POSIX 合规套件（pjdfstest + 13 项边界测试）
-TEST_IMAGE=mir.blsc.cn/scclabs/arcio-test:dev CLEANUP_NS=1 bash tests/functional_e2e.sh
+TEST_IMAGE=ghcr.io/scclabs/arcio:0.1.0 CLEANUP_NS=1 bash tests/functional_e2e.sh
 NODE_NAME=gn-10-243-145-105 bash tests/run_posix_suite.sh
 ```
 

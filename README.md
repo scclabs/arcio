@@ -74,6 +74,11 @@ flowchart TB
 
 ### 1. 部署 ArcIO（对接现有全闪 StorageClass 与 S3）
 
+官方正式制品均发布至 GitHub Container Registry（`ghcr.io`）与 [GitHub Releases](https://github.com/scclabs/arcio/releases)：
+
+* **Helm Chart (OCI)**：`oci://ghcr.io/scclabs/charts/arcio`（默认拉取最新已发布版本，如需锁定版本可追加 `--version <version>`，例如 `--version 0.1.0`）
+* **容器镜像**：`ghcr.io/scclabs/arcio:<version>`（Chart 默认已配置 `image.repository=ghcr.io/scclabs/arcio`，如需切换私有镜像源或版本可覆盖 `--set image.repository=... --set image.tag=...`）
+
 ```bash
 kubectl create namespace arcio-system
 
@@ -86,13 +91,16 @@ kubectl create secret generic arcio-s3-creds -n arcio-system \
   --from-literal=access-key="<ACCESS_KEY>" \
   --from-literal=secret-key="<SECRET_KEY>"
 
-# 2. 使用 Helm 安装 ArcIO（如需复用已有全闪底座 PVC，可传 --set backingPool.existingClaim=<pvc-name>）
-helm install arcio ./charts/arcio -n arcio-system \
+# 2. 通过 ghcr.io OCI Helm Chart 安装或升级 ArcIO（如需复用已有全闪底座 PVC，可传 --set backingPool.existingClaim=<pvc-name>）
+helm upgrade --install arcio oci://ghcr.io/scclabs/charts/arcio \
+  --namespace arcio-system --create-namespace \
   --set backingPool.storageClass="cephfs-all-flash-rwx" \
   --set backingPool.size="50Ti" \
   --set s3.secretName="arcio-s3-creds" \
   --set node.nvmeL2CacheDir="/var/lib/arcio/nvme-cache"   # 可选：启用宿主机闲置本地 NVMe 缓存不可变 S3 冷包
 ```
+
+> 如需从本地源码调试安装，可将上述 Chart 路径替换为 `./charts/arcio`；离线或私有镜像库环境可通过 `--set image.repository=<registry>/arcio --set image.tag=<version>` 覆盖默认 `ghcr.io/scclabs/arcio` 镜像源。
 
 ### 2. 创建混闪 StorageClass 与业务 PVC
 
