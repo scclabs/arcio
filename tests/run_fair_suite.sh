@@ -141,4 +141,4 @@ EOF
 done
 
 kubectl -n "$NS" wait --for=condition=Ready pod/bench-writer pod/bench-reader --timeout=300s
-NS="$NS" bash "${SCRIPT_DIR}/fair_benchmark.sh"
+NS="$NS" BENCH_ONLY="${BENCH_ONLY:-all}" bash "${SCRIPT_DIR}/fair_benchmark.sh"

@@ -41,6 +41,8 @@ pub struct InodeEntry {
     pub is_pinned: AtomicBool,
     /// Fast-path indicator synchronized inside `tier.write()`
     pub has_tier: AtomicBool,
+    /// True when `(parent_nodeid, name)` is indexed in `InodeTable::special_parents` (symlinks & cold stubs only)
+    pub is_special_parent: AtomicBool,
     /// Fast-path indicator set when `write_buf` holds un-flushed dirty data
     pub has_dirty_writebuf: AtomicBool,
     /// Adaptive hint set when `fsync()` flushes `<= 16 KiB`, routing tiny sync writes directly to `pwrite`
@@ -604,6 +606,10 @@ pub struct InodeTable {
     /// 64-way sharded mutation locks eliminating global serialization across 32 FUSE workers.
     shards: [Mutex<()>; INODE_INDEX_SHARDS],
     next_nodeid: AtomicU64,
+    /// Reverse `(parent_nodeid, name) -> nodeid` index populated ONLY for symlinks & cold stubs
+    /// (allows same-dir `op_rename` on hot files to skip post-rename `fstatat` with 0 syscalls & 0 DashMap overhead).
+    special_parents: DashMap<(u64, Vec<u8>), u64>,
+    special_parent_count: AtomicU64,
     pub files: DashMap<u64, Arc<FileHandle>>,
     pub dirs: DashMap<u64, Arc<DirHandle>>,
     next_fh: AtomicU64,
@@ -624,6 +630,8 @@ impl InodeTable {
             by_dev_ino: DashMap::with_shard_amount(64),
             shards: std::array::from_fn(|_| Mutex::new(())),
             next_nodeid: AtomicU64::new(crate::abi::ARC_FIRST_DYNAMIC_NODEID),
+            special_parents: DashMap::with_shard_amount(16),
+            special_parent_count: AtomicU64::new(0),
             files: DashMap::with_shard_amount(64),
             dirs: DashMap::with_shard_amount(32),
             next_fh: AtomicU64::new(1),
@@ -638,6 +646,7 @@ impl InodeTable {
             is_trash_tree: AtomicBool::new(false),
             is_pinned: AtomicBool::new(false),
             has_tier: AtomicBool::new(false),
+            is_special_parent: AtomicBool::new(false),
             has_dirty_writebuf: AtomicBool::new(false),
             sync_write_hint: AtomicBool::new(false),
             last_known_size: AtomicI64::new(0),
@@ -664,6 +673,7 @@ impl InodeTable {
             is_trash_tree: AtomicBool::new(true),
             is_pinned: AtomicBool::new(false),
             has_tier: AtomicBool::new(false),
+            is_special_parent: AtomicBool::new(false),
             has_dirty_writebuf: AtomicBool::new(false),
             sync_write_hint: AtomicBool::new(false),
             last_known_size: AtomicI64::new(0),
@@ -700,6 +710,92 @@ impl InodeTable {
             Some(ent)
         } else {
             None
+        }
+    }
+
+    /// Increment `lookup_cnt` on an already-fetched `InodeEntry` without resurrecting forgotten entries.
+    #[inline]
+    pub fn try_bump_lookup(&self, ent: &InodeEntry) -> bool {
+        ent.lookup_cnt
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                if cur > 0 {
+                    Some(cur + 1)
+                } else {
+                    None
+                }
+            })
+            .is_ok()
+    }
+
+    /// Track a symlink or cold stub's `(parent_nodeid, name)` so same-dir `op_rename` updates it in 0 syscalls.
+    pub fn track_special_parent(&self, ent: &InodeEntry, parent_id: u64, name: &[u8]) {
+        if ent.is_special_parent.load(Ordering::Acquire) {
+            if let Some((old_pid, ref old_cname)) = *ent.parent_name.read() {
+                let old_bytes = old_cname.as_bytes();
+                if (old_pid != parent_id || old_bytes != name)
+                    && self
+                        .special_parents
+                        .remove_if(&(old_pid, old_bytes.to_vec()), |_, &v| v == ent.nodeid)
+                        .is_some()
+                {
+                    self.special_parent_count.fetch_sub(1, Ordering::Relaxed);
+                }
+            }
+        }
+        if self
+            .special_parents
+            .insert((parent_id, name.to_vec()), ent.nodeid)
+            .is_none()
+        {
+            self.special_parent_count.fetch_add(1, Ordering::Relaxed);
+        }
+        ent.is_special_parent.store(true, Ordering::Release);
+    }
+
+    /// Remove a tracked symlink or cold stub from `special_parents` (0 DashMap ops for normal hot files).
+    #[inline]
+    pub fn untrack_special_parent(&self, ent: &InodeEntry) {
+        if !ent.is_special_parent.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        if let Some((pid, ref cname)) = *ent.parent_name.read() {
+            if self
+                .special_parents
+                .remove_if(&(pid, cname.as_bytes().to_vec()), |_, &v| v == ent.nodeid)
+                .is_some()
+            {
+                self.special_parent_count.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Update a tracked symlink or cold stub on `rename` in 0 syscalls (0 DashMap ops when no special inodes exist).
+    #[inline]
+    pub fn rename_special_parent(
+        &self,
+        old_pid: u64,
+        old_name: &[u8],
+        new_pid: u64,
+        new_name: &[u8],
+    ) {
+        if self.special_parent_count.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        if let Some((_, nid)) = self.special_parents.remove(&(old_pid, old_name.to_vec())) {
+            self.special_parent_count.fetch_sub(1, Ordering::Relaxed);
+            if let Some(ent) = self.get(nid) {
+                if let Ok(c_new) = CString::new(new_name) {
+                    *ent.parent_name.write() = Some((new_pid, c_new));
+                    if self
+                        .special_parents
+                        .insert((new_pid, new_name.to_vec()), nid)
+                        .is_none()
+                    {
+                        self.special_parent_count.fetch_add(1, Ordering::Relaxed);
+                    }
+                    ent.is_special_parent.store(true, Ordering::Release);
+                }
+            }
         }
     }
 
@@ -822,6 +918,7 @@ impl InodeTable {
             is_trash_tree: AtomicBool::new(spec.is_trash_tree),
             is_pinned: AtomicBool::new(spec.is_pinned),
             has_tier: AtomicBool::new(has_t),
+            is_special_parent: AtomicBool::new(false),
             has_dirty_writebuf: AtomicBool::new(false),
             sync_write_hint: AtomicBool::new(false),
             last_known_size: AtomicI64::new(spec.size),
@@ -928,6 +1025,7 @@ impl InodeTable {
             drop(_g);
             if reached_zero {
                 // Flush dirty writebuf strictly OUTSIDE the shard lock so disk I/O never stalls lookup/forget
+                self.untrack_special_parent(&ent);
                 let _ = crate::writebuf::flush_inode_sync(&ent.write_buf, &ent.has_dirty_writebuf);
                 *ent.cached_ro_fd.lock() = None;
             }
@@ -1023,6 +1121,7 @@ impl InodeTable {
                 is_trash_tree: AtomicBool::new(rec.is_trash_tree),
                 is_pinned: AtomicBool::new(false),
                 has_tier: AtomicBool::new(false),
+                is_special_parent: AtomicBool::new(false),
                 has_dirty_writebuf: AtomicBool::new(false),
                 sync_write_hint: AtomicBool::new(false),
                 last_known_size: AtomicI64::new(crate::sys::stat_size(&st)),
